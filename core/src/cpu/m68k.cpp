@@ -951,7 +951,7 @@ uint32_t M68k::execute_opcode(uint16_t op) {
     if (is_32bit() && (op & 0xFFC0u) == 0xF000u) {
       return exec_mmu(op);
     }
-    if (is_020() && (op & 0x0E00u) == 0x0200u) {
+    if (is_32bit() && (op & 0x0E00u) == 0x0200u) {
       return exec_fpu(op);
     }
     raise_exception(11);
@@ -1039,6 +1039,36 @@ uint32_t M68k::exec_group0(uint16_t op) {
   if ((op & 0xFF00u) == 0x0800u) {
     const uint8_t bit_num = static_cast<uint8_t>(fetch16() & 0xFFu);
     return exec_bit_op(size_bits, bit_num, ea_mode, ea_reg, 4);
+  }
+
+  // MOVES (68010/020/030): 0000 1110 ss mmm rrr (size_bits < 3)
+  if ((op & 0xFF00u) == 0x0E00u && size_bits < 3 && is_020()) {
+    if (!is_supervisor()) {
+      raise_exception(8); // Privilege violation
+      return 34;
+    }
+    const uint16_t ext = fetch16();
+    const Size size = decode_size_00_01_10(size_bits);
+    const bool is_addr = (ext & 0x8000u) != 0;
+    const uint8_t reg = static_cast<uint8_t>((ext >> 12) & 0x7u);
+    const bool to_ea = (ext & 0x0800u) != 0;
+    const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, size);
+    if (to_ea) {
+      const uint32_t val = is_addr ? a_[reg] : d_[reg];
+      write_ea(ea, size, val);
+    } else {
+      uint32_t val = read_ea(ea, size);
+      if (is_addr) {
+        if (size == Size::Word) {
+          val = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(val & 0xFFFFu)));
+        }
+        a_[reg] = val;
+      } else {
+        const uint32_t mask = size_mask(size);
+        d_[reg] = (d_[reg] & ~mask) | (val & mask);
+      }
+    }
+    return 18 + ea.cycles;
   }
 
   // Immediate ALU operations: ORI (0000), ANDI (0200), SUBI (0400), ADDI
