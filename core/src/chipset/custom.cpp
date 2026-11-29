@@ -1401,6 +1401,10 @@ void CustomChips::render_scanline(uint16_t line) {
 
     const bool sscan2 = aga_enabled_ && ((fmode_ & 0x8000u) != 0u);
 
+    auto eff_vstop = [](const SpriteState &sp) -> uint16_t {
+      return (sp.vstop < sp.vstart) ? PAL_LINES : sp.vstop;
+    };
+
     auto fetch_ctrl = [&](SpriteState &sp) {
       const uint16_t pos = read_chip16(sp.pt);
       const uint16_t ctl = read_chip16(sp.pt + (spr_stride / 2u));
@@ -1420,13 +1424,14 @@ void CustomChips::render_scanline(uint16_t line) {
       sp.armed = true;
       sp.done = false;
 
-      if (sp.vstart >= PAL_LINES || sp.vstop <= sp.vstart) {
+      if (sp.vstart >= PAL_LINES || sp.vstop == sp.vstart) {
         sp.done = true;
         return;
       }
+      const uint16_t vstop_eff = eff_vstop(sp);
       if (line > sp.vstart) {
         const uint16_t skipped = static_cast<uint16_t>(
-            std::min<uint16_t>(line, sp.vstop) - sp.vstart);
+            std::min<uint16_t>(line, vstop_eff) - sp.vstart);
         const uint32_t data_rows =
             sscan2 ? static_cast<uint32_t>((skipped + 1u) / 2u)
                    : static_cast<uint32_t>(skipped);
@@ -1442,10 +1447,10 @@ void CustomChips::render_scanline(uint16_t line) {
         fetch_ctrl(sp);
       }
       int guard = 0;
-      while (!sp.done && line >= sp.vstop && guard++ < 32) {
+      while (!sp.done && line >= eff_vstop(sp) && guard++ < 32) {
         fetch_ctrl(sp);
       }
-      if (!sp.done && line >= sp.vstart && line < sp.vstop) {
+      if (!sp.done && line >= sp.vstart && line < eff_vstop(sp)) {
         spr_a[s] = read_spr_chan(sp.pt);
         spr_b[s] = read_spr_chan(sp.pt + (spr_stride / 2u));
         if (!sscan2 || ((line & 1u) != (sp.vstart & 1u))) {
