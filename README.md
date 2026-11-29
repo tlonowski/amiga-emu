@@ -1,6 +1,6 @@
 # Ami the Emu
 
-**Version:** `1.4.34`
+**Version:** `1.4.35`
 
 Native Amiga emulator for macOS (Apple Silicon & Intel) written in **C++20** (`AmigaCore`) and **Swift / AppKit / Metal** (`AmigaEmuApp`), licensed under the **GNU General Public License v3.0 (GPL-3.0)**.
 
@@ -10,13 +10,15 @@ Native Amiga emulator for macOS (Apple Silicon & Intel) written in **C++20** (`A
 | :---: | :---: |
 | ![Ami the Emu UI - Alfred Chicken](docs/screenshots/ami-the-emu-ui-alfred.png) | ![Ami the Emu UI - Lotus III](docs/screenshots/ami-the-emu-ui-lotus3.png) |
 
-### Demos, Games & Diagnostics
+### OCS / ECS, AGA & `.scp` Flux Showcase
 
-| **Spaceballs — *State of the Art* (1992)** | **Spaceballs — *State of the Art* (Blitter Polygon)** | **Phenomena — *Enigma* (1991)** |
+| **Spaceballs — *State of the Art* (OCS, 1992)** | **Spaceballs — *State of the Art* (Blitter Polygon)** | **Phenomena — *Enigma* (OCS, 1991)** |
 | :---: | :---: | :---: |
 | ![State of the Art 1](docs/screenshots/demo-state-of-the-art-1.png) | ![State of the Art 2](docs/screenshots/demo-state-of-the-art-2.png) | ![Phenomena Enigma](docs/screenshots/demo-phenomena-enigma.png) |
-| ***Alfred Chicken* (Gameplay)** | ***Lotus III: The Ultimate Challenge*** | ***Cannon Fodder* (`.scp` Copylock)** |
-| ![Alfred Chicken](docs/screenshots/game-alfred-chicken.png) | ![Lotus III](docs/screenshots/game-lotus-3.png) | ![Cannon Fodder SCP](docs/screenshots/game-cannon-fodder-scp.png) |
+| ***Lotus III* (OCS Gameplay)** | ***Lotus III* (Next Race)** | ***Alfred Chicken* (ECS / OCS)** |
+| ![Lotus III Race](docs/screenshots/game-lotus-3-race.png) | ![Lotus III](docs/screenshots/game-lotus-3.png) | ![Alfred Chicken](docs/screenshots/game-alfred-chicken.png) |
+| ***Cannon Fodder* (`.scp` Copylock)** | ***SysInfo v4.4* (Amiga 500 — OCS)** | ***SysInfo v4.4* (Amiga 1200 — AGA)** |
+| ![Cannon Fodder SCP Title](docs/screenshots/game-cannon-fodder-title-scp.png) | ![SysInfo OCS](docs/screenshots/tool-sysinfo-44.png) | ![SysInfo AGA](docs/screenshots/aga-sysinfo-a1200.png) |
 
 ## Features
 
