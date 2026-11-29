@@ -218,6 +218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var ledTimer: Timer?
     private let printerSpooler = AmigaPrinterSpooler()
     private var arMonitorController: ActionReplayMonitorWindowController?
+    private var sleepAssertionActivity: NSObjectProtocol?
 
     private var profiles: [AmigaModelType: AmigaProfileConfig] = [
         .a500: AmigaProfileConfig(model: .a500),
@@ -321,6 +322,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         audioOutput = AmigaAudioOutput(machine: machine)
 
         setupMenu()
+        sleepAssertionActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled, .userInitiated],
+            reason: "Amiga emulation is running"
+        )
         ledTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             guard let self = self, let m = self.machine else { return }
             let ledState = amiga_get_led_state(m)
@@ -343,6 +348,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let activity = sleepAssertionActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            sleepAssertionActivity = nil
+        }
         ledTimer?.invalidate()
         ledTimer = nil
         ConfigStore.save(activeModel: activeModel, profiles: profiles)
