@@ -4,6 +4,20 @@
 
 Native Amiga emulator for macOS (Apple Silicon & Intel) written in **C++20** (`AmigaCore`) and **Swift / AppKit / Metal** (`AmigaEmuApp`), licensed under the **GNU General Public License v3.0 (GPL-3.0)**.
 
+## Screenshots
+
+| **Ami the Emu — macOS UI (Amiga 1200 / *Alfred Chicken*)** | **Ami the Emu — macOS UI (Amiga 500 / *Lotus III*)** |
+| :---: | :---: |
+| ![Ami the Emu UI - Alfred Chicken](docs/screenshots/ami-the-emu-ui-alfred.png) | ![Ami the Emu UI - Lotus III](docs/screenshots/ami-the-emu-ui-lotus3.png) |
+
+### Demos, Games & Diagnostics
+
+| **Spaceballs — *State of the Art* (1992)** | **Spaceballs — *State of the Art* (Blitter Polygon)** | **Phenomena — *Enigma* (1991)** |
+| :---: | :---: | :---: |
+| ![State of the Art 1](docs/screenshots/demo-state-of-the-art-1.png) | ![State of the Art 2](docs/screenshots/demo-state-of-the-art-2.png) | ![Phenomena Enigma](docs/screenshots/demo-phenomena-enigma.png) |
+| ***Alfred Chicken* (Gameplay)** | ***Lotus III: The Ultimate Challenge*** | ***Cannon Fodder* (`.scp` Copylock)** |
+| ![Alfred Chicken](docs/screenshots/game-alfred-chicken.png) | ![Lotus III](docs/screenshots/game-lotus-3.png) | ![Cannon Fodder SCP](docs/screenshots/game-cannon-fodder-scp.png) |
+
 ## Features
 
 - **CPU & Memory**
