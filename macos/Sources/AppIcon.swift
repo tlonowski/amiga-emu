@@ -123,11 +123,11 @@ enum AmigaAppIcon {
         bracketGrad?.draw(in: bracketPath, angle: -90)
         ctx.restoreGState()
 
-        // Two horizontal Amiga LED slots inside the '[' bracket
-        let ledLeft = bracketInnerLeft + w * 0.065
-        let ledWidth = w * 0.275
-        let ledHeight = w * 0.072
-        let ledGap = w * 0.052
+        // Two horizontal Amiga LED slots inside the '[' bracket (shorter middle bar forming an 'E')
+        let ledLeft = bracketInnerLeft + w * 0.045
+        let ledWidth = w * 0.205
+        let ledHeight = w * 0.068
+        let ledGap = w * 0.036
         let ledCorner = ledHeight * 0.22
 
         let topLedRect = NSRect(

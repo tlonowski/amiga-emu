@@ -732,8 +732,10 @@ void CustomChips::step_blitter_once() {
   const bool fci = (bltcon1_ & 0x0004u) != 0;
 
   if (blt_cur_x_ == 0) {
-    blt_a_prev_ = 0;
-    blt_b_prev_ = 0;
+    // On real Amiga hardware, the A/B barrel-shifter previous-word latches
+    // persist across scanline boundaries within a blit (games like Lotus 3
+    // rely on this for shifted wrap-around sky/parallax blits). Only the
+    // fill carry resets to FCI at the start of each line.
     blt_fill_carry_ = fci;
   }
 

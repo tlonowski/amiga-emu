@@ -110,3 +110,12 @@ codesign --force --deep --sign - "$STAGE_APP"
 rm -rf "$APP_DIR"
 ditto "$STAGE_APP" "$APP_DIR"
 echo "==> Built: $APP_DIR"
+
+DMG_PATH="$ROOT_DIR/build/AmigaEmu-${APP_VERSION}-macOS.dmg"
+DMG_STAGE="$(mktemp -d /tmp/amigaemu_dmg.XXXXXX)"
+trap 'rm -rf "$STAGE_DIR" "$DMG_STAGE"' EXIT
+ditto "$APP_DIR" "$DMG_STAGE/AmigaEmu.app"
+ln -s /Applications "$DMG_STAGE/Applications"
+rm -f "$DMG_PATH"
+hdiutil create -volname "Ami the Emu ${APP_VERSION}" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
+echo "==> Built DMG: $DMG_PATH"
