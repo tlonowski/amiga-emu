@@ -496,7 +496,7 @@ void AmigaBus::write32(uint32_t addr, uint32_t val) {
 void AmigaBus::reset_rtc() {
     rtc_ctrl_d_ = (model_ == AmigaModel::A4000) ? 0x08u : 0x00u;
     rtc_ctrl_e_ = 0x00u;
-    rtc_ctrl_f_ = 0x04u;  // 24-hour mode
+    rtc_ctrl_f_ = (model_ == AmigaModel::A4000) ? 0x00u : 0x04u;  // MSM6242B 24h mode vs RP5C01 Reset/Pulse ctrl
     rtc_24h_ = true;
     rtc_bank1_.fill(0);
     rtc_bank1_[0xA] = 0x01u;  // RP5C01 24-hour flag
@@ -531,7 +531,7 @@ uint8_t AmigaBus::read_rtc8(uint32_t addr) const {
         } else if (reg == 0xEu) {
             nib = rtc_ctrl_e_ & 0x0Fu;
         } else if (reg == 0xFu) {
-            nib = 0x00u;
+            nib = rtc_ctrl_f_ & 0x0Cu;  // bits 3:2 (1Hz/16Hz) latch; bits 1:0 are self-clearing reset strobes
         } else {
             const uint8_t bank = rtc_ctrl_d_ & 0x03u;
             if (bank == 0u) {
@@ -604,6 +604,7 @@ void AmigaBus::write_rtc8(uint32_t addr, uint8_t val) {
             if ((nib & 0x01u) != 0u) {
                 rtc_bank1_.fill(0);
             }
+            rtc_ctrl_f_ = nib & 0x0Cu;
         } else {
             const uint8_t bank = rtc_ctrl_d_ & 0x03u;
             if (bank == 1u) {
