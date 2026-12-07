@@ -1,4 +1,5 @@
 #include "amiga/amiga_bus.hpp"
+#include "amiga/shared_folder.hpp"
 
 #include <algorithm>
 #include <ctime>
@@ -101,6 +102,9 @@ void AmigaBus::reset_peripherals() {
     custom_.reset();
     if (hd_) {
         hd_->reset();
+    }
+    if (shared_folder_) {
+        shared_folder_->reset();
     }
     fast_ram_base_ = 0;
     fast_ram_configured_ = false;
@@ -274,6 +278,10 @@ uint8_t AmigaBus::read8(uint32_t addr) {
         return hd_->read8(a);
     }
 
+    if (shared_folder_ && shared_folder_->handles_read(a)) {
+        return shared_folder_->read8(a);
+    }
+
     if (a >= 0x00DC0000u && a < 0x00DD0000u) {
         return read_rtc8(a);
     }
@@ -418,6 +426,11 @@ void AmigaBus::write8(uint32_t addr, uint8_t val) {
         return;
     }
 
+    if (shared_folder_ && shared_folder_->handles_write(a)) {
+        shared_folder_->write8(a, val, *this);
+        return;
+    }
+
     if (a >= 0x00DC0000u && a < 0x00DD0000u) {
         write_rtc8(a, val);
         return;
@@ -484,6 +497,11 @@ void AmigaBus::write32(uint32_t addr, uint32_t val) {
     account_chip_wait(a, true);
     if (hd_ && hd_->handles_write(a)) {
         hd_->write32(a, val, *this);
+        return;
+    }
+
+    if (shared_folder_ && shared_folder_->handles_write(a)) {
+        shared_folder_->write32(a, val, *this);
         return;
     }
     const bool prev = suppress_wait_;

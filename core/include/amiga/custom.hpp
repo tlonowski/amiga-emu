@@ -28,9 +28,12 @@ public:
     }
     void set_floppy_sound_enabled(bool enabled) { floppy_sound_enabled_ = enabled; }
     bool floppy_sound_enabled() const { return floppy_sound_enabled_; }
+    void set_joy0(bool up, bool down, bool left, bool right);
     void set_joy1(bool up, bool down, bool left, bool right);
     void add_mouse_delta(int32_t dx, int32_t dy);
     void set_mouse_right(bool right);
+    void set_joy0_fire2(bool pressed);
+    void set_joy1_fire2(bool pressed);
     void reset();
 
     uint16_t read16(uint16_t reg_offset);
@@ -458,12 +461,16 @@ private:
     uint16_t intena_ = 0;
     uint16_t intreq_ = 0;
     uint16_t adkcon_ = 0;
+    uint16_t joy0dat_ = 0;
+    bool joy0_active_ = false;
     uint16_t joy1dat_ = 0;
     uint8_t mouse_x_ = 0;
     uint8_t mouse_y_ = 0;
     int32_t pending_mouse_dx_ = 0;
     int32_t pending_mouse_dy_ = 0;
     bool mouse_right_ = false;
+    bool joy0_fire2_ = false;
+    bool joy1_fire2_ = false;
 
     uint16_t vpos_ = 0;
     uint8_t hpos_ = 0;

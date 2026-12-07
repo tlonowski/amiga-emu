@@ -17,6 +17,7 @@ Amiga500::Amiga500()
         custom_.set_floppy(i, &floppies_[i]);
     }
     bus_.set_hard_drive(&hd_);
+    bus_.set_shared_folder(&shared_folder_);
     bus_.set_gayle_ide(&gayle_ide_);
 }
 
@@ -84,6 +85,10 @@ void Amiga500::remove_hdf(size_t index) {
     hd_.remove_hdf(index);
 }
 
+void Amiga500::set_shared_folder(const std::string& path, const std::string& volume_name) {
+    shared_folder_.set_shared_folder(path, volume_name);
+}
+
 void Amiga500::reset() {
     cia_a_.reset();
     cia_b_.reset();
@@ -92,6 +97,7 @@ void Amiga500::reset() {
         f.reset();
     }
     hd_.reset();
+    shared_folder_.reset();
     gayle_ide_.reset();
     bus_.reset();
     cpu_.reset();
@@ -99,13 +105,17 @@ void Amiga500::reset() {
     cpu_cycle_rem_ = 0;
     key_queue_.clear();
     key_cooldown_cycles_ = 0;
+    joy0_fire_ = false;
     joy_fire_ = false;
     mouse_left_ = false;
     mouse_left_physical_ = false;
     mouse_left_hold_ = 0;
     mouse_right_physical_ = false;
     mouse_right_hold_ = 0;
+    custom_.set_joy0(false, false, false, false);
     custom_.set_joy1(false, false, false, false);
+    custom_.set_joy0_fire2(false);
+    custom_.set_joy1_fire2(false);
 }
 
 void Amiga500::key_event(uint8_t rawkey, bool pressed) {
@@ -117,8 +127,19 @@ void Amiga500::key_event(uint8_t rawkey, bool pressed) {
 }
 
 void Amiga500::set_joystick(bool up, bool down, bool left, bool right, bool fire) {
-    joy_fire_ = fire;
-    custom_.set_joy1(up, down, left, right);
+    set_joystick_port(1, up, down, left, right, fire, false);
+}
+
+void Amiga500::set_joystick_port(int port, bool up, bool down, bool left, bool right, bool fire, bool fire2) {
+    if (port == 0) {
+        joy0_fire_ = fire;
+        custom_.set_joy0(up, down, left, right);
+        custom_.set_joy0_fire2(fire2);
+    } else {
+        joy_fire_ = fire;
+        custom_.set_joy1(up, down, left, right);
+        custom_.set_joy1_fire2(fire2);
+    }
 }
 
 void Amiga500::mouse_move(int32_t dx, int32_t dy) {
@@ -141,8 +162,8 @@ void Amiga500::set_mouse_buttons(bool left, bool right) {
 
 uint32_t Amiga500::step_instruction() {
     uint8_t button_bits = 0xC1u;
-    if (mouse_left_) button_bits &= static_cast<uint8_t>(~0x40u);  // /FIR0
-    if (joy_fire_) button_bits &= static_cast<uint8_t>(~0x80u);    // /FIR1
+    if (mouse_left_ || joy0_fire_) button_bits &= static_cast<uint8_t>(~0x40u);  // /FIR0
+    if (joy_fire_) button_bits &= static_cast<uint8_t>(~0x80u);                  // /FIR1
     auto update_floppies = [&]() {
         const uint8_t prb = cia_b_.port_b();
         uint8_t status = 0x3Cu;
@@ -203,6 +224,7 @@ uint32_t Amiga500::step_instruction() {
     if (frame_done) {
         cia_a_.tick_tod();  // VSYNC
         hd_.tick_frame();
+        shared_folder_.tick_frame();
         if (mouse_left_hold_ > 0) {
             --mouse_left_hold_;
             if (mouse_left_hold_ == 0 && !mouse_left_physical_) {
@@ -258,7 +280,7 @@ uint32_t Amiga500::led_state() const {
         }
     }
     state |= (sel_motor_mask != 0u) ? sel_motor_mask : any_motor_mask;
-    if (hd_.active()) {
+    if (hd_.active() || shared_folder_.active()) {
         state |= 0x04u;      // Bit 2: HD LED
     }
     state |= (static_cast<uint32_t>(active_cyl) << 8);

@@ -131,6 +131,16 @@ void amiga_detach_gayle_ide(AmigaMachine* machine) {
     }
 }
 
+void amiga_set_shared_folder_path(AmigaMachine* machine, const char* path, const char* volume_name) {
+    if (!machine) return;
+    machine->a500.set_shared_folder(path ? path : "", (volume_name && volume_name[0]) ? volume_name : "Mac");
+}
+
+const char* amiga_get_shared_folder_path(const AmigaMachine* machine) {
+    if (!machine) return "";
+    return machine->a500.shared_folder_path().c_str();
+}
+
 namespace {
 void write_be32(uint8_t* p, uint32_t v) {
     p[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
@@ -308,6 +318,12 @@ void amiga_key_event(AmigaMachine* machine, uint8_t rawkey, int pressed) {
 void amiga_set_joystick(AmigaMachine* machine, int up, int down, int left, int right, int fire) {
     if (machine) {
         machine->a500.set_joystick(up != 0, down != 0, left != 0, right != 0, fire != 0);
+    }
+}
+
+void amiga_set_joystick_port(AmigaMachine* machine, int port, int up, int down, int left, int right, int fire, int fire2) {
+    if (machine) {
+        machine->a500.set_joystick_port(port, up != 0, down != 0, left != 0, right != 0, fire != 0, fire2 != 0);
     }
 }
 

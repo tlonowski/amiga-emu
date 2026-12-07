@@ -31,7 +31,8 @@ let package = Package(
                 .linkedFramework("GameController"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("Metal"),
-                .linkedFramework("MetalKit")
+                .linkedFramework("MetalKit"),
+                .linkedLibrary("z")
             ]
         )
     ],

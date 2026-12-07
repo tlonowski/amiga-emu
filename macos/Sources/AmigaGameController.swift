@@ -13,6 +13,7 @@ final class AmigaGameControllerManager {
         var left = false
         var right = false
         var fire = false
+        var fire2 = false
     }
 
     private struct HIDDeviceState {
@@ -31,9 +32,11 @@ final class AmigaGameControllerManager {
     }
 
     var onStateChanged: ((JoyState) -> Void)?
+    var onPortsChanged: ((JoyState, JoyState) -> Void)?
     var onControllersChanged: ((Int, String?) -> Void)?
 
     private(set) var currentState = JoyState()
+    private(set) var port0State = JoyState()
     private(set) var connectedCount: Int = 0
     private(set) var primaryControllerName: String?
 
@@ -258,38 +261,47 @@ final class AmigaGameControllerManager {
     }
 
     func recomputeState() {
-        var next = JoyState()
+        var devices: [JoyState] = []
+
         for controller in GCController.controllers() {
+            var st = JoyState()
             if let ext = controller.extendedGamepad {
-                if ext.dpad.up.isPressed || ext.leftThumbstick.yAxis.value > deadzone { next.up = true }
-                if ext.dpad.down.isPressed || ext.leftThumbstick.yAxis.value < -deadzone { next.down = true }
-                if ext.dpad.left.isPressed || ext.leftThumbstick.xAxis.value < -deadzone { next.left = true }
-                if ext.dpad.right.isPressed || ext.leftThumbstick.xAxis.value > deadzone { next.right = true }
-                if ext.buttonA.isPressed || ext.buttonB.isPressed || ext.buttonX.isPressed || ext.rightTrigger.isPressed {
-                    next.fire = true
-                }
+                if ext.dpad.up.isPressed || ext.leftThumbstick.yAxis.value > deadzone { st.up = true }
+                if ext.dpad.down.isPressed || ext.leftThumbstick.yAxis.value < -deadzone { st.down = true }
+                if ext.dpad.left.isPressed || ext.leftThumbstick.xAxis.value < -deadzone { st.left = true }
+                if ext.dpad.right.isPressed || ext.leftThumbstick.xAxis.value > deadzone { st.right = true }
+                if ext.buttonA.isPressed || ext.rightTrigger.isPressed { st.fire = true }
+                if ext.buttonB.isPressed || ext.buttonX.isPressed || ext.leftTrigger.isPressed { st.fire2 = true }
             } else if let micro = controller.microGamepad {
-                if micro.dpad.up.isPressed || micro.dpad.yAxis.value > deadzone { next.up = true }
-                if micro.dpad.down.isPressed || micro.dpad.yAxis.value < -deadzone { next.down = true }
-                if micro.dpad.left.isPressed || micro.dpad.xAxis.value < -deadzone { next.left = true }
-                if micro.dpad.right.isPressed || micro.dpad.xAxis.value > deadzone { next.right = true }
-                if micro.buttonA.isPressed || micro.buttonX.isPressed {
-                    next.fire = true
-                }
+                if micro.dpad.up.isPressed || micro.dpad.yAxis.value > deadzone { st.up = true }
+                if micro.dpad.down.isPressed || micro.dpad.yAxis.value < -deadzone { st.down = true }
+                if micro.dpad.left.isPressed || micro.dpad.xAxis.value < -deadzone { st.left = true }
+                if micro.dpad.right.isPressed || micro.dpad.xAxis.value > deadzone { st.right = true }
+                if micro.buttonA.isPressed { st.fire = true }
+                if micro.buttonX.isPressed { st.fire2 = true }
             }
+            devices.append(st)
         }
 
         for hid in hidStates.values {
-            if hid.y < -deadzone || hid.hatUp || hid.dpadUp { next.up = true }
-            if hid.y > deadzone || hid.hatDown || hid.dpadDown { next.down = true }
-            if hid.x < -deadzone || hid.hatLeft || hid.dpadLeft { next.left = true }
-            if hid.x > deadzone || hid.hatRight || hid.dpadRight { next.right = true }
-            if !hid.pressedButtons.isEmpty { next.fire = true }
+            var st = JoyState()
+            if hid.y < -deadzone || hid.hatUp || hid.dpadUp { st.up = true }
+            if hid.y > deadzone || hid.hatDown || hid.dpadDown { st.down = true }
+            if hid.x < -deadzone || hid.hatLeft || hid.dpadLeft { st.left = true }
+            if hid.x > deadzone || hid.hatRight || hid.dpadRight { st.right = true }
+            if hid.pressedButtons.contains(1) { st.fire = true }
+            if hid.pressedButtons.contains(where: { $0 >= 2 }) { st.fire2 = true }
+            devices.append(st)
         }
 
-        if next != currentState {
-            currentState = next
-            onStateChanged?(next)
+        let nextPort1 = devices.count >= 1 ? devices[0] : JoyState()
+        let nextPort0 = devices.count >= 2 ? devices[1] : JoyState()
+
+        if nextPort1 != currentState || nextPort0 != port0State {
+            currentState = nextPort1
+            port0State = nextPort0
+            onStateChanged?(nextPort1)
+            onPortsChanged?(nextPort0, nextPort1)
         }
     }
 }

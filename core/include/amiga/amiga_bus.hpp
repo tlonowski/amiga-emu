@@ -5,6 +5,7 @@
 #include "amiga/custom.hpp"
 #include "amiga/gayle_ide.hpp"
 #include "amiga/hard_drive.hpp"
+#include "amiga/shared_folder.hpp"
 #include "amiga/model.hpp"
 
 #include <array>
@@ -53,6 +54,7 @@ public:
     bool ovl_active() const { return (cia_a_.port_a() & 0x01u) != 0; }
     const uint8_t* chip_ram() const { return chip_ram_.data(); }
     void set_hard_drive(HardDriveController* hd) { hd_ = hd; }
+    void set_shared_folder(SharedFolderDevice* sf) { shared_folder_ = sf; }
     void set_gayle_ide(GayleIde* ide) { gayle_ide_ = ide; }
 
     struct ConfigStateSnapshot {
@@ -162,6 +164,7 @@ private:
     Cia8520& cia_b_;
     CustomChips& custom_;
     HardDriveController* hd_ = nullptr;
+    SharedFolderDevice* shared_folder_ = nullptr;
     GayleIde* gayle_ide_ = nullptr;
 
     std::vector<uint8_t> chip_ram_;

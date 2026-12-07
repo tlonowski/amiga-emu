@@ -264,7 +264,7 @@ enum DiskLibrary {
         var seenPaths = Set<String>()
         for case let fileURL as URL in enumerator {
             let ext = fileURL.pathExtension.lowercased()
-            guard ext == "adf" || ext == "scp" || ext == "arf" else { continue }
+            guard ext == "adf" || ext == "adz" || ext == "dms" || ext == "scp" || ext == "arf" else { continue }
             seenPaths.insert(fileURL.path)
             let rel = fileURL.path.replacingOccurrences(of: rootPath + "/", with: "")
             let parts = rel.split(separator: "/")

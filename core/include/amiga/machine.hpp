@@ -6,6 +6,7 @@
 #include "amiga/floppy.hpp"
 #include "amiga/gayle_ide.hpp"
 #include "amiga/hard_drive.hpp"
+#include "amiga/shared_folder.hpp"
 #include "amiga/m68k.hpp"
 
 #include <cstddef>
@@ -38,9 +39,12 @@ public:
     void clear_hdfs();
     size_t add_hdf(const std::string& path);
     void remove_hdf(size_t index);
+    void set_shared_folder(const std::string& path, const std::string& volume_name = "Mac");
+    const std::string& shared_folder_path() const { return shared_folder_.shared_folder_path(); }
     void reset();
     void key_event(uint8_t rawkey, bool pressed);
     void set_joystick(bool up, bool down, bool left, bool right, bool fire);
+    void set_joystick_port(int port, bool up, bool down, bool left, bool right, bool fire, bool fire2 = false);
     void mouse_move(int32_t dx, int32_t dy);
     void set_mouse_buttons(bool left, bool right);
 
@@ -75,6 +79,7 @@ private:
     CustomChips custom_;
     std::array<FloppyDrive, 4> floppies_;
     HardDriveController hd_;
+    SharedFolderDevice shared_folder_;
     GayleIde gayle_ide_;
     AmigaBus bus_;
     M68k cpu_;
@@ -82,6 +87,7 @@ private:
     uint32_t cpu_cycle_rem_ = 0;
     std::deque<uint8_t> key_queue_;
     uint32_t key_cooldown_cycles_ = 0;
+    bool joy0_fire_ = false;
     bool joy_fire_ = false;
     bool mouse_left_ = false;
     bool mouse_left_physical_ = false;

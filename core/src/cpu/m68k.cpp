@@ -1060,7 +1060,8 @@ uint32_t M68k::exec_group0(uint16_t op) {
       uint32_t val = read_ea(ea, size);
       if (is_addr) {
         if (size == Size::Word) {
-          val = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(val & 0xFFFFu)));
+          val = static_cast<uint32_t>(
+              static_cast<int32_t>(static_cast<int16_t>(val & 0xFFFFu)));
         }
         a_[reg] = val;
       } else {

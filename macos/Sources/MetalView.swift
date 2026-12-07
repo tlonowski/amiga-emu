@@ -20,6 +20,7 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
     var slomoFactor: Double = 0.475
     var joystickMode: Bool = false
     var stretchWidescreen: Bool = false
+    var crtScanlines: Bool = false
     var onMouseGrabChanged: ((Bool) -> Void)?
     private var mouseEventMonitor: Any?
     var mouseGrabbed: Bool = false {
@@ -67,7 +68,9 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
     private var joyLeft = false
     private var joyRight = false
     private var joyFire = false
+    private var joyFire2 = false
     private var hwJoyState = AmigaGameControllerManager.JoyState()
+    private var hwPort0State = AmigaGameControllerManager.JoyState()
     var onControllerStatusChanged: ((Int, String?) -> Void)?
     private let gameControllerManager = AmigaGameControllerManager()
     private var mouseLeft = false
@@ -155,17 +158,30 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
         joyLeft = false
         joyRight = false
         joyFire = false
+        joyFire2 = false
         pushJoystickState()
     }
 
     private func pushJoystickState() {
-        amiga_set_joystick(
+        amiga_set_joystick_port(
             machine,
+            1,
             (joyUp || hwJoyState.up) ? 1 : 0,
             (joyDown || hwJoyState.down) ? 1 : 0,
             (joyLeft || hwJoyState.left) ? 1 : 0,
             (joyRight || hwJoyState.right) ? 1 : 0,
-            (joyFire || hwJoyState.fire) ? 1 : 0
+            (joyFire || hwJoyState.fire) ? 1 : 0,
+            (joyFire2 || hwJoyState.fire2) ? 1 : 0
+        )
+        amiga_set_joystick_port(
+            machine,
+            0,
+            hwPort0State.up ? 1 : 0,
+            hwPort0State.down ? 1 : 0,
+            hwPort0State.left ? 1 : 0,
+            hwPort0State.right ? 1 : 0,
+            hwPort0State.fire ? 1 : 0,
+            hwPort0State.fire2 ? 1 : 0
         )
     }
 
@@ -432,8 +448,9 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
 
         setupMetal(device: device)
 
-        gameControllerManager.onStateChanged = { [weak self] state in
-            self?.hwJoyState = state
+        gameControllerManager.onPortsChanged = { [weak self] port0, port1 in
+            self?.hwPort0State = port0
+            self?.hwJoyState = port1
             self?.pushJoystickState()
         }
         gameControllerManager.onControllersChanged = { [weak self] count, name in
@@ -477,8 +494,13 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
             return out;
         }
 
+        struct FragmentUniforms {
+            float enableCRT;
+        };
+
         fragment float4 amiga_fragment(VertexOut in [[stage_in]],
-                                       texture2d<float> screenTex [[texture(0)]]) {
+                                       texture2d<float> screenTex [[texture(0)]],
+                                       constant FragmentUniforms& uniforms [[buffer(0)]]) {
             float2 texSize = float2(screenTex.get_width(), screenTex.get_height());
             float2 texel = in.uv * texSize + 0.5;
             float2 i = floor(texel);
@@ -487,7 +509,14 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
             float2 t = clamp((f - 0.5) / fw + 0.5, 0.0, 1.0);
             float2 uv = (i - 0.5 + t) / texSize;
             constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-            return screenTex.sample(s, uv);
+            float4 col = screenTex.sample(s, uv);
+            if (uniforms.enableCRT > 0.5) {
+                float scan = 0.86 + 0.14 * sin(in.uv.y * texSize.y * 3.14159265 * 2.0);
+                float2 d = in.uv - 0.5;
+                float vig = clamp(1.0 - dot(d, d) * 0.38, 0.72, 1.0);
+                col.rgb *= scan * vig * 1.04;
+            }
+            return col;
         }
         """
 
@@ -587,6 +616,8 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
 
         encoder.setRenderPipelineState(pipelineState)
         encoder.setFragmentTexture(screenTexture, index: 0)
+        var crtFlag: Float = crtScanlines ? 1.0 : 0.0
+        encoder.setFragmentBytes(&crtFlag, length: MemoryLayout<Float>.size, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
 

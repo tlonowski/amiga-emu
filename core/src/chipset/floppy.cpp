@@ -1,4 +1,5 @@
 #include "amiga/floppy.hpp"
+#include "amiga/floppy_formats.hpp"
 
 #include <algorithm>
 #include <array>
@@ -178,6 +179,20 @@ bool FloppyDrive::insert_adf_file(const std::string& path) {
     }
     if (buf.size() >= 16u && buf[0] == 'S' && buf[1] == 'C' && buf[2] == 'P') {
         if (!insert_scp(buf.data(), buf.size())) return false;
+        disk_path_ = path;
+        return true;
+    }
+    if (is_adz_data(buf.data(), buf.size())) {
+        std::vector<uint8_t> adf;
+        if (!decode_adz(buf.data(), buf.size(), adf)) return false;
+        if (!insert_adf(adf.data(), adf.size())) return false;
+        disk_path_ = path;
+        return true;
+    }
+    if (is_dms_data(buf.data(), buf.size())) {
+        std::vector<uint8_t> adf;
+        if (!decode_dms(buf.data(), buf.size(), adf)) return false;
+        if (!insert_adf(adf.data(), adf.size())) return false;
         disk_path_ = path;
         return true;
     }

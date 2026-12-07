@@ -391,6 +391,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         for hd in profile.hardDrives {
             _ = amiga_add_hdf_path(machine, hd.imagePath)
         }
+        if let sharedPath = UserDefaults.standard.string(forKey: "sharedFolderPath"),
+           !sharedPath.isEmpty,
+           FileManager.default.fileExists(atPath: sharedPath) {
+            amiga_set_shared_folder_path(machine, sharedPath, "Mac")
+        } else {
+            amiga_set_shared_folder_path(machine, "", "Mac")
+        }
         amiga_reset(machine)
     }
 
@@ -484,6 +491,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
         addCtrlItem(L10n.t("Otwórz Kickstart ROM...", "Open Kickstart ROM..."), action: #selector(openRom), key: "o")
         addCtrlItem(L10n.t("Włóż dyskietkę (.adf)...", "Insert Floppy (.adf)..."), action: #selector(insertAdf), key: "d")
+        addCtrlItem(L10n.t("Współdzielony folder macOS (MAC0:)...", "Mount Shared Folder (MAC0:)..."), action: #selector(chooseSharedFolder), key: "")
+        addCtrlItem(L10n.t("Odłącz współdzielony folder (MAC0:)", "Unmount Shared Folder (MAC0:)"), action: #selector(clearSharedFolder), key: "")
         addCtrlItem(L10n.t("Zamroź i zapisz stan (.arf)", "Freeze & Save State (.arf)"), action: #selector(freezeMachineSnapshot), key: "s")
         addCtrlItem(L10n.t("Wczytaj stan (.arf)...", "Load State (.arf)..."), action: #selector(openMachineSnapshotDialog), key: "l")
         addCtrlItem(L10n.t("Action Replay — Monitor i Edytor Pamięci...", "Action Replay — Freeze Monitor & Memory Editor..."), action: #selector(openActionReplayMonitor), key: "e")
@@ -502,6 +511,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let wsItem = addCtrlItem(L10n.t("Widescreen na pełnym ekranie", "Widescreen in Full Screen"), action: #selector(toggleWidescreenFullScreen(_:)), key: "f", extraModifiers: [.shift])
         wsItem.state = widescreenFullScreen ? .on : .off
         widescreenMenuItem = wsItem
+        let crtSaved = UserDefaults.standard.bool(forKey: "crtScanlines")
+        metalView.crtScanlines = crtSaved
+        let crtItem = addCtrlItem(L10n.t("Filtr CRT / Scanlines (1084S)", "CRT / Scanlines Filter (1084S)"), action: #selector(toggleCRTScanlines(_:)), key: "c", extraModifiers: [.shift])
+        crtItem.state = crtSaved ? .on : .off
         let floppySoundItem = addCtrlItem(L10n.t("Dźwięk stacji dyskietek", "Floppy Drive Sound"), action: #selector(toggleFloppySound(_:)), key: "")
         floppySoundItem.state = floppySoundEnabled ? .on : .off
         appMenu.addItem(NSMenuItem.separator())
@@ -574,6 +587,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         amiga_reset(machine)
         window.makeFirstResponder(metalView)
+    }
+
+    @objc private func chooseSharedFolder() {
+        guard let machine = machine else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = L10n.t("Zamontuj jako MAC0:", "Mount as MAC0:")
+        panel.beginSheetModal(for: window) { [weak self] resp in
+            guard resp == .OK, let url = panel.url else { return }
+            UserDefaults.standard.set(url.path, forKey: "sharedFolderPath")
+            amiga_set_shared_folder_path(machine, url.path, "Mac")
+            amiga_reset(machine)
+            self?.updateWindowTitle()
+        }
+    }
+
+    @objc private func clearSharedFolder() {
+        guard let machine = machine else { return }
+        UserDefaults.standard.removeObject(forKey: "sharedFolderPath")
+        amiga_set_shared_folder_path(machine, "", "Mac")
+        amiga_reset(machine)
+        updateWindowTitle()
     }
 
     private var connectedControllerName: String?
@@ -670,6 +707,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         if isTrueFullScreen {
             metalView.stretchWidescreen = widescreenFullScreen
         }
+    }
+
+    @objc private func toggleCRTScanlines(_ sender: NSMenuItem) {
+        metalView.crtScanlines.toggle()
+        UserDefaults.standard.set(metalView.crtScanlines, forKey: "crtScanlines")
+        sender.state = metalView.crtScanlines ? .on : .off
     }
 
     @objc private func toggleFloppySound(_ sender: NSMenuItem) {

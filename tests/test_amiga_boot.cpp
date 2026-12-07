@@ -1,9 +1,14 @@
 #include "amiga/machine.hpp"
+#include "amiga/floppy_formats.hpp"
+#include "amiga/shared_folder.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <vector>
+#include <zlib.h>
 
 namespace {
 
@@ -748,6 +753,287 @@ void test_arf_snapshot_save_and_load() {
     std::remove(arf_path.c_str());
 }
 
+void test_adz_and_dms_floppy_images() {
+    // 1. Build a 901,120-byte ADF with a recognizable DOS0 header and pattern
+    std::vector<uint8_t> adf(amiga::FloppyDrive::ADF_SIZE, 0u);
+    adf[0] = 'D'; adf[1] = 'O'; adf[2] = 'S'; adf[3] = 0u;
+    for (size_t i = 4; i < 11264u; ++i) {
+        adf[i] = static_cast<uint8_t>((i * 37u) & 0xFFu);
+    }
+    // Track 1 (cylinder 1) pattern
+    for (size_t i = 0; i < 11264u; ++i) {
+        adf[11264u + i] = static_cast<uint8_t>(0xA5u ^ (i & 0x0Fu));
+    }
+
+    // Compress to gzip (.adz)
+    z_stream zs{};
+    EXPECT_EQ(deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 16 + MAX_WBITS, 8, Z_DEFAULT_STRATEGY), Z_OK);
+    std::vector<uint8_t> adz_buf(compressBound(adf.size()) + 64u);
+    zs.next_in = adf.data();
+    zs.avail_in = static_cast<uInt>(adf.size());
+    zs.next_out = adz_buf.data();
+    zs.avail_out = static_cast<uInt>(adz_buf.size());
+    EXPECT_EQ(deflate(&zs, Z_FINISH), Z_STREAM_END);
+    const size_t adz_size = zs.total_out;
+    deflateEnd(&zs);
+    adz_buf.resize(adz_size);
+
+    std::vector<uint8_t> decoded_adz;
+    EXPECT_EQ(amiga::is_adz_data(adz_buf.data(), adz_buf.size()), true);
+    EXPECT_EQ(amiga::decode_adz(adz_buf.data(), adz_buf.size(), decoded_adz), true);
+    EXPECT_EQ(decoded_adz.size(), adf.size());
+    EXPECT_EQ(std::memcmp(decoded_adz.data(), adf.data(), adf.size()), 0);
+
+    const std::string adz_path = "/tmp/ami_the_emu_test.adz";
+    {
+        std::ofstream f(adz_path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(adz_buf.data()), static_cast<std::streamsize>(adz_buf.size()));
+    }
+    amiga::FloppyDrive fd;
+    fd.set_enabled(true);
+    EXPECT_EQ(fd.insert_adf_file(adz_path), true);
+    EXPECT_EQ(fd.has_disk(), true);
+    std::remove(adz_path.c_str());
+
+    // Reject truncated .adz
+    std::vector<uint8_t> bad_adz(adz_buf.begin(), adz_buf.begin() + 20);
+    EXPECT_EQ(amiga::decode_adz(bad_adz.data(), bad_adz.size(), decoded_adz), false);
+
+    // 2. Build a valid DMS archive with Track 0 (Mode 1 RLE) + Track 1 (Mode 0 NOCOMP)
+    auto dms_crc = [](const uint8_t* p, size_t len) -> uint16_t {
+        uint16_t crc = 0u;
+        for (size_t i = 0; i < len; ++i) {
+            crc ^= p[i];
+            for (int b = 0; b < 8; ++b) {
+                crc = (crc & 1u) ? static_cast<uint16_t>((crc >> 1) ^ 0xA001u) : static_cast<uint16_t>(crc >> 1);
+            }
+        }
+        return crc;
+    };
+    auto dms_sum = [](const uint8_t* p, size_t len) -> uint16_t {
+        uint16_t s = 0u;
+        for (size_t i = 0; i < len; ++i) s = static_cast<uint16_t>(s + p[i]);
+        return s;
+    };
+    auto push_be16 = [](std::vector<uint8_t>& v, uint16_t val) {
+        v.push_back(static_cast<uint8_t>((val >> 8) & 0xFFu));
+        v.push_back(static_cast<uint8_t>(val & 0xFFu));
+    };
+
+    std::vector<uint8_t> dms(56u, 0u);
+    dms[0] = 'D'; dms[1] = 'M'; dms[2] = 'S'; dms[3] = '!';
+    const uint16_t hdr_crc = dms_crc(dms.data() + 4u, 50u);
+    dms[54] = static_cast<uint8_t>((hdr_crc >> 8) & 0xFFu);
+    dms[55] = static_cast<uint8_t>(hdr_crc & 0xFFu);
+
+    // Track 0: 11264 bytes of 0x55 encoded with RLE (Mode 1)
+    std::vector<uint8_t> trk0_raw(11264u, 0x55u);
+    trk0_raw[0] = 0x90u;  // also test literal 0x90 escape
+    std::vector<uint8_t> trk0_rle;
+    trk0_rle.push_back(0x90u);
+    trk0_rle.push_back(0x00u);  // literal 0x90
+    trk0_rle.push_back(0x90u);
+    trk0_rle.push_back(0xFFu);  // 16-bit repeat count
+    push_be16(trk0_rle, 11263u);
+    trk0_rle.push_back(0x55u);
+
+    auto append_track = [&](uint16_t trk_num, uint8_t cmode, const std::vector<uint8_t>& packed, const std::vector<uint8_t>& raw) {
+        const size_t hpos = dms.size();
+        dms.push_back('T'); dms.push_back('R');
+        push_be16(dms, trk_num);
+        push_be16(dms, 0u);  // flags
+        push_be16(dms, static_cast<uint16_t>(packed.size()));
+        push_be16(dms, static_cast<uint16_t>(raw.size()));
+        push_be16(dms, static_cast<uint16_t>(raw.size()));
+        dms.push_back(0u);
+        dms.push_back(cmode);
+        push_be16(dms, dms_sum(raw.data(), raw.size()));
+        push_be16(dms, dms_crc(raw.data(), raw.size()));
+        const uint16_t tcrc = dms_crc(dms.data() + hpos, 18u);
+        push_be16(dms, tcrc);
+        dms.insert(dms.end(), packed.begin(), packed.end());
+    };
+
+    append_track(0u, 1u, trk0_rle, trk0_raw);
+    std::vector<uint8_t> trk1_raw(adf.begin() + 11264u, adf.begin() + 22528u);
+    append_track(1u, 0u, trk1_raw, trk1_raw);
+
+    std::vector<uint8_t> decoded_dms;
+    EXPECT_EQ(amiga::is_dms_data(dms.data(), dms.size()), true);
+    EXPECT_EQ(amiga::decode_dms(dms.data(), dms.size(), decoded_dms), true);
+    EXPECT_EQ(decoded_dms.size(), amiga::FloppyDrive::ADF_SIZE);
+    EXPECT_EQ(std::memcmp(decoded_dms.data(), trk0_raw.data(), 11264u), 0);
+    EXPECT_EQ(std::memcmp(decoded_dms.data() + 11264u, trk1_raw.data(), 11264u), 0);
+
+    const std::string dms_path = "/tmp/ami_the_emu_test.dms";
+    {
+        std::ofstream f(dms_path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(dms.data()), static_cast<std::streamsize>(dms.size()));
+    }
+    EXPECT_EQ(fd.insert_adf_file(dms_path), true);
+    EXPECT_EQ(fd.has_disk(), true);
+    std::remove(dms_path.c_str());
+
+    // Reject corrupted header CRC
+    dms[54] ^= 0xFFu;
+    EXPECT_EQ(amiga::decode_dms(dms.data(), dms.size(), decoded_dms), false);
+}
+
+void test_dual_joystick_ports_and_fire2() {
+    std::vector<uint8_t> rom(256 * 1024, 0);
+    rom[0] = 0x00; rom[1] = 0x08; rom[2] = 0x00; rom[3] = 0x00;
+    rom[4] = 0x00; rom[5] = 0xF8; rom[6] = 0x00; rom[7] = 0x08;
+    uint8_t code[] = { 0x4E, 0x71, 0x4E, 0x71 };  // NOP, NOP
+    std::memcpy(&rom[8], code, sizeof(code));
+    amiga::Amiga500 a500;
+    a500.load_rom(rom.data(), rom.size());
+    a500.reset();
+
+    // Port 2 (index 1): Right + Fire1 + Fire2
+    a500.set_joystick_port(1, false, false, false, true, true, true);
+    // Port 1 (index 0): Left + Fire1 + Fire2
+    a500.set_joystick_port(0, false, false, true, false, true, true);
+    a500.step_instruction();
+
+    // JOY0DAT ($DFF00A): Left = 0x0300, JOY1DAT ($DFF00C): Right = 0x0003
+    EXPECT_EQ(a500.custom().read16(0x00Au), 0x0300u);
+    EXPECT_EQ(a500.custom().read16(0x00Cu), 0x0003u);
+
+    // POTGOR ($DFF016): bit 10 (/DATLY = Port 1 Fire2) = 0, bit 14 (/DATRY = Port 2 Fire2) = 0
+    EXPECT_EQ(a500.custom().read16(0x016u), 0xBB00u);
+
+    // CIA-A PRA ($BFE001): bit 6 (/FIR0) = 0, bit 7 (/FIR1) = 0
+    const uint8_t pra = a500.cia_a().read(0x00u);
+    EXPECT_EQ((pra & 0xC0u), 0x00u);
+
+    // Release Port 1 Fire2, keep Port 2 Fire2 -> only bit 14 low ($BF00)
+    a500.set_joystick_port(0, false, false, false, false, false, false);
+    a500.step_instruction();
+    EXPECT_EQ(a500.custom().read16(0x016u), 0xBF00u);
+    EXPECT_EQ((a500.cia_a().read(0x00u) & 0xC0u), 0x40u);
+}
+
+void test_shared_folder_amigados_packets() {
+    namespace fs = std::filesystem;
+    const fs::path root = "/tmp/ami_the_emu_shared_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "Sub", ec);
+    {
+        std::ofstream f(root / "hello.txt", std::ios::binary);
+        f << "Hello Amiga!";
+    }
+
+    amiga::Cia8520 cia_a(true), cia_b(false);
+    amiga::CustomChips custom;
+    amiga::AmigaBus bus(cia_a, cia_b, custom);
+    amiga::SharedFolderDevice sf;
+    sf.set_shared_folder(root.string(), "Mac");
+    bus.set_shared_folder(&sf);
+
+    // Zorro II Autoconfig at $E80000 -> configure at $EA0000
+    EXPECT_EQ(sf.handles_read(0xE80000u), true);
+    EXPECT_EQ(bus.read8(0xE80000u), 0xDFu);  // high nibble of 0xD1
+    EXPECT_EQ(bus.read8(0xE80002u), 0x1Fu);  // low nibble of 0xD1
+    bus.write8(0xE80048u, 0xEAu);
+    EXPECT_EQ(sf.handles_read(0xEA0000u), true);
+
+    auto write_be32 = [&](uint32_t addr, uint32_t v) {
+        bus.write8(addr, static_cast<uint8_t>((v >> 24) & 0xFFu));
+        bus.write8(addr + 1u, static_cast<uint8_t>((v >> 16) & 0xFFu));
+        bus.write8(addr + 2u, static_cast<uint8_t>((v >> 8) & 0xFFu));
+        bus.write8(addr + 3u, static_cast<uint8_t>(v & 0xFFu));
+    };
+    auto read_be32 = [&](uint32_t addr) -> uint32_t {
+        return (static_cast<uint32_t>(bus.read8(addr)) << 24) |
+               (static_cast<uint32_t>(bus.read8(addr + 1u)) << 16) |
+               (static_cast<uint32_t>(bus.read8(addr + 2u)) << 8) |
+               static_cast<uint32_t>(bus.read8(addr + 3u));
+    };
+    auto write_bstr = [&](uint32_t addr, const std::string& s) {
+        bus.write8(addr, static_cast<uint8_t>(s.size()));
+        for (size_t i = 0; i < s.size(); ++i) {
+            bus.write8(addr + 1u + static_cast<uint32_t>(i), static_cast<uint8_t>(s[i]));
+        }
+    };
+
+    const uint32_t pkt = 0x00020000u;
+    const uint32_t bstr_addr = 0x00021000u;
+    const uint32_t fh_addr = 0x00022000u;
+    const uint32_t io_buf = 0x00023000u;
+
+    // 1. ACTION_LOCATE_OBJECT ("HELLO.TXT" case-insensitive)
+    write_bstr(bstr_addr, "HELLO.TXT");
+    write_be32(pkt + 0x04u, 0x00010000u);  // dp_Port
+    write_be32(pkt + 0x08u, 8u);           // ACTION_LOCATE_OBJECT
+    write_be32(pkt + 0x14u, 0u);           // root lock
+    write_be32(pkt + 0x18u, bstr_addr >> 2);
+    bus.write32(0xEA0000u + 0xF010u, pkt);
+    const uint32_t lock = read_be32(pkt + 0x0Cu);
+    EXPECT_EQ(lock != 0u, true);
+
+    // 2. ACTION_FREE_LOCK
+    write_be32(pkt + 0x08u, 15u);
+    write_be32(pkt + 0x14u, lock);
+    bus.write32(0xEA0000u + 0xF010u, pkt);
+    EXPECT_EQ(static_cast<int32_t>(read_be32(pkt + 0x0Cu)), -1);
+
+    // 3. ACTION_FINDINPUT + ACTION_READ + ACTION_END
+    write_bstr(bstr_addr, "hello.txt");
+    write_be32(pkt + 0x08u, 1005u);
+    write_be32(pkt + 0x14u, fh_addr >> 2);
+    write_be32(pkt + 0x18u, 0u);
+    write_be32(pkt + 0x1Cu, bstr_addr >> 2);
+    bus.write32(0xEA0000u + 0xF010u, pkt);
+    EXPECT_EQ(static_cast<int32_t>(read_be32(pkt + 0x0Cu)), -1);
+
+    const uint32_t fid = read_be32(fh_addr + 0x24u);
+    write_be32(pkt + 0x08u, 82u);  // ACTION_READ
+    write_be32(pkt + 0x14u, fid);
+    write_be32(pkt + 0x18u, io_buf);
+    write_be32(pkt + 0x1Cu, 32u);
+    bus.write32(0xEA0000u + 0xF010u, pkt);
+    EXPECT_EQ(read_be32(pkt + 0x0Cu), 12u);
+    EXPECT_EQ(bus.read8(io_buf), static_cast<uint8_t>('H'));
+    EXPECT_EQ(bus.read8(io_buf + 11u), static_cast<uint8_t>('!'));
+
+    write_be32(pkt + 0x08u, 1007u);  // ACTION_END
+    write_be32(pkt + 0x14u, fid);
+    bus.write32(0xEA0000u + 0xF010u, pkt);
+
+    // 4. ACTION_FINDOUTPUT + ACTION_WRITE + ACTION_END ("out.txt")
+    write_bstr(bstr_addr, "out.txt");
+    write_be32(pkt + 0x08u, 1006u);
+    write_be32(pkt + 0x14u, fh_addr >> 2);
+    write_be32(pkt + 0x18u, 0u);
+    write_be32(pkt + 0x1Cu, bstr_addr >> 2);
+    bus.write32(0xEA0000u + 0xF010u, pkt);
+    EXPECT_EQ(static_cast<int32_t>(read_be32(pkt + 0x0Cu)), -1);
+
+    const uint32_t wfid = read_be32(fh_addr + 0x24u);
+    const char* msg = "OK123";
+    for (uint32_t i = 0; i < 5u; ++i) bus.write8(io_buf + i, static_cast<uint8_t>(msg[i]));
+    write_be32(pkt + 0x08u, 87u);  // ACTION_WRITE
+    write_be32(pkt + 0x14u, wfid);
+    write_be32(pkt + 0x18u, io_buf);
+    write_be32(pkt + 0x1Cu, 5u);
+    bus.write32(0xEA0000u + 0xF010u, pkt);
+    EXPECT_EQ(read_be32(pkt + 0x0Cu), 5u);
+
+    write_be32(pkt + 0x08u, 1007u);
+    write_be32(pkt + 0x14u, wfid);
+    bus.write32(0xEA0000u + 0xF010u, pkt);
+
+    {
+        std::ifstream verify(root / "out.txt", std::ios::binary);
+        std::string contents;
+        std::getline(verify, contents);
+        EXPECT_EQ(contents == "OK123", true);
+    }
+
+    fs::remove_all(root, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -768,6 +1054,9 @@ int main() {
     test_aga_bscan2_scan_doubling();
     test_blitter_line_octants();
     test_arf_snapshot_save_and_load();
+    test_adz_and_dms_floppy_images();
+    test_dual_joystick_ports_and_fire2();
+    test_shared_folder_amigados_packets();
 
     if (g_failures == 0) {
         std::printf("All Amiga boot tests passed.\n");

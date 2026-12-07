@@ -64,11 +64,16 @@ void CustomChips::reset() {
   colors_.fill(0);
   colors_aga_.fill(0xFF000000u);
   cop_hpos_ = 0;
+  joy0dat_ = 0;
+  joy0_active_ = false;
+  joy1dat_ = 0;
   mouse_x_ = 0;
   mouse_y_ = 0;
   pending_mouse_dx_ = 0;
   pending_mouse_dy_ = 0;
   mouse_right_ = false;
+  joy0_fire2_ = false;
+  joy1_fire2_ = false;
 
   diwstrt_ = 0x2C81;
   diwstop_ = 0x2CC1;
@@ -157,7 +162,7 @@ void CustomChips::write_chip16(uint32_t addr, uint16_t val) {
   chip_ram_[a + 1u] = static_cast<uint8_t>(val & 0xFFu);
 }
 
-void CustomChips::set_joy1(bool up, bool down, bool left, bool right) {
+static uint16_t encode_joydat(bool up, bool down, bool left, bool right) {
   uint16_t v = 0;
   if (right)
     v |= 0x0002u;
@@ -167,15 +172,29 @@ void CustomChips::set_joy1(bool up, bool down, bool left, bool right) {
     v |= 0x0001u;
   if (up != left)
     v |= 0x0100u;
-  joy1dat_ = v;
+  return v;
+}
+
+void CustomChips::set_joy0(bool up, bool down, bool left, bool right) {
+  joy0_active_ = up || down || left || right;
+  joy0dat_ = encode_joydat(up, down, left, right);
+}
+
+void CustomChips::set_joy1(bool up, bool down, bool left, bool right) {
+  joy1dat_ = encode_joydat(up, down, left, right);
 }
 
 void CustomChips::add_mouse_delta(int32_t dx, int32_t dy) {
+  joy0_active_ = false;
   pending_mouse_dx_ += dx;
   pending_mouse_dy_ += dy;
 }
 
 void CustomChips::set_mouse_right(bool right) { mouse_right_ = right; }
+
+void CustomChips::set_joy0_fire2(bool pressed) { joy0_fire2_ = pressed; }
+
+void CustomChips::set_joy1_fire2(bool pressed) { joy1_fire2_ = pressed; }
 
 uint16_t CustomChips::read16(uint16_t reg_offset) {
   const uint16_t reg = reg_offset & 0x1FEu;
@@ -199,14 +218,25 @@ uint16_t CustomChips::read16(uint16_t reg_offset) {
                ? 0x00F8u
                : (ecs_enabled_ ? 0x00FCu : 0xFFFFu); // LISAID=$00F8, ECS Super Denise=$00FC
   case 0x00A:
+    if (joy0_active_) {
+      return joy0dat_;
+    }
     return static_cast<uint16_t>((static_cast<uint16_t>(mouse_y_) << 8) |
                                  mouse_x_); // JOY0DAT
   case 0x00C:
     return joy1dat_; // JOY1DAT
   case 0x010:
     return adkcon_; // ADKCONR
-  case 0x016:
-    return mouse_right_ ? 0xFB00u : 0xFF00u; // POTGOR (bit 10 = /RMB)
+  case 0x016: {
+    uint16_t pot = 0xFF00u;
+    if (mouse_right_ || joy0_fire2_) {
+      pot &= static_cast<uint16_t>(~0x0400u); // Bit 10 = Port 1 /DATLY (RMB / Fire 2)
+    }
+    if (joy1_fire2_) {
+      pot &= static_cast<uint16_t>(~0x4000u); // Bit 14 = Port 2 /DATRY (Fire 2)
+    }
+    return pot; // POTGOR
+  }
   case 0x018: {                              // SERDATR
     const uint16_t rbf =
         (ser_rx_ready_ || ((intreq_ & (1u << 11)) != 0u)) ? 0x4000u : 0x0000u;

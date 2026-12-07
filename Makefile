@@ -7,8 +7,10 @@ CORE_SRCS := \
 	core/src/chipset/cia.cpp \
 	core/src/chipset/custom.cpp \
 	core/src/chipset/floppy.cpp \
+	core/src/chipset/floppy_formats.cpp \
 	core/src/chipset/gayle_ide.cpp \
 	core/src/chipset/hard_drive.cpp \
+	core/src/chipset/shared_folder.cpp \
 	core/src/memory/amiga_bus.cpp \
 	core/src/memory/rom_loader.cpp \
 	core/src/machine.cpp \
@@ -33,15 +35,15 @@ build/core/%.o: core/src/%.cpp
 
 $(TEST_M68K): tests/test_m68k.cpp $(CORE_OBJS)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(SANITIZE) tests/test_m68k.cpp $(CORE_OBJS) -o $@
+	$(CXX) $(CXXFLAGS) $(SANITIZE) tests/test_m68k.cpp $(CORE_OBJS) -lz -o $@
 
 $(TEST_BOOT): tests/test_amiga_boot.cpp $(CORE_OBJS)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(SANITIZE) tests/test_amiga_boot.cpp $(CORE_OBJS) -o $@
+	$(CXX) $(CXXFLAGS) $(SANITIZE) tests/test_amiga_boot.cpp $(CORE_OBJS) -lz -o $@
 
 $(PROBE_BIN): tools/kickstart_probe.cpp $(CORE_OBJS)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(SANITIZE) tools/kickstart_probe.cpp $(CORE_OBJS) -o $@
+	$(CXX) $(CXXFLAGS) $(SANITIZE) tools/kickstart_probe.cpp $(CORE_OBJS) -lz -o $@
 
 probe: $(PROBE_BIN)
 	./$(PROBE_BIN)
