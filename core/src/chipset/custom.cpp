@@ -961,7 +961,7 @@ void CustomChips::run_copper_line(uint16_t line) {
     const uint16_t ir1 = read_chip16(cop_pc_);
     const uint16_t ir2 = read_chip16(cop_pc_ + 2u);
 
-    if ((ir1 & 1u) != 0 && hpos >= 227) {
+    if (hpos >= 227) {
       cop_hpos_ = hpos - 227;
       return;
     }
