@@ -286,6 +286,11 @@ uint8_t AmigaBus::read8(uint32_t addr) {
         return read_rtc8(a);
     }
 
+    if (model_ == AmigaModel::A500 && a >= 0x00C00000u + slow_ram_.size() && a < 0x00E00000u) {
+        const uint16_t w = custom_.read16(static_cast<uint16_t>(a & 0x1FEu));
+        return static_cast<uint8_t>((a & 1u) ? (w & 0xFFu) : (w >> 8));
+    }
+
     if (model_ == AmigaModel::A4000) {
         if (a == 0x00DE0000u) return gary_coldstart_ & 0x80u;
         if (a == 0x00DE0001u) return gary_toenb_ & 0x80u;
@@ -330,6 +335,10 @@ uint16_t AmigaBus::read16(uint32_t addr) {
     const uint32_t a = (model_ == AmigaModel::A4000) ? addr : (addr & 0x00FFFFFFu);
     account_chip_wait(a, false);
     if (a >= 0xDF0000u && a < 0xE00000u) {
+        return custom_.read16(static_cast<uint16_t>(a & 0x1FEu));
+    }
+    if (model_ == AmigaModel::A500 && a >= 0x00C00000u + slow_ram_.size() && a < 0x00E00000u &&
+        !(a >= 0x00DC0000u && a < 0x00DD0000u)) {
         return custom_.read16(static_cast<uint16_t>(a & 0x1FEu));
     }
     if (((model_ == AmigaModel::A1200 || model_ == AmigaModel::A600) &&
@@ -436,6 +445,11 @@ void AmigaBus::write8(uint32_t addr, uint8_t val) {
         return;
     }
 
+    if (model_ == AmigaModel::A500 && a >= 0x00C00000u + slow_ram_.size() && a < 0x00E00000u) {
+        custom_.write16(static_cast<uint16_t>(a & 0x1FEu), static_cast<uint16_t>(val));
+        return;
+    }
+
     if (model_ == AmigaModel::A4000) {
         if (a == 0x00DE0000u) {
             gary_coldstart_ = val & 0x80u;
@@ -469,6 +483,11 @@ void AmigaBus::write16(uint32_t addr, uint16_t val) {
     const uint32_t a = (model_ == AmigaModel::A4000) ? addr : (addr & 0x00FFFFFFu);
     account_chip_wait(a, false);
     if (a >= 0xDF0000u && a < 0xE00000u) {
+        custom_.write16(static_cast<uint16_t>(a & 0x1FEu), val);
+        return;
+    }
+    if (model_ == AmigaModel::A500 && a >= 0x00C00000u + slow_ram_.size() && a < 0x00E00000u &&
+        !(a >= 0x00DC0000u && a < 0x00DD0000u)) {
         custom_.write16(static_cast<uint16_t>(a & 0x1FEu), val);
         return;
     }
