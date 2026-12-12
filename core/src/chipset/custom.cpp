@@ -1128,7 +1128,7 @@ void CustomChips::render_scanline(uint16_t line) {
                  ? ((bpl_fmode == 3u) ? 16u : 8u)
                  : ((bpl_fmode == 3u) ? 32u : ((bpl_fmode != 0u) ? 16u : 8u)));
   const uint16_t num_blocks =
-      static_cast<uint16_t>(((ddf_diff + fetch_step - 1u) / fetch_step) + 1u);
+      static_cast<uint16_t>((ddf_diff / fetch_step) + 1u);
   const uint16_t words_per_line =
       static_cast<uint16_t>(num_blocks * fetch_words);
 
