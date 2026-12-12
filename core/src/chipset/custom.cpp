@@ -1625,26 +1625,43 @@ void CustomChips::tick_audio(uint32_t cpu_cycles) {
       auto &ch = audio_[i];
       const bool ch_dma = master_dma && ((dmacon_ & (1u << i)) != 0);
 
-      if (ch_dma && !ch.dma_running) {
+      if (ch_dma && !ch.dma_armed) {
+        ch.dma_armed = true;
+        ch.dma_running = false;
+        // Real Paula waits until the next scanline's audio DMA slot (~227 CCK)
+        // before fetching the first word and asserting AUDx INTREQ.
+        ch.startup_cck = 227;
+        ch.current_sample = 0;
+      } else if (!ch_dma) {
+        ch.dma_armed = false;
+        ch.dma_running = false;
+        ch.startup_cck = 0;
+        continue;
+      }
+
+      if (!ch.dma_running) {
+        ch.startup_cck -= static_cast<int32_t>(cck);
+        if (ch.startup_cck > 0) {
+          continue;
+        }
         ch.dma_running = true;
         ch.pt = ch.lc;
-        ch.words_left = ch.len;
+        ch.words_left = ch.len ? static_cast<uint32_t>(ch.len) : 0x10000u;
         ch.sample_pair = read_chip16(ch.pt);
         ch.pt += 2u;
         if (ch.words_left > 0)
           --ch.words_left;
         ch.byte_idx = 0;
         ch.current_sample = static_cast<int8_t>(ch.sample_pair >> 8);
-        ch.per_counter = static_cast<int32_t>(ch.per ? ch.per : 65536u);
+        ch.per_counter = static_cast<int32_t>(ch.per ? ch.per : 65536u) + ch.startup_cck;
         intreq_ |= static_cast<uint16_t>(1u << (7u + i));
-      } else if (!ch_dma) {
-        ch.dma_running = false;
-        continue;
+        ch.startup_cck = 0;
+      } else {
+        ch.per_counter -= static_cast<int32_t>(cck);
       }
 
       const int32_t period = static_cast<int32_t>(
           std::max<uint16_t>(ch.per ? ch.per : 65535u, 60u));
-      ch.per_counter -= static_cast<int32_t>(cck);
       while (ch.per_counter <= 0) {
         ch.per_counter += period;
         ch.byte_idx ^= 1u;
@@ -1653,7 +1670,7 @@ void CustomChips::tick_audio(uint32_t cpu_cycles) {
         } else {
           if (ch.words_left == 0) {
             ch.pt = ch.lc;
-            ch.words_left = ch.len;
+            ch.words_left = ch.len ? static_cast<uint32_t>(ch.len) : 0x10000u;
             intreq_ |= static_cast<uint16_t>(1u << (7u + i));
           }
           ch.sample_pair = read_chip16(ch.pt);

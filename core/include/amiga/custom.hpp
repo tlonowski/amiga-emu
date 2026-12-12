@@ -95,12 +95,14 @@ public:
         uint16_t per = 0;
         uint16_t vol = 0;
         uint32_t pt = 0;
-        uint16_t words_left = 0;
+        uint32_t words_left = 0;
         uint16_t sample_pair = 0;
         int32_t per_counter = 0;
+        int32_t startup_cck = 0;
         int8_t current_sample = 0;
         uint8_t byte_idx = 0;
         bool dma_running = false;
+        bool dma_armed = false;
     };
 
     struct SpriteState {
