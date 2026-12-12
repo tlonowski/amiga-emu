@@ -582,9 +582,18 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
   case 0x100:
     bplcon0_ = val;
     break;
-  case 0x102:
+  case 0x102: {
+    if (bplcon1_events_.size() < 1024u) {
+      const int32_t ex =
+          copper_writing_
+              ? copper_write_x_
+              : (static_cast<int32_t>(line_cycle_acc_) -
+                 static_cast<int32_t>(VISIBLE_HSTART)) * 2;
+      bplcon1_events_.push_back({ex, val});
+    }
     bplcon1_ = val;
     break;
+  }
   case 0x104:
     bplcon2_ = val;
     break;
@@ -1192,17 +1201,42 @@ void CustomChips::render_scanline(uint16_t line) {
   const int32_t ddf_h_lores = static_cast<int32_t>(ddf_start * 2u) + ddf_delay;
   const int32_t base_x =
       (ddf_h_lores - static_cast<int32_t>(VISIBLE_HSTART)) * 2;
-  int32_t pf1_scroll = static_cast<int32_t>(bplcon1_ & 0x0Fu) * 2;
-  int32_t pf2_scroll = static_cast<int32_t>((bplcon1_ >> 4) & 0x0Fu) * 2;
-  if (aga_enabled_) {
-    pf1_scroll += static_cast<int32_t>((bplcon1_ >> 10) & 0x03u) * 32 +
-                  static_cast<int32_t>((bplcon1_ >> 9) & 0x01u);
-    pf2_scroll += static_cast<int32_t>((bplcon1_ >> 14) & 0x03u) * 32 +
-                  static_cast<int32_t>((bplcon1_ >> 13) & 0x01u);
+  size_t b1_i = 0;
+  uint16_t cur_bplcon1 = bplcon1_;
+  if (!bplcon1_events_.empty()) {
+    std::stable_sort(bplcon1_events_.begin(), bplcon1_events_.end(),
+                     [](const Bplcon1Event &a, const Bplcon1Event &b) {
+                       return a.x < b.x;
+                     });
+    cur_bplcon1 = bplcon1_snap_;
   }
-
-  const int32_t pf1_h0 = aga_enabled_ ? ((bplcon1_ >> 8) & 1) : 0;   // PF1H0 (35 ns)
-  const int32_t pf2_h0 = aga_enabled_ ? ((bplcon1_ >> 12) & 1) : 0;  // PF2H0 (35 ns)
+  auto decode_bplcon1 = [&](uint16_t b1, int32_t &out_pf1, int32_t &out_pf2,
+                            int32_t &out_h0_1, int32_t &out_h0_2) {
+    out_pf1 = static_cast<int32_t>(b1 & 0x0Fu) * 2;
+    out_pf2 = static_cast<int32_t>((b1 >> 4) & 0x0Fu) * 2;
+    if (aga_enabled_) {
+      out_pf1 += static_cast<int32_t>((b1 >> 10) & 0x03u) * 32 +
+                 static_cast<int32_t>((b1 >> 9) & 0x01u);
+      out_pf2 += static_cast<int32_t>((b1 >> 14) & 0x03u) * 32 +
+                 static_cast<int32_t>((b1 >> 13) & 0x01u);
+      out_h0_1 = (b1 >> 8) & 1;
+      out_h0_2 = (b1 >> 12) & 1;
+    } else {
+      out_h0_1 = 0;
+      out_h0_2 = 0;
+    }
+  };
+  int32_t pf1_scroll = 0;
+  int32_t pf2_scroll = 0;
+  int32_t pf1_h0 = 0;
+  int32_t pf2_h0 = 0;
+  decode_bplcon1(cur_bplcon1, pf1_scroll, pf2_scroll, pf1_h0, pf2_h0);
+  auto apply_bplcon1_events = [&](int32_t x) {
+    while (b1_i < bplcon1_events_.size() && bplcon1_events_[b1_i].x <= x) {
+      cur_bplcon1 = bplcon1_events_[b1_i++].val;
+      decode_bplcon1(cur_bplcon1, pf1_scroll, pf2_scroll, pf1_h0, pf2_h0);
+    }
+  };
 
   std::array<uint8_t, FB_WIDTH> line_idx{};
   if (shres) {
@@ -1211,6 +1245,7 @@ void CustomChips::render_scanline(uint16_t line) {
     const int32_t sclip_x1 = clip_x1 * 2;
     for (uint16_t w = 0; w < words_per_line; ++w) {
       const int32_t word_base = base_x * 2 + static_cast<int32_t>(w) * 16;
+      apply_bplcon1_events(word_base / 2);
       for (uint8_t p = 0; p < bpu; ++p) {
         const uint16_t word = read_chip16(bplpt_[p]);
         bplpt_[p] += 2u;
@@ -1264,6 +1299,7 @@ void CustomChips::render_scanline(uint16_t line) {
     for (uint16_t w = 0; w < words_per_line; ++w) {
       const int32_t word_base =
           base_x + static_cast<int32_t>(w) * (hires ? 16 : 32);
+      apply_bplcon1_events(word_base);
       for (uint8_t p = 0; p < bpu; ++p) {
         const uint16_t word = read_chip16(bplpt_[p]);
         bplpt_[p] += 2u;

@@ -440,6 +440,8 @@ private:
         colors_aga_snap_ = colors_aga_;
         color_events_.clear();
         color_events_overflow_ = false;
+        bplcon1_snap_ = bplcon1_;
+        bplcon1_events_.clear();
     }
     void run_blitter(uint16_t bltsize);
     void run_blitter_wh(uint16_t width, uint16_t height);
@@ -573,6 +575,12 @@ private:
     std::vector<ColorEvent> color_events_;
     std::array<uint16_t, 32> colors_snap_{};
     std::array<uint32_t, 256> colors_aga_snap_{};
+    struct Bplcon1Event {
+        int32_t x;
+        uint16_t val;
+    };
+    std::vector<Bplcon1Event> bplcon1_events_;
+    uint16_t bplcon1_snap_ = 0;
     bool copper_writing_ = false;
     bool color_events_overflow_ = false;
     int32_t copper_write_x_ = 0;

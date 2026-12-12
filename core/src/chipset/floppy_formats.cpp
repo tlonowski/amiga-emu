@@ -131,12 +131,11 @@ bool unpack_rle(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_len
                 dst[dp++] = 0x90u;
             } else {
                 if (sp >= src_len) return false;
-                uint8_t c = src[sp++];
+                const uint8_t c = src[sp++];
                 if (n == 0xFFu) {
-                    if (sp >= src_len) return false;
-                    n = static_cast<uint16_t>((static_cast<uint16_t>(c) << 8) | src[sp++]);
-                    if (sp >= src_len) return false;
-                    c = src[sp++];
+                    if (sp + 1u >= src_len) return false;
+                    n = static_cast<uint16_t>((static_cast<uint16_t>(src[sp]) << 8) | src[sp + 1u]);
+                    sp += 2u;
                 }
                 if (dp + n > dst_len) return false;
                 std::memset(dst + dp, c, n);
@@ -171,6 +170,10 @@ struct DmsDecoderState {
     std::array<uint16_t, 256> heavy_p_table{};
     std::array<uint16_t, 1020> left_node{};
     std::array<uint16_t, 1020> right_node{};
+    std::array<uint16_t, 64> p_left_node{};
+    std::array<uint16_t, 64> p_right_node{};
+    int heavy_c_n = 510;
+    int heavy_p_n = 32;
     uint16_t heavy_last_len = 0;
     bool heavy_initialized = false;
 
@@ -412,7 +415,8 @@ struct DmsDecoderState {
         return true;
     }
 
-    bool make_table(int nchar, const uint8_t* bitlen, int tablebits, uint16_t* table) {
+    bool make_table(int nchar, const uint8_t* bitlen, int tablebits, uint16_t* table,
+                    uint16_t* lnode, uint16_t* rnode, uint16_t max_nodes) {
         std::array<uint16_t, 17> count{};
         std::array<uint16_t, 17> weight{};
         std::array<uint16_t, 18> start{};
@@ -459,12 +463,12 @@ struct DmsDecoderState {
                 int l = len - tablebits;
                 while (l != 0) {
                     if (*p == 0u) {
-                        if (avail >= 1020u) return false;
-                        right_node[avail] = 0u;
-                        left_node[avail] = 0u;
+                        if (avail >= max_nodes) return false;
+                        rnode[avail] = 0u;
+                        lnode[avail] = 0u;
                         *p = avail++;
                     }
-                    p = (k & mask) ? &right_node[*p] : &left_node[*p];
+                    p = (k & mask) ? &rnode[*p] : &lnode[*p];
                     k <<= 1;
                     --l;
                 }
@@ -478,45 +482,47 @@ struct DmsDecoderState {
     bool read_heavy_tree_c(BitReader& br) {
         const int n = static_cast<int>(br.get(9));
         if (n <= 0 || n > 510) return false;
+        heavy_c_n = n;
         c_len.fill(0u);
         for (int i = 0; i < n; ++i) {
             c_len[i] = static_cast<uint8_t>(br.get(5));
         }
-        return make_table(n, c_len.data(), 12, heavy_c_table.data());
+        return make_table(n, c_len.data(), 12, heavy_c_table.data(), left_node.data(), right_node.data(), 1020u);
     }
 
     bool read_heavy_tree_p(BitReader& br) {
         const int n = static_cast<int>(br.get(5));
         if (n <= 0 || n > 32) return false;
+        heavy_p_n = n;
         pt_len.fill(0u);
         for (int i = 0; i < n; ++i) {
             pt_len[i] = static_cast<uint8_t>(br.get(4));
         }
-        return make_table(n, pt_len.data(), 8, heavy_p_table.data());
+        return make_table(n, pt_len.data(), 8, heavy_p_table.data(), p_left_node.data(), p_right_node.data(), 64u);
     }
 
     uint16_t decode_heavy_c(BitReader& br) {
         uint16_t j = heavy_c_table[br.peek(12)];
-        if (j < 510u) {
+        if (j < static_cast<uint16_t>(heavy_c_n)) {
             br.drop(c_len[j]);
         } else {
             br.drop(12);
             do {
                 j = (br.get(1) != 0u) ? right_node[j] : left_node[j];
-            } while (j >= 510u);
+            } while (j >= static_cast<uint16_t>(heavy_c_n));
         }
         return j;
     }
 
     uint16_t decode_heavy_p(BitReader& br) {
         uint16_t j = heavy_p_table[br.peek(8)];
-        if (j < 32u) {
+        if (j < static_cast<uint16_t>(heavy_p_n)) {
             br.drop(pt_len[j]);
         } else {
             br.drop(8);
             do {
-                j = (br.get(1) != 0u) ? right_node[j] : left_node[j];
-            } while (j >= 32u);
+                j = (br.get(1) != 0u) ? p_right_node[j] : p_left_node[j];
+            } while (j >= static_cast<uint16_t>(heavy_p_n));
         }
         return j;
     }
@@ -543,12 +549,12 @@ struct DmsDecoderState {
             } else {
                 const uint32_t j = static_cast<uint32_t>(c - 256u + 3u);
                 uint16_t i = decode_heavy_p(br);
-                if (i > 1u) {
-                    i = static_cast<uint16_t>((1u << (i - 1u)) | br.get(static_cast<int>(i - 1u)));
-                }
                 if (i == np) {
                     i = heavy_last_len;
                 } else {
+                    if (i > 1u) {
+                        i = static_cast<uint16_t>((1u << (i - 1u)) | br.get(static_cast<int>(i - 1u)));
+                    }
                     heavy_last_len = i;
                 }
                 uint16_t pos = static_cast<uint16_t>((heavy_loc - i - 1u) & mask);
@@ -601,7 +607,7 @@ bool decode_dms(const uint8_t* data, size_t size, std::vector<uint8_t>& out_adf)
         }
 
         const uint16_t track_num = read_be16(data + pos + 2u);
-        const uint16_t flags = read_be16(data + pos + 4u);
+        const uint16_t flags = data[pos + 12u];
         const uint16_t pklen1 = read_be16(data + pos + 6u);
         const uint16_t pklen2 = read_be16(data + pos + 8u);
         const uint16_t unpklen = read_be16(data + pos + 10u);
@@ -654,8 +660,12 @@ bool decode_dms(const uint8_t* data, size_t size, std::vector<uint8_t>& out_adf)
                 ok = state.unpack_heavy(src, pklen1, track_buf.data(), unpklen, flags);
                 break;
             case 6:  // HEAVY2
-                if (pklen2 > 0u && state.unpack_heavy(src, pklen1, inter.data(), pklen2, flags | 8u)) {
-                    ok = unpack_rle(inter.data(), pklen2, track_buf.data(), unpklen);
+                if ((flags & 4u) != 0u) {
+                    if (pklen2 > 0u && state.unpack_heavy(src, pklen1, inter.data(), pklen2, flags | 8u)) {
+                        ok = unpack_rle(inter.data(), pklen2, track_buf.data(), unpklen);
+                    }
+                } else {
+                    ok = state.unpack_heavy(src, pklen1, track_buf.data(), unpklen, flags | 8u);
                 }
                 break;
             default:
@@ -663,7 +673,7 @@ bool decode_dms(const uint8_t* data, size_t size, std::vector<uint8_t>& out_adf)
                 break;
         }
 
-        if (!ok || dms_checksum(track_buf.data(), unpklen) != usum || dms_crc16(track_buf.data(), unpklen) != dcrc) {
+        if (!ok || dms_checksum(track_buf.data(), unpklen) != usum || dms_crc16(src, pklen1) != dcrc) {
             out_adf.clear();
             return false;
         }

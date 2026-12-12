@@ -834,8 +834,8 @@ void test_adz_and_dms_floppy_images() {
     trk0_rle.push_back(0x00u);  // literal 0x90
     trk0_rle.push_back(0x90u);
     trk0_rle.push_back(0xFFu);  // 16-bit repeat count
-    push_be16(trk0_rle, 11263u);
     trk0_rle.push_back(0x55u);
+    push_be16(trk0_rle, 11263u);
 
     auto append_track = [&](uint16_t trk_num, uint8_t cmode, const std::vector<uint8_t>& packed, const std::vector<uint8_t>& raw) {
         const size_t hpos = dms.size();
@@ -848,7 +848,7 @@ void test_adz_and_dms_floppy_images() {
         dms.push_back(0u);
         dms.push_back(cmode);
         push_be16(dms, dms_sum(raw.data(), raw.size()));
-        push_be16(dms, dms_crc(raw.data(), raw.size()));
+        push_be16(dms, dms_crc(packed.data(), packed.size()));
         const uint16_t tcrc = dms_crc(dms.data() + hpos, 18u);
         push_be16(dms, tcrc);
         dms.insert(dms.end(), packed.begin(), packed.end());
