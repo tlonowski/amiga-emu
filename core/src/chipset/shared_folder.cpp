@@ -10,6 +10,12 @@ namespace amiga {
 
 namespace {
 
+std::string to_lower_ascii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
 uint32_t read_be32_bus(Bus& bus, uint32_t addr) {
     return (static_cast<uint32_t>(bus.read8(addr)) << 24) |
            (static_cast<uint32_t>(bus.read8(addr + 1u)) << 16) |
@@ -537,12 +543,19 @@ std::filesystem::path SharedFolderDevice::resolve_amiga_path(uint32_t base_lock_
         }
     }
 
-    // Strip optional "MAC0:" or "Mac:" device/volume prefix
+    // Strip optional device/volume/assign prefix (e.g. "MAC0:", "Mac:", "C:", "DEVS:").
+    // Only reset `cur` to root when no base_lock was provided (device/volume access),
+    // or when the prefix explicitly names this device/volume; for AmigaDOS assigns
+    // (`C:`, `DEVS:`, `LIBS:`, `S:`, etc.), AmigaDOS passes the assign's lock in
+    // `base_lock_bptr` and expects resolution relative to that lock.
     std::string rel = amiga_path;
     const size_t colon = rel.find(':');
     if (colon != std::string::npos) {
+        const std::string prefix = to_lower_ascii(rel.substr(0, colon));
         rel = rel.substr(colon + 1u);
-        cur = root_canonical_;
+        if (base_lock_bptr == 0u || prefix == "mac0" || prefix == to_lower_ascii(volume_name_)) {
+            cur = root_canonical_;
+        }
     }
 
     // Parse AmigaDOS path components (empty segment after '/' or leading '/' = parent dir!)

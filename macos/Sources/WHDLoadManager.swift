@@ -138,6 +138,44 @@ enum WHDLoadManager {
                 _ = amiga_export_plain_kickstart(srcPath, dstURL.path)
             }
         }
+
+        // Also copy .RTB / .PAT relocation tables from skick346.lha if present
+        if let rtbDir = ensureCachedSkickKickstarts(),
+           let rtbItems = try? fm.contentsOfDirectory(atPath: rtbDir.path) {
+            for item in rtbItems {
+                let ext = (item as NSString).pathExtension.lowercased()
+                guard ext == "rtb" || ext == "pat" else { continue }
+                let srcURL = rtbDir.appendingPathComponent(item)
+                let dstURL = devsKick.appendingPathComponent(item)
+                if !fm.fileExists(atPath: dstURL.path) {
+                    try? fm.copyItem(at: srcURL, to: dstURL)
+                }
+            }
+        }
+    }
+
+    private static func ensureCachedSkickKickstarts() -> URL? {
+        let fm = FileManager.default
+        let skickDir = URL(fileURLWithPath: tempRootPath, isDirectory: true)
+            .appendingPathComponent("Skick", isDirectory: true)
+        let kickSub = skickDir.appendingPathComponent("Kickstarts", isDirectory: true)
+        if fm.fileExists(atPath: kickSub.path) {
+            return kickSub
+        }
+        guard let whdItems = try? fm.contentsOfDirectory(atPath: AmigaPaths.whdloadDirectoryPath) else {
+            return nil
+        }
+        let skickArchive = whdItems
+            .sorted()
+            .first { $0.lowercased().hasPrefix("skick") && ($0.lowercased().hasSuffix(".lha") || $0.lowercased().hasSuffix(".lzh")) }
+        guard let archiveName = skickArchive else { return nil }
+        let archivePath = (AmigaPaths.whdloadDirectoryPath as NSString).appendingPathComponent(archiveName)
+        try? fm.createDirectory(at: skickDir, withIntermediateDirectories: true)
+        if (try? extractArchive(lhaPath: archivePath, into: skickDir.path)) != nil,
+           fm.fileExists(atPath: kickSub.path) {
+            return kickSub
+        }
+        return nil
     }
 
     private static func extractArchive(lhaPath: String, into destDir: String) throws {
@@ -145,7 +183,7 @@ enum WHDLoadManager {
             return
         }
         if FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/lha"),
-           runExtractor("/opt/homebrew/bin/lha", args: ["-x", "-w=\(destDir)", lhaPath]) {
+           runExtractor("/opt/homebrew/bin/lha", args: ["xw=\(destDir)", lhaPath]) {
             return
         }
         if FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/unar"),
@@ -187,10 +225,8 @@ enum WHDLoadManager {
         let subdirs = items.filter {
             (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
         }
-        let files = items.filter {
-            (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true
-        }
-        if subdirs.count == 1 && files.isEmpty {
+        let hasRootSlave = items.contains { $0.pathExtension.lowercased() == "slave" }
+        if !hasRootSlave && subdirs.count == 1 {
             return subdirs[0]
         }
         return root
