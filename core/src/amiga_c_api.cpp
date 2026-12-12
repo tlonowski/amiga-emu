@@ -498,3 +498,25 @@ void amiga_set_pc(AmigaMachine* machine, uint32_t val) {
         machine->a500.cpu().set_pc(val);
     }
 }
+
+int amiga_identify_kickstart_path(const char* path, AmigaKickstartInfo* out_info) {
+    if (!path || !out_info) return 0;
+    std::memset(out_info, 0, sizeof(*out_info));
+    out_info->model = -1;
+    const auto info = amiga::identify_kickstart_file(path);
+    out_info->valid = info.valid ? 1 : 0;
+    out_info->encrypted = info.encrypted ? 1 : 0;
+    out_info->model = info.model;
+    out_info->version = info.version;
+    out_info->revision = info.revision;
+    out_info->crc32 = info.crc32;
+    out_info->size_bytes = info.size_bytes;
+    out_info->priority = info.priority;
+    if (!info.label.empty()) {
+        std::snprintf(out_info->label, sizeof(out_info->label), "%s", info.label.c_str());
+    }
+    if (!info.error.empty()) {
+        std::snprintf(out_info->error, sizeof(out_info->error), "%s", info.error.c_str());
+    }
+    return info.valid ? 1 : 0;
+}

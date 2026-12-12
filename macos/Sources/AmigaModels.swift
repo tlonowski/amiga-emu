@@ -1,4 +1,66 @@
 import Foundation
+import AmigaCore
+
+struct KickstartScanResult {
+    let path: String
+    let valid: Bool
+    let encrypted: Bool
+    let modelCode: Int32
+    let version: UInt16
+    let revision: UInt16
+    let crc32: UInt32
+    let priority: Int32
+    let label: String
+    let error: String
+}
+
+enum KickstartScanner {
+    static func identify(path: String) -> KickstartScanResult {
+        var info = AmigaKickstartInfo()
+        let ok = amiga_identify_kickstart_path(path, &info) != 0
+        let labelStr = withUnsafePointer(to: &info.label) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 96) { String(cString: $0) }
+        }
+        let errorStr = withUnsafePointer(to: &info.error) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 160) { String(cString: $0) }
+        }
+        return KickstartScanResult(
+            path: path,
+            valid: ok,
+            encrypted: info.encrypted != 0,
+            modelCode: info.model,
+            version: info.version,
+            revision: info.revision,
+            crc32: info.crc32,
+            priority: info.priority,
+            label: labelStr,
+            error: errorStr
+        )
+    }
+
+    static func bestRomPath(for model: AmigaModelType, in directory: String = AmigaPaths.appRoot + "/Kickstart") -> String? {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(atPath: directory) else { return nil }
+        var bestPath: String?
+        var bestPriority: Int32 = -1
+        for item in items.sorted() {
+            let lower = item.lowercased()
+            if item.hasPrefix(".") || lower == "rom.key" || lower.hasSuffix(".txt") || lower.hasSuffix(".md") {
+                continue
+            }
+            let fullPath = (directory as NSString).appendingPathComponent(item)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: fullPath, isDirectory: &isDir), !isDir.boolValue else { continue }
+            let res = identify(path: fullPath)
+            guard res.valid, res.modelCode == model.modelCode else { continue }
+            if res.priority > bestPriority {
+                bestPriority = res.priority
+                bestPath = fullPath
+            }
+        }
+        return bestPath
+    }
+}
 
 enum AmigaModelType: String, CaseIterable, Codable {
     case a500 = "Amiga 500"
@@ -77,7 +139,7 @@ final class AmigaProfileConfig {
         if FileManager.default.fileExists(atPath: model.defaultRomPath) {
             self.romPath = model.defaultRomPath
         } else {
-            self.romPath = ""
+            self.romPath = KickstartScanner.bestRomPath(for: model) ?? ""
         }
         self.floppies = [FloppyDriveSlot(unit: 0, diskPath: nil)]
         self.hardDrives = []
@@ -168,7 +230,14 @@ enum ConfigStore {
         let fm = FileManager.default
         guard let data = try? Data(contentsOf: configURL),
               let decoded = try? JSONDecoder().decode(PersistedConfig.self, from: data) else {
-            return (active, result)
+            for model in AmigaModelType.allCases {
+            if let cfg = result[model], (cfg.romPath.isEmpty || !fm.fileExists(atPath: cfg.romPath)) {
+                if let autoPath = KickstartScanner.bestRomPath(for: model) {
+                    cfg.romPath = autoPath
+                }
+            }
+        }
+        return (active, result)
         }
 
         active = decoded.activeModel
@@ -198,6 +267,13 @@ enum ConfigStore {
             }
             if let chip2mb = saved.a600Chip2MB {
                 cfg.a600Chip2MB = chip2mb
+            }
+        }
+        for model in AmigaModelType.allCases {
+            if let cfg = result[model], (cfg.romPath.isEmpty || !fm.fileExists(atPath: cfg.romPath)) {
+                if let autoPath = KickstartScanner.bestRomPath(for: model) {
+                    cfg.romPath = autoPath
+                }
             }
         }
         return (active, result)

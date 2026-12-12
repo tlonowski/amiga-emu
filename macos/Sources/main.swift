@@ -370,8 +370,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         amiga_set_a600_chip_ram_2mb(machine, profile.a600Chip2MB ? 1 : 0)
         amiga_set_model(machine, profile.model.modelCode)
         amiga_set_fast_ram_mb(machine, UInt32(profile.fastRamMB))
-        if FileManager.default.fileExists(atPath: profile.romPath) {
-            _ = amiga_load_kickstart_path(machine, profile.romPath)
+        if profile.romPath.isEmpty || !FileManager.default.fileExists(atPath: profile.romPath) {
+            if let autoRom = KickstartScanner.bestRomPath(for: profile.model) {
+                profile.romPath = autoRom
+                saveConfig()
+            }
+        }
+        var romLoaded = false
+        var romErrorDetail = ""
+        if !profile.romPath.isEmpty && FileManager.default.fileExists(atPath: profile.romPath) {
+            let scan = KickstartScanner.identify(path: profile.romPath)
+            if amiga_load_kickstart_path(machine, profile.romPath) != 0 {
+                romLoaded = true
+            } else {
+                romErrorDetail = scan.error
+            }
+        }
+        if !romLoaded {
+            let capturedProfile = profile
+            let capturedDetail = romErrorDetail
+            DispatchQueue.main.async { [weak self] in
+                self?.presentMissingRomAlert(for: capturedProfile, errorDetail: capturedDetail)
+            }
         }
         for u in 0..<4 {
             if let slot = profile.floppies.first(where: { $0.unit == u }) {
@@ -935,6 +955,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url {
+            let scan = KickstartScanner.identify(path: url.path)
+            if !scan.valid {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = L10n.t("Nierozpoznany plik Kickstart ROM", "Unrecognized Kickstart ROM")
+                alert.informativeText = scan.error.isEmpty
+                    ? L10n.t("Wybrany plik nie wygląda na poprawny Kickstart ROM.", "The selected file does not look like a valid Kickstart ROM.")
+                    : scan.error
+                alert.runModal()
+                return
+            }
             profile.romPath = url.path
             leftVC.reloadUI()
             saveConfig()
@@ -946,6 +977,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 amiga_reset(machine)
                 window.makeFirstResponder(metalView)
             }
+        }
+    }
+
+    func sidebarDidRequestRomAutoDetect(for profile: AmigaProfileConfig) {
+        if let found = KickstartScanner.bestRomPath(for: profile.model) {
+            profile.romPath = found
+            leftVC.reloadUI()
+            saveConfig()
+            if profile.model == activeModel && amiga_load_kickstart_path(machine, found) != 0 {
+                amiga_clear_hdfs(machine)
+                for hd in profile.hardDrives {
+                    _ = amiga_add_hdf_path(machine, hd.imagePath)
+                }
+                amiga_reset(machine)
+                window.makeFirstResponder(metalView)
+            }
+        } else {
+            presentMissingRomAlert(for: profile, errorDetail: "")
+        }
+    }
+
+    private func presentMissingRomAlert(for profile: AmigaProfileConfig, errorDetail: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = L10n.t(
+            "Brak lub błąd Kickstart ROM dla \(profile.model.rawValue)",
+            "Missing or invalid Kickstart ROM for \(profile.model.rawValue)"
+        )
+        let kickDir = AmigaPaths.appRoot + "/Kickstart"
+        if !errorDetail.isEmpty {
+            alert.informativeText = L10n.t(
+                "\(errorDetail)\n\nWrzuć odpowiedni plik Kickstart ROM (dowolna nazwa — emulator rozpozna go po zawartości) do katalogu:\n\(kickDir)",
+                "\(errorDetail)\n\nPlace a matching Kickstart ROM (any filename — detected by content) in:\n\(kickDir)"
+            )
+        } else {
+            alert.informativeText = L10n.t(
+                "Nie znaleziono pasującego ROM-u dla \(profile.model.rawValue).\n\nWrzuć plik Kickstart ROM (dowolna nazwa — emulator rozpozna go automatycznie po zawartości; obsługiwane są też szyfrowane ROM-y z rom.key) do katalogu:\n\(kickDir)",
+                "No matching Kickstart ROM found for \(profile.model.rawValue).\n\nPlace a Kickstart ROM (any filename — auto-detected by content; encrypted Amiga Forever ROMs with rom.key are also supported) in:\n\(kickDir)"
+            )
+        }
+        alert.addButton(withTitle: L10n.t("Wybierz ROM...", "Choose ROM..."))
+        alert.addButton(withTitle: L10n.t("Otwórz folder Kickstart", "Open Kickstart Folder"))
+        alert.addButton(withTitle: L10n.t("Później", "Later"))
+        let resp = alert.runModal()
+        if resp == .alertFirstButtonReturn {
+            sidebarDidRequestRomPick(for: profile)
+        } else if resp == .alertSecondButtonReturn {
+            AmigaPaths.ensureDirectoryStructure()
+            NSWorkspace.shared.open(URL(fileURLWithPath: kickDir))
         }
     }
 

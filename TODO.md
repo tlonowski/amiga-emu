@@ -1,5 +1,11 @@
 # Ami the Emu — TODO
 
+## Do zrobienia (priorytetowo)
+- [ ] **Sieć z pudełka (`bsdsocket.library`):** wbudowana emulacja `bsdsocket.library` przekierowująca wywołania TCP/IP Amigi bezpośrednio na stos sieciowy macOS/iOS (Aminet, FTP, BBS-y, przeglądarki bez ręcznej konfiguracji Miami/Roadshow).
+- [ ] **Automatyczne profile i konfiguracja per gra (macOS):** zapamiętywanie modelu (A500/A600/A1200/A4000), konfiguracji RAM i trybu wejścia pod konkretną grę/dyskietkę (na wzór `GameProfilesManager` z iOS) oraz opcjonalne auto-rozpoznawanie wymagań.
+- [ ] **Obsługa paczek WHDLoad (`.lha`):** bezpośrednie uruchamianie gier z archiwów `.lha` bez ręcznego konfigurowania Workbencha i żonglowania dyskietkami, z zachowaniem zapisów stanu/high-score'ów.
+- [ ] **Płynne przechwytywanie myszy (*Seamless Mouse* / *Mouse Grab*):** automatyczne lub jednoprzyciskowe przechodzenie kursora w Workbenchu oraz pewne przechwytywanie ruchu relatywnego w grach na macOS (również na wielu monitorach i w trybie pełnoekranowym).
+
 ## Zgodność sprzętowa A500 / OCS
 - [x] **Emulacja *cycle-exact* magistrali i DMA:** podział wykonania instrukcji na cykle szyny oraz spowalnianie 68000 przez kradzież cykli DMA (bitplany, Copper, Blitter, Audio, Disk) — kluczowe dla wymagających dem scenowych i trików z wiązką w połowie linii.
 - [x] **Cyklotaktowany Blitter:** rozłożenie pracy Blittera na kolejne cykle DMA zamiast natychmiastowego wykonywania w momencie zapisu `BLTSIZE`.

@@ -1,4 +1,5 @@
 #include "amiga/machine.hpp"
+#include "amiga/rom_loader.hpp"
 #include "amiga/floppy_formats.hpp"
 #include "amiga/shared_folder.hpp"
 
@@ -1036,6 +1037,62 @@ void test_shared_folder_amigados_packets() {
 
 }  // namespace
 
+void test_kickstart_identification() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() / "amiga_emu_kick_test";
+    fs::create_directories(tmp_dir);
+
+    // 1. Plain 256 KB Kickstart header (ver 34.5)
+    std::vector<uint8_t> rom(262144, 0);
+    rom[0] = 0x11; rom[1] = 0x11; rom[2] = 0x4E; rom[3] = 0xF9;
+    rom[12] = 0x00; rom[13] = 34; rom[14] = 0x00; rom[15] = 5;
+    const fs::path plain_path = tmp_dir / "custom_kick.bin";
+    {
+        std::ofstream f(plain_path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(rom.data()), static_cast<std::streamsize>(rom.size()));
+    }
+    const auto info1 = amiga::identify_kickstart_file(plain_path.string());
+    EXPECT_EQ(info1.valid, true);
+    EXPECT_EQ(info1.encrypted, false);
+    EXPECT_EQ(info1.model, 0);
+    EXPECT_EQ(info1.version, 34u);
+    EXPECT_EQ(info1.revision, 5u);
+
+    // 2. Encrypted AMIROMTYPE1 without rom.key -> diagnostic error
+    const std::string key = "TESTKEY";
+    const fs::path enc_path = tmp_dir / "enc_a1200.rom";
+    std::vector<uint8_t> rom512(524288, 0);
+    rom512[0] = 0x11; rom512[1] = 0x14; rom512[2] = 0x4E; rom512[3] = 0xF9;
+    rom512[12] = 0x00; rom512[13] = 40; rom512[14] = 0x00; rom512[15] = 68;
+    {
+        std::ofstream f(enc_path, std::ios::binary);
+        f.write("AMIROMTYPE1", 11);
+        for (size_t i = 0; i < rom512.size(); ++i) {
+            const uint8_t enc_b = rom512[i] ^ static_cast<uint8_t>(key[i % key.size()]);
+            f.put(static_cast<char>(enc_b));
+        }
+    }
+    const auto info_no_key = amiga::identify_kickstart_file(enc_path.string());
+    EXPECT_EQ(info_no_key.valid, false);
+    EXPECT_EQ(info_no_key.encrypted, true);
+    EXPECT_EQ(info_no_key.error.empty(), false);
+
+    // 3. Encrypted AMIROMTYPE1 with rom.key -> identified as A1200 from filename hint + header
+    const fs::path key_path = tmp_dir / "rom.key";
+    {
+        std::ofstream f(key_path, std::ios::binary);
+        f.write(key.data(), static_cast<std::streamsize>(key.size()));
+    }
+    const auto info_enc_ok = amiga::identify_kickstart_file(enc_path.string());
+    EXPECT_EQ(info_enc_ok.valid, true);
+    EXPECT_EQ(info_enc_ok.encrypted, true);
+    EXPECT_EQ(info_enc_ok.model, 2);
+    EXPECT_EQ(info_enc_ok.version, 40u);
+    EXPECT_EQ(info_enc_ok.revision, 68u);
+
+    fs::remove_all(tmp_dir);
+}
+
 int main() {
     test_ovl_boot_and_cia_irq();
     test_zorro2_fast_ram_autoconfig();
@@ -1057,6 +1114,7 @@ int main() {
     test_adz_and_dms_floppy_images();
     test_dual_joystick_ports_and_fire2();
     test_shared_folder_amigados_packets();
+    test_kickstart_identification();
 
     if (g_failures == 0) {
         std::printf("All Amiga boot tests passed.\n");

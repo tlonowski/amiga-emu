@@ -10,6 +10,7 @@ protocol LeftSidebarDelegate: AnyObject {
     func sidebarDidRequestActionReplayMonitor()
     func sidebarDidSelectModel(_ model: AmigaModelType)
     func sidebarDidRequestRomPick(for profile: AmigaProfileConfig)
+    func sidebarDidRequestRomAutoDetect(for profile: AmigaProfileConfig)
     func sidebarDidRequestInsertFloppy(unit: Int, for profile: AmigaProfileConfig)
     func sidebarDidRequestCreateBlankFloppy(unit: Int, for profile: AmigaProfileConfig)
     func sidebarDidEjectFloppy(unit: Int, for profile: AmigaProfileConfig)
@@ -703,14 +704,43 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
 
         // 1. Kickstart ROM
         hardwareStack.addArrangedSubview(makeSubTitle("Kickstart ROM"))
-        let romName = URL(fileURLWithPath: profile.romPath).lastPathComponent
+        let hasRomFile = !profile.romPath.isEmpty && FileManager.default.fileExists(atPath: profile.romPath)
+        let romName = hasRomFile
+            ? URL(fileURLWithPath: profile.romPath).lastPathComponent
+            : L10n.t("Brak pliku ROM", "No ROM file")
         let romRow = makeRow(
             icon: "memorychip",
             title: romName,
             buttonTitle: L10n.t("Zmień", "Change"),
             action: #selector(onPickRom)
         )
+        let autoBtn = NSButton(title: "Auto", target: self, action: #selector(onAutoDetectRom))
+        autoBtn.bezelStyle = .inline
+        autoBtn.controlSize = .small
+        autoBtn.setContentHuggingPriority(.required, for: .horizontal)
+        (romRow as? NSStackView)?.addArrangedSubview(autoBtn)
         hardwareStack.addArrangedSubview(romRow)
+
+        let romStatusLabel = NSTextField(labelWithString: "")
+        romStatusLabel.font = .systemFont(ofSize: 10.5)
+        romStatusLabel.lineBreakMode = .byTruncatingMiddle
+        if !hasRomFile {
+            romStatusLabel.stringValue = L10n.t("Wrzuć ROM do ~/AmigaEmu/Kickstart", "Drop ROM into ~/AmigaEmu/Kickstart")
+            romStatusLabel.textColor = .systemOrange
+        } else {
+            let scan = KickstartScanner.identify(path: profile.romPath)
+            if !scan.valid {
+                romStatusLabel.stringValue = scan.error.isEmpty ? L10n.t("Nierozpoznany plik ROM", "Unrecognized ROM file") : scan.error
+                romStatusLabel.textColor = .systemOrange
+            } else if scan.modelCode >= 0 && scan.modelCode != profile.model.modelCode {
+                romStatusLabel.stringValue = scan.label + L10n.t(" (inny model!)", " (different model!)")
+                romStatusLabel.textColor = .systemOrange
+            } else {
+                romStatusLabel.stringValue = scan.label
+                romStatusLabel.textColor = .secondaryLabelColor
+            }
+        }
+        hardwareStack.addArrangedSubview(romStatusLabel)
 
         // 2. Stacje dyskietek DF0..DF3
         hardwareStack.addArrangedSubview(makeSubTitle(L10n.t("Stacje dyskietek", "Floppy Drives")))
@@ -952,6 +982,10 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
 
     @objc private func onPickRom() {
         if let p = profiles[selectedModel] { delegate?.sidebarDidRequestRomPick(for: p) }
+    }
+
+    @objc private func onAutoDetectRom() {
+        if let p = profiles[selectedModel] { delegate?.sidebarDidRequestRomAutoDetect(for: p) }
     }
 
     @objc private func onInsertFloppy(_ sender: NSButton) {

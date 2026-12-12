@@ -72,6 +72,21 @@ void amiga_set_a_reg(AmigaMachine* machine, int reg, uint32_t val);
 uint16_t amiga_get_sr(const AmigaMachine* machine);
 void amiga_set_pc(AmigaMachine* machine, uint32_t val);
 
+typedef struct AmigaKickstartInfo {
+    int valid;
+    int encrypted;
+    int model;          // 0=A500, 1=A600, 2=A1200, 3=A4000, -1=unknown
+    uint16_t version;
+    uint16_t revision;
+    uint32_t crc32;
+    uint32_t size_bytes;
+    int priority;
+    char label[96];
+    char error[160];
+} AmigaKickstartInfo;
+
+int amiga_identify_kickstart_path(const char* path, AmigaKickstartInfo* out_info);
+
 #ifdef __cplusplus
 }
 #endif
