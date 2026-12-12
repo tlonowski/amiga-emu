@@ -133,7 +133,12 @@ void amiga_detach_gayle_ide(AmigaMachine* machine) {
 
 void amiga_set_shared_folder_path(AmigaMachine* machine, const char* path, const char* volume_name) {
     if (!machine) return;
-    machine->a500.set_shared_folder(path ? path : "", (volume_name && volume_name[0]) ? volume_name : "Mac");
+    machine->a500.set_shared_folder(path ? path : "", (volume_name && volume_name[0]) ? volume_name : "Mac", false);
+}
+
+void amiga_set_shared_folder_bootable(AmigaMachine* machine, const char* path, const char* volume_name, int bootable) {
+    if (!machine) return;
+    machine->a500.set_shared_folder(path ? path : "", (volume_name && volume_name[0]) ? volume_name : "Mac", bootable != 0);
 }
 
 const char* amiga_get_shared_folder_path(const AmigaMachine* machine) {
@@ -519,4 +524,14 @@ int amiga_identify_kickstart_path(const char* path, AmigaKickstartInfo* out_info
         std::snprintf(out_info->error, sizeof(out_info->error), "%s", info.error.c_str());
     }
     return info.valid ? 1 : 0;
+}
+
+int amiga_export_plain_kickstart(const char* src_path, const char* dst_path) {
+    if (!src_path || !dst_path) return 0;
+    std::vector<uint8_t> rom;
+    if (!amiga::load_kickstart_file(src_path, rom)) return 0;
+    std::ofstream f(dst_path, std::ios::binary | std::ios::trunc);
+    if (!f) return 0;
+    f.write(reinterpret_cast<const char*>(rom.data()), static_cast<std::streamsize>(rom.size()));
+    return static_cast<bool>(f) ? 1 : 0;
 }

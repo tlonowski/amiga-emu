@@ -18,7 +18,8 @@ class Bus;
 class SharedFolderDevice {
 public:
     void reset();
-    void set_shared_folder(const std::string& path, const std::string& volume_name = "Mac");
+    void set_shared_folder(const std::string& path, const std::string& volume_name = "Mac", bool bootable = false);
+    bool bootable() const { return bootable_; }
     const std::string& shared_folder_path() const { return root_path_str_; }
     const std::string& volume_name() const { return volume_name_; }
     bool enabled() const { return !root_path_str_.empty(); }
@@ -76,6 +77,7 @@ private:
 
     bool configured_ = false;
     bool shut_up_ = false;
+    bool bootable_ = false;
     uint32_t base_addr_ = 0;
     uint32_t dos_base_ = 0;
     uint8_t activity_frames_ = 0;

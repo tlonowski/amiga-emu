@@ -1198,39 +1198,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func diskBrowserDidSelectWHDLoad(_ path: String) {
         do {
-            let pkg = try WHDLoadManager.preparePackage(lhaPath: path)
-            amiga_set_shared_folder_path(machine, pkg.gameDirPath, "Mac")
-            let profile = profiles[activeModel]
-            let hasHardDrive = !(profile?.hardDrives.isEmpty ?? true)
-            if hasHardDrive {
-                amiga_reset(machine)
-                window.makeFirstResponder(metalView)
-            }
-            let pkgTitle = URL(fileURLWithPath: path).lastPathComponent
-            let slaveText = pkg.slaveName ?? L10n.t("(nie znaleziono pliku .slave)", "(no .slave file found)")
-            let alert = NSAlert()
-            alert.alertStyle = .informational
-            alert.messageText = L10n.t("Przygotowano paczkę WHDLoad: \(pkgTitle)", "Prepared WHDLoad package: \(pkgTitle)")
-            if hasHardDrive {
+            let pkg = try WHDLoadManager.prepareBootablePackage(lhaPath: path)
+            guard pkg.hasWHDLoadBinary else {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = L10n.t("Brak pliku WHDLoad", "Missing WHDLoad Runtime")
                 alert.informativeText = L10n.t(
-                    "Rozpakowano do:\n\(pkg.gameDirPath)\n\nKatalog został zamontowany w Amidze jako dysk Mac: (Slave: \(slaveText)).\n\nPo starcie systemu wpisz w Shellu:\nExecute Mac:\(pkg.scriptName)",
-                    "Extracted to:\n\(pkg.gameDirPath)\n\nMounted in Amiga as Mac: (Slave: \(slaveText)).\n\nOnce Workbench boots, run in Shell:\nExecute Mac:\(pkg.scriptName)"
+                    "Aby uruchamiać paczki WHDLoad bezpośrednio, umieść plik WHDLoad_usr_small.lha (lub WHDLoad_usr.lha) w katalogu:\n\(AmigaPaths.whdloadDirectoryPath)",
+                    "To auto-boot WHDLoad packages, place WHDLoad_usr_small.lha (or WHDLoad_usr.lha) in:\n\(AmigaPaths.whdloadDirectoryPath)"
                 )
-            } else {
-                alert.informativeText = L10n.t(
-                    "Rozpakowano do:\n\(pkg.gameDirPath)\n\nKatalog został zamontowany jako Mac: (Slave: \(slaveText)).\n\nAby uruchomić grę WHDLoad, podepnij w lewym panelu dysk twardy (.hdf) z systemem Workbench i programem C:WHDLoad, a następnie wpisz:\nExecute Mac:\(pkg.scriptName)",
-                    "Extracted to:\n\(pkg.gameDirPath)\n\nMounted as Mac: (Slave: \(slaveText)).\n\nTo run WHDLoad games, attach a bootable .hdf with Workbench and C:WHDLoad in the left sidebar, then run:\nExecute Mac:\(pkg.scriptName)"
-                )
+                alert.runModal()
+                return
             }
-            alert.addButton(withTitle: "OK")
-            alert.addButton(withTitle: L10n.t("Otwórz w Finderze", "Reveal in Finder"))
-            if alert.runModal() == .alertSecondButtonReturn {
-                NSWorkspace.shared.open(URL(fileURLWithPath: pkg.gameDirPath))
+            // Eject floppies so boot goes straight to Mac: WHDLoad package
+            for u in 0..<4 {
+                amiga_eject_adf_unit(machine, Int32(u))
             }
+            amiga_set_shared_folder_bootable(machine, pkg.gameDirPath, "Mac", 1)
+            amiga_reset(machine)
+            window.makeFirstResponder(metalView)
         } catch {
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = L10n.t("Błąd rozpakowania WHDLoad", "WHDLoad Extraction Failed")
+            alert.messageText = L10n.t("Nie można uruchomić paczki WHDLoad", "Cannot Launch WHDLoad Package")
             alert.informativeText = error.localizedDescription
             alert.runModal()
         }

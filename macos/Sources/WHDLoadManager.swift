@@ -1,33 +1,35 @@
 import Foundation
+import AmigaCore
 
 struct WHDLoadPackage {
     let lhaPath: String
     let gameDirPath: String
-    let slaveName: String?
-    let scriptName: String
+    let slaveName: String
+    let hasWHDLoadBinary: Bool
 }
 
 enum WHDLoadError: LocalizedError {
     case extractionFailed(String)
+    case noSlaveFound(String)
 
     var errorDescription: String? {
         switch self {
-        case .extractionFailed(let msg):
+        case .extractionFailed(let msg), .noSlaveFound(let msg):
             return msg
         }
     }
 }
 
 enum WHDLoadManager {
-    static var extractedRootPath: String {
-        AmigaPaths.whdloadDirectoryPath + "/_Extracted"
+    static var tempRootPath: String {
+        (NSTemporaryDirectory() as NSString).appendingPathComponent("AmigaEmuWHDLoad")
     }
 
-    static func preparePackage(lhaPath: String) throws -> WHDLoadPackage {
+    static func prepareBootablePackage(lhaPath: String) throws -> WHDLoadPackage {
         let fm = FileManager.default
         let lhaURL = URL(fileURLWithPath: lhaPath)
         let pkgName = lhaURL.deletingPathExtension().lastPathComponent
-        let destRoot = URL(fileURLWithPath: extractedRootPath, isDirectory: true)
+        let destRoot = URL(fileURLWithPath: tempRootPath, isDirectory: true)
             .appendingPathComponent(pkgName, isDirectory: true)
 
         try? fm.createDirectory(at: destRoot.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -53,34 +55,99 @@ enum WHDLoadManager {
         }
 
         let gameDir = resolveGameDirectory(root: destRoot)
-        let slaveName = findSlaveName(in: gameDir)
-        let scriptName = "RunWHDLoad"
-
-        if let slave = slaveName {
-            let script = "CD Mac:\nWHDLoad SLAVE=\"\(slave)\" PRELOAD\n"
-            let scriptURL = gameDir.appendingPathComponent(scriptName)
-            try? script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        guard let slaveName = findSlaveName(in: gameDir) else {
+            throw WHDLoadError.noSlaveFound(
+                L10n.t(
+                    "W archiwum \(lhaURL.lastPathComponent) nie znaleziono pliku .slave (to nie jest gotowa gra/demo WHDLoad).",
+                    "No .slave file found in \(lhaURL.lastPathComponent) (not a runnable WHDLoad game/demo package)."
+                )
+            )
         }
+
+        // Ensure C/WHDLoad binary is available in the bootable Mac: directory
+        let cDir = gameDir.appendingPathComponent("C", isDirectory: true)
+        try? fm.createDirectory(at: cDir, withIntermediateDirectories: true)
+        let whdBinURL = cDir.appendingPathComponent("WHDLoad")
+        if !fm.fileExists(atPath: whdBinURL.path) {
+            if let cachedBin = ensureCachedWHDLoadBinary() {
+                try? fm.copyItem(at: cachedBin, to: whdBinURL)
+            }
+        }
+
+        // Populate Devs/Kickstarts/ with plain Kickstart ROMs expected by WHDLoad slaves
+        populateKickstarts(into: gameDir)
+
+        // Create S/Startup-Sequence so Amiga boots straight into the WHDLoad slave
+        let sDir = gameDir.appendingPathComponent("S", isDirectory: true)
+        try? fm.createDirectory(at: sDir, withIntermediateDirectories: true)
+        let startupURL = sDir.appendingPathComponent("Startup-Sequence")
+        let startup = "C:WHDLoad SLAVE=\"\(slaveName)\" PRELOAD\n"
+        try? startup.write(to: startupURL, atomically: true, encoding: .utf8)
 
         return WHDLoadPackage(
             lhaPath: lhaPath,
             gameDirPath: gameDir.path,
             slaveName: slaveName,
-            scriptName: scriptName
+            hasWHDLoadBinary: fm.fileExists(atPath: whdBinURL.path)
         )
     }
 
+    private static func ensureCachedWHDLoadBinary() -> URL? {
+        let fm = FileManager.default
+        let cacheBin = URL(fileURLWithPath: tempRootPath, isDirectory: true)
+            .appendingPathComponent("Runtime/WHDLoad/C/WHDLoad")
+        if fm.fileExists(atPath: cacheBin.path) {
+            return cacheBin
+        }
+        let runtimeDir = URL(fileURLWithPath: tempRootPath, isDirectory: true)
+            .appendingPathComponent("Runtime", isDirectory: true)
+        let candidates = [
+            AmigaPaths.whdloadDirectoryPath + "/WHDLoad_usr_small.lha",
+            AmigaPaths.whdloadDirectoryPath + "/WHDLoad_usr.lha"
+        ]
+        for arch in candidates where fm.fileExists(atPath: arch) {
+            try? fm.createDirectory(at: runtimeDir, withIntermediateDirectories: true)
+            if (try? extractArchive(lhaPath: arch, into: runtimeDir.path)) != nil,
+               fm.fileExists(atPath: cacheBin.path) {
+                return cacheBin
+            }
+        }
+        return nil
+    }
+
+    private static func populateKickstarts(into gameDir: URL) {
+        let fm = FileManager.default
+        let devsKick = gameDir.appendingPathComponent("Devs/Kickstarts", isDirectory: true)
+        try? fm.createDirectory(at: devsKick, withIntermediateDirectories: true)
+        let kickDir = AmigaPaths.appRoot + "/Kickstart"
+        guard let items = try? fm.contentsOfDirectory(atPath: kickDir) else { return }
+
+        let crcMap: [UInt32: String] = [
+            0xC4F0F55F: "kick34005.A500",
+            0xC3BDB240: "kick37175.A500",
+            0xFC24AE0D: "kick40063.A600",
+            0x1483A091: "kick40068.A1200",
+            0xD6BAE334: "kick40068.A4000",
+        ]
+        for item in items {
+            let srcPath = (kickDir as NSString).appendingPathComponent(item)
+            let scan = KickstartScanner.identify(path: srcPath)
+            guard scan.valid, let targetName = crcMap[scan.crc32] else { continue }
+            let dstURL = devsKick.appendingPathComponent(targetName)
+            if !fm.fileExists(atPath: dstURL.path) {
+                _ = amiga_export_plain_kickstart(srcPath, dstURL.path)
+            }
+        }
+    }
+
     private static func extractArchive(lhaPath: String, into destDir: String) throws {
-        // 1. Built-in macOS bsdtar (libarchive supports LHA/LZH)
         if runExtractor("/usr/bin/bsdtar", args: ["-xf", lhaPath, "-C", destDir]) {
             return
         }
-        // 2. Homebrew lha fallback
         if FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/lha"),
            runExtractor("/opt/homebrew/bin/lha", args: ["-x", "-w=\(destDir)", lhaPath]) {
             return
         }
-        // 3. Homebrew unar fallback
         if FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/unar"),
            runExtractor("/opt/homebrew/bin/unar", args: ["-f", "-o", destDir, lhaPath]) {
             return
@@ -141,7 +208,6 @@ enum WHDLoadManager {
         if let slave = items.first(where: { $0.pathExtension.lowercased() == "slave" }) {
             return slave.lastPathComponent
         }
-        // Fallback: search one level deeper
         if let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
             for case let url as URL in enumerator {
                 if url.pathExtension.lowercased() == "slave" {

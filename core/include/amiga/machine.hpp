@@ -39,7 +39,7 @@ public:
     void clear_hdfs();
     size_t add_hdf(const std::string& path);
     void remove_hdf(size_t index);
-    void set_shared_folder(const std::string& path, const std::string& volume_name = "Mac");
+    void set_shared_folder(const std::string& path, const std::string& volume_name = "Mac", bool bootable = false);
     const std::string& shared_folder_path() const { return shared_folder_.shared_folder_path(); }
     void reset();
     void key_event(uint8_t rawkey, bool pressed);

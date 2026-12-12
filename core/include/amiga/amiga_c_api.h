@@ -29,6 +29,7 @@ int amiga_add_hdf_path(AmigaMachine* machine, const char* path);
 int amiga_attach_gayle_ide_path(AmigaMachine* machine, const char* path);
 void amiga_detach_gayle_ide(AmigaMachine* machine);
 void amiga_set_shared_folder_path(AmigaMachine* machine, const char* path, const char* volume_name);
+void amiga_set_shared_folder_bootable(AmigaMachine* machine, const char* path, const char* volume_name, int bootable);
 const char* amiga_get_shared_folder_path(const AmigaMachine* machine);
 int amiga_create_blank_adf_path(const char* path, const char* volume_name);
 int amiga_create_blank_hdf_path(const char* path, uint32_t size_mb, const char* volume_name);
@@ -86,6 +87,7 @@ typedef struct AmigaKickstartInfo {
 } AmigaKickstartInfo;
 
 int amiga_identify_kickstart_path(const char* path, AmigaKickstartInfo* out_info);
+int amiga_export_plain_kickstart(const char* src_path, const char* dst_path);
 
 #ifdef __cplusplus
 }

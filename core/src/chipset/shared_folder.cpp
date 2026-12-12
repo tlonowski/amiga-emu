@@ -122,9 +122,10 @@ constexpr int32_t kErrNoMoreEntries = 232;
 
 }  // namespace
 
-void SharedFolderDevice::set_shared_folder(const std::string& path, const std::string& volume_name) {
+void SharedFolderDevice::set_shared_folder(const std::string& path, const std::string& volume_name, bool bootable) {
     root_path_str_ = path;
     volume_name_ = volume_name.empty() ? "Mac" : volume_name;
+    bootable_ = bootable;
     if (!path.empty()) {
         std::error_code ec;
         auto can = std::filesystem::weakly_canonical(std::filesystem::path(path), ec);
@@ -265,9 +266,22 @@ void SharedFolderDevice::build_rom() {
         e.w16(0x0000);
     }
 
-    // BootEntry at 0x0380 (non-bootable fallback: return 0)
+    // BootEntry at 0x0380
     {
         CodeEmitter e(rom_, 0x0380);
+        if (bootable_) {
+            // Standard AmigaDOS BootEntry: FindResident("dos.library") and call rt_Init
+            const size_t lea_pc = e.pos() + 2u;
+            e.w16(0x43FA);  // LEA dos_name(PC), A1
+            e.w16(static_cast<uint16_t>(0x0428u - lea_pc));
+            e.w16(0x2C78); e.w16(0x0004);  // MOVEA.L $4.W, A6 (SysBase)
+            e.w16(0x4EAE); e.w16(0xFFA0);  // JSR -$60(A6) (FindResident)
+            e.w16(0x4A80);                 // TST.L D0
+            e.w16(0x6708);                 // BEQ.S +8
+            e.w16(0x2040);                 // MOVEA.L D0, A0
+            e.w16(0x2068); e.w16(22);      // MOVEA.L 22(A0), A0 (rt_Init)
+            e.w16(0x4E90);                 // JSR (A0)
+        }
         e.w16(0x7000);  // MOVEQ #0, D0
         e.w16(0x4E75);  // RTS
     }
@@ -350,6 +364,7 @@ void SharedFolderDevice::build_rom() {
         CodeEmitter e(rom_, 0x0120);
         e.w16(0x48E7); e.w16(0x3F3E);  // MOVEM.L D2-D7/A2-A6, -(A7)
         e.w16(0x2A48);                 // MOVEA.L A0, A5 (boardBase)
+        e.w16(0x2E0B);                 // MOVE.L A3, D7 (save configDev)
 
         // Check if shared folder is enabled: $F000(A5) -> byte at $F003
         e.w16(0x204D);
@@ -427,13 +442,22 @@ void SharedFolderDevice::build_rom() {
         e.w16(0x2540); e.w16(0x0020);                     // MOVE.L D0, $20(A2) (dn_SegList)
         e.w16(0x257C); e.w32(0xFFFFFFFFu); e.w16(0x0024); // MOVE.L #-1, $24(A2) (dn_GlobalVec)
 
-        // AddDosNode(D0 = -128, D1 = ADNF_STARTPROC (1), A0 = devNode)
         e.w16(0x2F0E);                 // MOVE.L A6, -(A7)
         e.w16(0x2C4B);                 // MOVEA.L A3, A6
-        e.w16(0x7080);                 // MOVEQ #-128, D0 (bootPri = -128, non-bootable)
-        e.w16(0x7201);                 // MOVEQ #1, D1 (ADNF_STARTPROC: start handler at DOS boot)
-        e.w16(0x204A);                 // MOVEA.L A2, A0
-        e.w16(0x4EAE); e.w16(0xFF6A);  // JSR -$96(A6) (AddDosNode)
+        if (bootable_) {
+            // AddBootNode(D0 = 10, D1 = 0, A0 = devNode, A1 = configDev)
+            e.w16(0x700A);                 // MOVEQ #10, D0 (bootPri = 10)
+            e.w16(0x7200);                 // MOVEQ #0, D1
+            e.w16(0x204A);                 // MOVEA.L A2, A0
+            e.w16(0x2247);                 // MOVEA.L D7, A1 (configDev)
+            e.w16(0x4EAE); e.w16(0xFFDC);  // JSR -$24(A6) (AddBootNode)
+        } else {
+            // AddDosNode(D0 = -128, D1 = ADNF_STARTPROC (1), A0 = devNode)
+            e.w16(0x7080);                 // MOVEQ #-128, D0 (bootPri = -128, non-bootable)
+            e.w16(0x7201);                 // MOVEQ #1, D1 (ADNF_STARTPROC: start handler at DOS boot)
+            e.w16(0x204A);                 // MOVEA.L A2, A0
+            e.w16(0x4EAE); e.w16(0xFF6A);  // JSR -$96(A6) (AddDosNode)
+        }
         e.w16(0x2C5F);                 // MOVEA.L (A7)+, A6
 
         const size_t skip_add_target = e.pos();

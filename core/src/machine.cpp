@@ -85,8 +85,8 @@ void Amiga500::remove_hdf(size_t index) {
     hd_.remove_hdf(index);
 }
 
-void Amiga500::set_shared_folder(const std::string& path, const std::string& volume_name) {
-    shared_folder_.set_shared_folder(path, volume_name);
+void Amiga500::set_shared_folder(const std::string& path, const std::string& volume_name, bool bootable) {
+    shared_folder_.set_shared_folder(path, volume_name, bootable);
 }
 
 void Amiga500::reset() {
