@@ -67,7 +67,7 @@ public:
     void set_a(unsigned i, uint32_t val) { a_[i] = val; }
 
     uint32_t pc() const { return pc_; }
-    void set_pc(uint32_t val) { pc_ = val; }
+    void set_pc(uint32_t val) { pc_ = val; flush_prefetch(); }
 
     uint32_t usp() const { return is_supervisor() ? usp_ : a_[7]; }
     uint32_t ssp() const { return is_supervisor() ? a_[7] : ssp_; }
@@ -172,6 +172,7 @@ public:
         exception_taken_ = s.exception_taken != 0;
         invalidate_icache();
         invalidate_dcache();
+        flush_prefetch();
     }
 
 private:
@@ -274,6 +275,12 @@ private:
     uint8_t pending_ipl_ = 0;
     bool halted_ = false;
     bool exception_taken_ = false;
+    uint16_t prefetch_q0_ = 0;
+    uint16_t prefetch_q1_ = 0;
+    uint32_t prefetch_pc_ = 0;
+    uint8_t prefetch_count_ = 0;
+
+    void flush_prefetch() { prefetch_count_ = 0; }
 };
 
 }  // namespace amiga

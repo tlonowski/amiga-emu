@@ -130,6 +130,7 @@ void M68k::reset() {
   ssp_ = bus_.read32(0x000000u);
   a_[7] = ssp_;
   pc_ = bus_.read32(0x000004u);
+  flush_prefetch();
 }
 
 void M68k::set_sr(uint16_t new_sr) {
@@ -483,6 +484,19 @@ void M68k::dcache_write(uint32_t logical_addr, Size s, uint32_t val) {
 }
 
 uint16_t M68k::fetch16() {
+  if (!is_020() && prefetch_count_ >= 1 && prefetch_pc_ == pc_) {
+    const uint16_t val = prefetch_q0_;
+    pc_ += 2;
+    prefetch_pc_ = pc_;
+    if (prefetch_count_ == 2) {
+      prefetch_q0_ = prefetch_q1_;
+      prefetch_q1_ = icache_read16(pc_ + 2u);
+    } else {
+      prefetch_q0_ = icache_read16(pc_);
+      prefetch_count_ = 1;
+    }
+    return val;
+  }
   const uint16_t val = icache_read16(pc_);
   pc_ += 2;
   return val;
@@ -530,6 +544,7 @@ void M68k::raise_exception(uint8_t vector) {
   push32(pc_);
   push16(old_sr);
   pc_ = bus_.read32(vbr_ + static_cast<uint32_t>(vector) * 4u);
+  flush_prefetch();
   total_cycles_ += 34;
 }
 
@@ -870,6 +885,7 @@ uint32_t M68k::step() {
     push32(pc_);
     push16(old_sr);
     pc_ = bus_.read32(vbr_ + static_cast<uint32_t>(24u + level) * 4u);
+    flush_prefetch();
     total_cycles_ += 44;
     return 44;
   }
@@ -885,8 +901,34 @@ uint32_t M68k::step() {
   icache_hits_in_step_ = 0;
   dcache_hits_in_step_ = 0;
   (void)bus_.take_wait_cycles();
-  const uint16_t op = fetch16();
+  uint16_t op = 0;
+  if (!is_020()) {
+    if (prefetch_count_ == 0 || prefetch_pc_ != pc_) {
+      prefetch_pc_ = pc_;
+      prefetch_q0_ = icache_read16(pc_);
+      prefetch_q1_ = icache_read16(pc_ + 2u);
+      prefetch_count_ = 2;
+    } else if (prefetch_count_ == 1) {
+      prefetch_q1_ = icache_read16(pc_ + 2u);
+      prefetch_count_ = 2;
+    }
+    op = prefetch_q0_;
+    pc_ += 2u;
+    prefetch_pc_ = pc_;
+    prefetch_q0_ = prefetch_q1_;
+    prefetch_count_ = 1;
+  } else {
+    op = fetch16();
+  }
   uint32_t cycles = execute_opcode(op);
+  if (!is_020() && !halted_ && !exception_taken_) {
+    if (prefetch_count_ == 1 && prefetch_pc_ == pc_) {
+      prefetch_q1_ = icache_read16(pc_ + 2u);
+      prefetch_count_ = 2;
+    } else if (prefetch_pc_ != pc_) {
+      flush_prefetch();
+    }
+  }
   const uint32_t total_cache_hits = icache_hits_in_step_ + dcache_hits_in_step_;
   if (total_cache_hits > 0 && cycles > 2u) {
     const uint32_t saved = std::min(cycles - 2u, total_cache_hits * 2u);
@@ -979,21 +1021,24 @@ uint32_t M68k::exec_bit_op(uint8_t bit_op, uint8_t bit_num, uint8_t ea_mode,
   }
 
   uint32_t res = val;
+  uint32_t base_cycles = 8;
   switch (bit_op & 0x3u) {
   case 0:
-    return 4 + extra_cycles + ea.cycles; // BTST
+    return (is_reg ? 6u : 4u) + extra_cycles + ea.cycles; // BTST
   case 1:
     res = val ^ bit;
     break; // BCHG
   case 2:
     res = val & ~bit;
+    if (is_reg)
+      base_cycles = 10;
     break; // BCLR
   case 3:
     res = val | bit;
     break; // BSET
   }
   write_ea(ea, size, res);
-  return 8 + extra_cycles + ea.cycles;
+  return base_cycles + extra_cycles + ea.cycles;
 }
 
 uint32_t M68k::exec_group0(uint16_t op) {
@@ -1109,33 +1154,39 @@ uint32_t M68k::exec_group0(uint16_t op) {
     const uint32_t dst = read_modify_write_ea(ea_mode, ea_reg, size, dst_ea);
     uint32_t res = dst;
 
+    const uint32_t imm_base =
+        (ea_mode == 0)
+            ? ((size == Size::Long) ? (subop == 6 ? 14u : 16u) : 8u)
+            : ((subop == 6) ? ((size == Size::Long) ? 12u : 8u)
+                            : ((size == Size::Long) ? 20u : 12u));
+
     switch (subop) {
     case 0: // ORI
       res = dst | imm;
       update_nz_flags(res, size);
       write_ea(dst_ea, size, res);
-      return 8 + dst_ea.cycles;
+      return imm_base + dst_ea.cycles;
     case 1: // ANDI
       res = dst & imm;
       update_nz_flags(res, size);
       write_ea(dst_ea, size, res);
-      return 8 + dst_ea.cycles;
+      return imm_base + dst_ea.cycles;
     case 2: // SUBI
       res = sub_with_flags(dst, imm, size, false, true);
       write_ea(dst_ea, size, res);
-      return 8 + dst_ea.cycles;
+      return imm_base + dst_ea.cycles;
     case 3: // ADDI
       res = add_with_flags(dst, imm, size, false, true);
       write_ea(dst_ea, size, res);
-      return 8 + dst_ea.cycles;
+      return imm_base + dst_ea.cycles;
     case 5: // EORI
       res = dst ^ imm;
       update_nz_flags(res, size);
       write_ea(dst_ea, size, res);
-      return 8 + dst_ea.cycles;
+      return imm_base + dst_ea.cycles;
     case 6: // CMPI
       (void)sub_with_flags(dst, imm, size, false, false);
-      return 8 + dst_ea.cycles;
+      return imm_base + dst_ea.cycles;
     default:
       break;
     }
@@ -1162,7 +1213,10 @@ uint32_t M68k::exec_move(uint16_t op, Size size) {
     update_nz_flags(val, size);
   }
 
-  return 4 + src_ea.cycles + dst_ea.cycles;
+  // Destination -(An) does not incur the 2-cycle source pre-decrement penalty.
+  const uint32_t dst_cycles =
+      (dst_mode == 4 && dst_ea.cycles >= 2u) ? (dst_ea.cycles - 2u) : dst_ea.cycles;
+  return 4 + src_ea.cycles + dst_cycles;
 }
 
 uint32_t M68k::exec_group4(uint16_t op) {
@@ -1566,7 +1620,7 @@ uint32_t M68k::exec_group4(uint16_t op) {
     const Size size = ((op & 0x0040u) != 0) ? Size::Long : Size::Word;
     const uint32_t step_bytes = static_cast<uint32_t>(size);
     const uint16_t mask = fetch16();
-    uint32_t cycles = 8;
+    uint32_t cycles = mem_to_reg ? 12u : 8u;
 
     auto read_reg = [&](int idx) -> uint32_t {
       return (idx < 8) ? d_[idx] : a_[idx - 8];
@@ -1709,6 +1763,7 @@ uint32_t M68k::exec_group5(uint16_t op) {
       d_[ea_reg] = (d_[ea_reg] & 0xFFFF0000u) | count;
       if (count != 0xFFFFu) {
         pc_ = static_cast<uint32_t>(static_cast<int32_t>(base) + disp);
+        flush_prefetch();
         return 10;
       }
       return 14;
@@ -1734,9 +1789,13 @@ uint32_t M68k::exec_group5(uint16_t op) {
   // Scc <ea>
   if (size_bits == 3) {
     const uint8_t cc = (op >> 8) & 0xFu;
+    const bool cond = test_condition(cc);
     const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Byte);
-    write_ea(ea, Size::Byte, test_condition(cc) ? 0xFFu : 0x00u);
-    return 4 + ea.cycles;
+    write_ea(ea, Size::Byte, cond ? 0xFFu : 0x00u);
+    if (ea_mode == 0) {
+      return cond ? 6u : 4u;
+    }
+    return 8 + ea.cycles;
   }
 
   // ADDQ / SUBQ
@@ -1756,13 +1815,17 @@ uint32_t M68k::exec_group5(uint16_t op) {
   const uint32_t res = is_sub ? sub_with_flags(dst, imm, size, false, true)
                               : add_with_flags(dst, imm, size, false, true);
   write_ea(ea, size, res);
-  return 4 + ea.cycles;
+  if (ea_mode == 0) {
+    return (size == Size::Long) ? 8u : 4u;
+  }
+  return ((size == Size::Long) ? 12u : 8u) + ea.cycles;
 }
 
 uint32_t M68k::exec_group6(uint16_t op) {
   const uint8_t cc = (op >> 8) & 0xFu;
   const uint32_t base = pc_;
   int32_t disp = static_cast<int8_t>(op & 0xFFu);
+  const bool is_ext_disp = (disp == 0) || (disp == -1 && is_020());
   if (disp == 0) {
     disp = static_cast<int16_t>(fetch16());
   } else if (disp == -1 && is_020()) {
@@ -1772,14 +1835,16 @@ uint32_t M68k::exec_group6(uint16_t op) {
   if (cc == 0x1) { // BSR
     push32(pc_);
     pc_ = static_cast<uint32_t>(static_cast<int32_t>(base) + disp);
+    flush_prefetch();
     return 18;
   }
 
   if (test_condition(cc)) {
     pc_ = static_cast<uint32_t>(static_cast<int32_t>(base) + disp);
+    flush_prefetch();
     return 10;
   }
-  return 8;
+  return is_ext_disp ? 12u : 8u;
 }
 
 uint32_t M68k::exec_bcd_add(uint8_t dst, uint8_t src) {
@@ -1907,14 +1972,18 @@ uint32_t M68k::exec_group8(uint16_t op) {
     const uint32_t res = (d_[reg] | read_ea(ea, size)) & size_mask(size);
     d_[reg] = (d_[reg] & ~size_mask(size)) | res;
     update_nz_flags(res, size);
-    return 4 + ea.cycles;
+    const uint32_t base =
+        (size == Size::Long)
+            ? ((ea_mode <= 1 || (ea_mode == 7 && ea_reg == 4)) ? 8u : 6u)
+            : 4u;
+    return base + ea.cycles;
   }
   ResolvedEA ea{};
   const uint32_t dst = read_modify_write_ea(ea_mode, ea_reg, size, ea);
   const uint32_t res = (dst | d_[reg]) & size_mask(size);
   write_ea(ea, size, res);
   update_nz_flags(res, size);
-  return 8 + ea.cycles;
+  return ((size == Size::Long) ? 12u : 8u) + ea.cycles;
 }
 
 uint32_t M68k::exec_group9_or_d(uint16_t op, bool is_add) {
@@ -1929,7 +1998,11 @@ uint32_t M68k::exec_group9_or_d(uint16_t op, bool is_add) {
     const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, size);
     const uint32_t src = sign_extend_to_32(read_ea(ea, size), size);
     a_[reg] = is_add ? (a_[reg] + src) : (a_[reg] - src);
-    return 6 + ea.cycles;
+    const uint32_t base =
+        (size == Size::Word)
+            ? 8u
+            : ((ea_mode <= 1 || (ea_mode == 7 && ea_reg == 4)) ? 8u : 6u);
+    return base + ea.cycles;
   }
 
   const Size size = decode_size_00_01_10(opmode & 0x3u);
@@ -1966,7 +2039,11 @@ uint32_t M68k::exec_group9_or_d(uint16_t op, bool is_add) {
                              ? add_with_flags(d_[reg], src, size, false, true)
                              : sub_with_flags(d_[reg], src, size, false, true);
     d_[reg] = (d_[reg] & ~size_mask(size)) | res;
-    return 4 + ea.cycles;
+    const uint32_t base =
+        (size == Size::Long)
+            ? ((ea_mode <= 1 || (ea_mode == 7 && ea_reg == 4)) ? 8u : 6u)
+            : 4u;
+    return base + ea.cycles;
   }
 
   // Dn op <ea> -> <ea>
@@ -1975,7 +2052,7 @@ uint32_t M68k::exec_group9_or_d(uint16_t op, bool is_add) {
   const uint32_t res = is_add ? add_with_flags(dst, d_[reg], size, false, true)
                               : sub_with_flags(dst, d_[reg], size, false, true);
   write_ea(ea, size, res);
-  return 8 + ea.cycles;
+  return ((size == Size::Long) ? 12u : 8u) + ea.cycles;
 }
 
 uint32_t M68k::exec_group_b(uint16_t op) {
@@ -2009,7 +2086,7 @@ uint32_t M68k::exec_group_b(uint16_t op) {
     const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, size);
     const uint32_t src = read_ea(ea, size);
     (void)sub_with_flags(d_[reg], src, size, false, false);
-    return 4 + ea.cycles;
+    return ((size == Size::Long) ? 6u : 4u) + ea.cycles;
   }
 
   // EOR Dn, <ea>
@@ -2018,7 +2095,10 @@ uint32_t M68k::exec_group_b(uint16_t op) {
   const uint32_t res = (dst ^ d_[reg]) & size_mask(size);
   write_ea(ea, size, res);
   update_nz_flags(res, size);
-  return 4 + ea.cycles;
+  if (ea_mode == 0) {
+    return (size == Size::Long) ? 8u : 4u;
+  }
+  return ((size == Size::Long) ? 12u : 8u) + ea.cycles;
 }
 
 uint32_t M68k::exec_group_c(uint16_t op) {
@@ -2077,7 +2157,22 @@ uint32_t M68k::exec_group_c(uint16_t op) {
     }
     d_[reg] = res;
     update_nz_flags(res, Size::Long);
-    return 70 + ea.cycles;
+    uint32_t mul_ops = 0;
+    if (is_signed) {
+      const uint32_t shifted = static_cast<uint32_t>(src) << 1;
+      for (unsigned b = 0; b < 16u; ++b) {
+        if (((shifted >> b) & 1u) != ((shifted >> (b + 1u)) & 1u)) {
+          ++mul_ops;
+        }
+      }
+    } else {
+      for (unsigned b = 0; b < 16u; ++b) {
+        if ((src & (1u << b)) != 0u) {
+          ++mul_ops;
+        }
+      }
+    }
+    return 38u + 2u * mul_ops + ea.cycles;
   }
 
   // AND
@@ -2087,14 +2182,18 @@ uint32_t M68k::exec_group_c(uint16_t op) {
     const uint32_t res = (d_[reg] & read_ea(ea, size)) & size_mask(size);
     d_[reg] = (d_[reg] & ~size_mask(size)) | res;
     update_nz_flags(res, size);
-    return 4 + ea.cycles;
+    const uint32_t base =
+        (size == Size::Long)
+            ? ((ea_mode <= 1 || (ea_mode == 7 && ea_reg == 4)) ? 8u : 6u)
+            : 4u;
+    return base + ea.cycles;
   }
   ResolvedEA ea{};
   const uint32_t dst = read_modify_write_ea(ea_mode, ea_reg, size, ea);
   const uint32_t res = (dst & d_[reg]) & size_mask(size);
   write_ea(ea, size, res);
   update_nz_flags(res, size);
-  return 8 + ea.cycles;
+  return ((size == Size::Long) ? 12u : 8u) + ea.cycles;
 }
 
 uint32_t M68k::exec_shift(uint8_t type, bool left, uint32_t val, uint32_t count,

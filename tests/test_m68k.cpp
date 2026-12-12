@@ -532,6 +532,64 @@ void test_fpu_68882() {
     EXPECT_EQ(cpu.a(7), 0x7FFCu);
 }
 
+void test_68000_prefetch_and_cycles() {
+    TestBus bus;
+    amiga::M68k cpu(bus);
+    cpu.set_cpu_model(amiga::M68k::CpuModel::M68000);
+    bus.write32(0x000000, 0x00008000);
+    bus.write32(0x000004, 0x00001000);
+    cpu.reset();
+
+    // 1. Self-modifying code at PC+2 must execute the already-prefetched word ($7011, not $7055).
+    cpu.set_d(0, 0);
+    cpu.set_d(1, 0x7055);  // MOVEQ #$55, D0
+    cpu.set_a(0, 0x1002);
+    bus.write16(0x1000, 0x3081);  // MOVE.W D1, (A0)
+    bus.write16(0x1002, 0x7011);  // MOVEQ #$11, D0
+    bus.write16(0x1004, 0x3281);  // MOVE.W D1, (A1) -> modifies $1008 (PC+4)
+    bus.write16(0x1006, 0x4E71);  // NOP
+    bus.write16(0x1008, 0x7033);  // MOVEQ #$33, D0
+
+    cpu.set_d(1, 0x7055);
+    cpu.set_a(1, 0x1008);
+    cpu.step();  // executes MOVE.W D1, ($1002)
+    cpu.step();  // executes prefetched MOVEQ #$11, D0
+    EXPECT_EQ(cpu.d(0), 0x11u);
+
+    cpu.set_d(1, 0x7077);  // MOVEQ #$77, D0
+    cpu.step();  // executes MOVE.W D1, ($1008)
+    cpu.step();  // NOP (refills prefetch from $1008)
+    cpu.step();  // executes modified MOVEQ #$77, D0
+    EXPECT_EQ(cpu.d(0), 0x77u);
+
+    // 2. Accurate 68000 cycle counts (populate memory before setting PC so prefetch sees the instructions).
+    bus.write16(0x2000, 0x5280);  // ADDQ.L #1, D0 -> 8 cycles
+    bus.write16(0x2002, 0x6600);  // BNE.W +4 (not taken) -> 12 cycles
+    bus.write16(0x2004, 0x0004);
+    bus.write16(0x2006, 0xC0C1);  // MULU.W D1, D0 (0 ones) -> 38 cycles
+    bus.write16(0x2008, 0xC0C1);  // MULU.W D1, D0 (16 ones) -> 70 cycles
+    bus.write16(0x200A, 0x0080);  // ORI.L #1, D0 -> 16 cycles
+    bus.write32(0x200C, 0x00000001);
+    bus.write16(0x2010, 0x1100);  // MOVE.B D0, -(A0) -> 8 cycles
+
+    cpu.set_pc(0x2000);
+    EXPECT_EQ(cpu.step(), 8u);
+
+    cpu.set_sr(cpu.sr() | amiga::M68k::FLAG_Z);
+    EXPECT_EQ(cpu.step(), 12u);
+
+    cpu.set_d(1, 0x0000);
+    EXPECT_EQ(cpu.step(), 38u);
+
+    cpu.set_d(1, 0xFFFF);
+    EXPECT_EQ(cpu.step(), 70u);
+
+    EXPECT_EQ(cpu.step(), 16u);
+
+    cpu.set_a(0, 0x3000);
+    EXPECT_EQ(cpu.step(), 8u);
+}
+
 }  // namespace
 
 int main() {
@@ -547,6 +605,7 @@ int main() {
     test_dcache_030();
     test_mmu_030();
     test_fpu_68882();
+    test_68000_prefetch_and_cycles();
 
     if (g_failures == 0) {
         std::printf("All m68k tests passed.\n");
