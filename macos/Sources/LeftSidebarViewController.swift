@@ -11,6 +11,7 @@ protocol LeftSidebarDelegate: AnyObject {
     func sidebarDidSelectModel(_ model: AmigaModelType)
     func sidebarDidRequestRomPick(for profile: AmigaProfileConfig)
     func sidebarDidRequestRomAutoDetect(for profile: AmigaProfileConfig)
+    func sidebarDidSelectRom(path: String, for profile: AmigaProfileConfig)
     func sidebarDidRequestInsertFloppy(unit: Int, for profile: AmigaProfileConfig)
     func sidebarDidRequestCreateBlankFloppy(unit: Int, for profile: AmigaProfileConfig)
     func sidebarDidEjectFloppy(unit: Int, for profile: AmigaProfileConfig)
@@ -370,6 +371,7 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
 
     private var profiles: [AmigaModelType: AmigaProfileConfig] = [:]
     private var selectedModel: AmigaModelType = .a600
+    private var compatibleRomPaths: [String] = []
 
     private let modelTable = NSTableView()
     private let hardwareStack = NSStackView()
@@ -742,6 +744,36 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
         }
         hardwareStack.addArrangedSubview(romStatusLabel)
 
+        let compatible = KickstartScanner.compatibleRoms(for: profile.model, activePath: profile.romPath)
+        compatibleRomPaths = compatible.map { $0.path }
+        if !compatible.isEmpty {
+            let chipsRow = NSStackView()
+            chipsRow.orientation = .horizontal
+            chipsRow.spacing = 4
+            chipsRow.alignment = .centerY
+            for (idx, item) in compatible.enumerated() {
+                let shortTitle = item.label.components(separatedBy: " (").first ?? (item.label.components(separatedBy: " • ").first ?? item.label)
+                let isCurrent = (item.path == profile.romPath)
+                let btn = NSButton(title: shortTitle, target: self, action: #selector(onSelectCompatibleRom(_:)))
+                btn.tag = idx
+                btn.bezelStyle = .inline
+                btn.controlSize = .mini
+                btn.font = .systemFont(ofSize: 10.5, weight: isCurrent ? .semibold : .regular)
+                btn.wantsLayer = true
+                btn.layer?.cornerRadius = 4
+                if isCurrent {
+                    btn.contentTintColor = MonokaiTheme.green
+                    btn.layer?.backgroundColor = MonokaiTheme.green.withAlphaComponent(0.18).cgColor
+                } else {
+                    btn.contentTintColor = .secondaryLabelColor
+                    btn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
+                }
+                btn.toolTip = "\(item.label)\n\(URL(fileURLWithPath: item.path).lastPathComponent)"
+                chipsRow.addArrangedSubview(btn)
+            }
+            hardwareStack.addArrangedSubview(chipsRow)
+        }
+
         // 2. Stacje dyskietek DF0..DF3
         hardwareStack.addArrangedSubview(makeSubTitle(L10n.t("Stacje dyskietek", "Floppy Drives")))
         for slot in profile.floppies {
@@ -986,6 +1018,13 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
 
     @objc private func onAutoDetectRom() {
         if let p = profiles[selectedModel] { delegate?.sidebarDidRequestRomAutoDetect(for: p) }
+    }
+
+    @objc private func onSelectCompatibleRom(_ sender: NSButton) {
+        let idx = sender.tag
+        guard idx >= 0, idx < compatibleRomPaths.count,
+              let p = profiles[selectedModel] else { return }
+        delegate?.sidebarDidSelectRom(path: compatibleRomPaths[idx], for: p)
     }
 
     @objc private func onInsertFloppy(_ sender: NSButton) {

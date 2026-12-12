@@ -60,6 +60,39 @@ enum KickstartScanner {
         }
         return bestPath
     }
+
+    static func compatibleRoms(for model: AmigaModelType, activePath: String, in directory: String = AmigaPaths.appRoot + "/Kickstart") -> [KickstartScanResult] {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(atPath: directory) else { return [] }
+        var byCrc: [UInt32: KickstartScanResult] = [:]
+        var noCrcList: [KickstartScanResult] = []
+        for item in items.sorted() {
+            let lower = item.lowercased()
+            if item.hasPrefix(".") || lower == "rom.key" || lower.hasSuffix(".txt") || lower.hasSuffix(".md") {
+                continue
+            }
+            let fullPath = (directory as NSString).appendingPathComponent(item)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: fullPath, isDirectory: &isDir), !isDir.boolValue else { continue }
+            let res = identify(path: fullPath)
+            guard res.valid, res.modelCode == model.modelCode else { continue }
+            if res.crc32 == 0 {
+                noCrcList.append(res)
+            } else if let existing = byCrc[res.crc32] {
+                if fullPath == activePath || (existing.path != activePath && fullPath.count < existing.path.count) {
+                    byCrc[res.crc32] = res
+                }
+            } else {
+                byCrc[res.crc32] = res
+            }
+        }
+        let all = Array(byCrc.values) + noCrcList
+        return all.sorted {
+            if $0.version != $1.version { return $0.version < $1.version }
+            if $0.revision != $1.revision { return $0.revision < $1.revision }
+            return $0.path < $1.path
+        }
+    }
 }
 
 enum AmigaModelType: String, CaseIterable, Codable {

@@ -982,19 +982,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func sidebarDidRequestRomAutoDetect(for profile: AmigaProfileConfig) {
         if let found = KickstartScanner.bestRomPath(for: profile.model) {
-            profile.romPath = found
-            leftVC.reloadUI()
-            saveConfig()
-            if profile.model == activeModel && amiga_load_kickstart_path(machine, found) != 0 {
-                amiga_clear_hdfs(machine)
-                for hd in profile.hardDrives {
-                    _ = amiga_add_hdf_path(machine, hd.imagePath)
-                }
-                amiga_reset(machine)
-                window.makeFirstResponder(metalView)
-            }
+            sidebarDidSelectRom(path: found, for: profile)
         } else {
             presentMissingRomAlert(for: profile, errorDetail: "")
+        }
+    }
+
+    func sidebarDidSelectRom(path: String, for profile: AmigaProfileConfig) {
+        profile.romPath = path
+        leftVC.reloadUI()
+        saveConfig()
+        if profile.model == activeModel && amiga_load_kickstart_path(machine, path) != 0 {
+            amiga_clear_hdfs(machine)
+            for hd in profile.hardDrives {
+                _ = amiga_add_hdf_path(machine, hd.imagePath)
+            }
+            amiga_reset(machine)
+            window.makeFirstResponder(metalView)
         }
     }
 
