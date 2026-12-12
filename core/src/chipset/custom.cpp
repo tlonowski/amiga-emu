@@ -387,6 +387,18 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
 
   // Bitplane pointers BPL1PTH..BPL8PTL ($0E0..$0FE)
   if (reg >= 0x0E0 && reg <= 0x0FE) {
+    // Copper writes to BPLxPT after DDFSTOP occur during horizontal blanking
+    // after the current line's bitplane DMA has finished, so they take effect
+    // on the next scanline rather than overwriting the current line's fetch.
+    if (copper_writing_ && vpos_ >= VISIBLE_VSTART && vpos_ < PAL_LINES &&
+        (dmacon_ & 0x0300u) == 0x0300u) {
+      const int32_t ddf_end_cck =
+          static_cast<int32_t>(std::min<uint16_t>(ddfstop_ & 0xFEu, 0xE0u)) + 8;
+      if (copper_write_hpos_ > ddf_end_cck) {
+        deferred_bplpt_.push_back({reg, val});
+        return;
+      }
+    }
     const unsigned plane = (reg - 0x0E0u) >> 2;
     if ((reg & 2u) == 0) {
       bplpt_[plane] = (bplpt_[plane] & 0x0000FFFFu) |
@@ -982,6 +994,7 @@ void CustomChips::run_copper_line(uint16_t line) {
       }
       copper_write_x_ =
           (hpos * 2 - static_cast<int32_t>(VISIBLE_HSTART)) * 2;
+      copper_write_hpos_ = hpos;
       copper_writing_ = true;
       write16(reg, ir2);
       copper_writing_ = false;
@@ -1295,11 +1308,59 @@ void CustomChips::render_scanline(uint16_t line) {
         dst[x] = 0xFF000000u | (((c0 & 0x00FEFEFEu) + (c1 & 0x00FEFEFEu)) >> 1);
       }
     }
+  } else if (!bplcon1_events_.empty()) {
+    // True delay-line sampling for mid-scanline BPLCON1 changes:
+    // fetch unshifted bitplane pixels first, then sample at x - scroll(x)
+    // so changing BPLCON1 mid-line never leaves black gaps or ORs adjacent words.
+    constexpr int32_t kPad = 128;
+    std::array<uint8_t, FB_WIDTH + kPad * 2> raw_idx{};
+    for (uint16_t w = 0; w < words_per_line; ++w) {
+      const int32_t word_base =
+          base_x + static_cast<int32_t>(w) * (hires ? 16 : 32);
+      for (uint8_t p = 0; p < bpu; ++p) {
+        const uint16_t word = read_chip16(bplpt_[p]);
+        bplpt_[p] += 2u;
+        if (word == 0)
+          continue;
+        const uint8_t bit_mask = static_cast<uint8_t>(1u << p);
+        if (hires) {
+          for (int bit = 15; bit >= 0; --bit) {
+            if ((word & (1u << bit)) != 0) {
+              const int32_t rx = word_base + (15 - bit) + kPad;
+              if (rx >= 0 && rx < static_cast<int32_t>(raw_idx.size())) {
+                raw_idx[static_cast<size_t>(rx)] |= bit_mask;
+              }
+            }
+          }
+        } else {
+          for (int bit = 15; bit >= 0; --bit) {
+            if ((word & (1u << bit)) != 0) {
+              const int32_t rx = word_base + (15 - bit) * 2 + kPad;
+              if (rx >= 0 && rx + 1 < static_cast<int32_t>(raw_idx.size())) {
+                raw_idx[static_cast<size_t>(rx)] |= bit_mask;
+                raw_idx[static_cast<size_t>(rx + 1)] |= bit_mask;
+              }
+            }
+          }
+        }
+      }
+    }
+    for (int32_t x = clip_x0; x < clip_x1; ++x) {
+      apply_bplcon1_events(x);
+      const int32_t rx1 = x - pf1_scroll + kPad;
+      const int32_t rx2 = x - pf2_scroll + kPad;
+      const uint8_t p1 = (rx1 >= 0 && rx1 < static_cast<int32_t>(raw_idx.size()))
+                             ? (raw_idx[static_cast<size_t>(rx1)] & 0x55u)
+                             : 0u;
+      const uint8_t p2 = (rx2 >= 0 && rx2 < static_cast<int32_t>(raw_idx.size()))
+                             ? (raw_idx[static_cast<size_t>(rx2)] & 0xAAu)
+                             : 0u;
+      line_idx[static_cast<size_t>(x)] = static_cast<uint8_t>(p1 | p2);
+    }
   } else {
     for (uint16_t w = 0; w < words_per_line; ++w) {
       const int32_t word_base =
           base_x + static_cast<int32_t>(w) * (hires ? 16 : 32);
-      apply_bplcon1_events(word_base);
       for (uint8_t p = 0; p < bpu; ++p) {
         const uint16_t word = read_chip16(bplpt_[p]);
         bplpt_[p] += 2u;
@@ -1966,6 +2027,12 @@ bool CustomChips::tick_cpu_cycles(uint32_t cycles, bool cia_a_irq,
     run_copper_line(vpos_);
     run_disk_line(out_disk_index);
     render_scanline(vpos_);
+    if (!deferred_bplpt_.empty()) {
+      for (const auto &w : deferred_bplpt_) {
+        write16(w.reg, w.val);
+      }
+      deferred_bplpt_.clear();
+    }
     sync_palette_snapshot();
 
     ++vpos_;

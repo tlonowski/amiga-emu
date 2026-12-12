@@ -442,6 +442,7 @@ private:
         color_events_overflow_ = false;
         bplcon1_snap_ = bplcon1_;
         bplcon1_events_.clear();
+        deferred_bplpt_.clear();
     }
     void run_blitter(uint16_t bltsize);
     void run_blitter_wh(uint16_t width, uint16_t height);
@@ -581,9 +582,15 @@ private:
     };
     std::vector<Bplcon1Event> bplcon1_events_;
     uint16_t bplcon1_snap_ = 0;
+    struct DeferredBplptWrite {
+        uint16_t reg;
+        uint16_t val;
+    };
+    std::vector<DeferredBplptWrite> deferred_bplpt_;
     bool copper_writing_ = false;
     bool color_events_overflow_ = false;
     int32_t copper_write_x_ = 0;
+    int32_t copper_write_hpos_ = 0;
 
     std::array<uint32_t, FB_WIDTH * FB_HEIGHT> framebuffer_{};
 
