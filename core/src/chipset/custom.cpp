@@ -344,14 +344,20 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
   // Sprite pointers SPR0PTH..SPR7PTL ($120..$13E)
   if (reg >= 0x120 && reg <= 0x13E) {
     const unsigned idx = (reg - 0x120u) >> 2;
+    auto &sp = sprites_[idx];
     if ((reg & 2u) == 0) {
-      sprites_[idx].pt = (sprites_[idx].pt & 0x0000FFFFu) |
-                         (static_cast<uint32_t>(val & 0x1Fu) << 16);
+      sp.pt = (sp.pt & 0x0000FFFFu) |
+              (static_cast<uint32_t>(val & 0x1Fu) << 16);
     } else {
-      sprites_[idx].pt = (sprites_[idx].pt & 0xFFFF0000u) | (val & 0xFFFEu);
+      sp.pt = (sp.pt & 0xFFFF0000u) | (val & 0xFFFEu);
     }
-    sprites_[idx].armed = false;
-    sprites_[idx].done = false;
+    // Only re-arm via DMA control-word fetch when the sprite is not currently
+    // armed/active; mid-frame SPRxPT reloads (tiling/multiplexing) keep the
+    // active SPRxPOS/SPRxCTL geometry intact.
+    if (!sp.armed || sp.done) {
+      sp.armed = false;
+      sp.done = false;
+    }
     return;
   }
 
@@ -360,11 +366,21 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
     const unsigned idx = (reg - 0x140u) >> 3;
     const unsigned sub = reg & 0x06u;
     auto &sp = sprites_[idx];
-    if (sub == 0x02u) { // SPRxCTL: writing disarms sprite
-      if (val == 0u) {
-        sp.done = true;
-        sp.armed = true;
-      }
+    if (sub == 0x00u) { // SPRxPOS
+      sp.vstart = static_cast<uint16_t>((sp.vstart & 0x100u) |
+                                        ((val >> 8) & 0xFFu));
+      sp.hstart = static_cast<uint16_t>((sp.hstart & 0x001u) |
+                                        ((val & 0xFFu) << 1));
+    } else if (sub == 0x02u) { // SPRxCTL
+      sp.vstart = static_cast<uint16_t>((sp.vstart & 0x0FFu) |
+                                        ((val & 0x04u) ? 0x100u : 0u));
+      sp.vstop = static_cast<uint16_t>(((val >> 8) & 0xFFu) |
+                                       ((val & 0x02u) ? 0x100u : 0u));
+      sp.hstart = static_cast<uint16_t>((sp.hstart & 0x1FEu) | (val & 0x01u));
+      sp.hfine = aga_enabled_ ? static_cast<uint8_t>((val >> 3) & 0x03u) : 0u;
+      sp.attached = (val & 0x80u) != 0;
+      sp.armed = true;
+      sp.done = (val == 0u || sp.vstart >= PAL_LINES || sp.vstop == sp.vstart);
     }
     return;
   }
@@ -1157,6 +1173,13 @@ void CustomChips::render_scanline(uint16_t line) {
     h_stop |= static_cast<int32_t>((diwhigh_ & 0x2000u) >> 5);
   } else {
     h_stop |= 0x100;
+  }
+  // On real Denise, the horizontal display window is an edge-triggered flip-flop
+  // (SET on H == h_start, RESET on H == h_stop). Since a PAL line wraps after
+  // 227 CCK (454 lores pixels), an h_stop > 454 never triggers RESET, keeping
+  // the window open across the full width on subsequent lines (line > v_start).
+  if (h_stop > 454 && line > v_start) {
+    h_start = 0;
   }
   const int32_t clip_x0 = std::clamp<int32_t>(
       (h_start - static_cast<int32_t>(VISIBLE_HSTART)) * 2, 0, FB_WIDTH);

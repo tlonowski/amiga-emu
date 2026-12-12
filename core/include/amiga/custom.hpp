@@ -55,6 +55,14 @@ public:
     uint16_t vpos() const { return vpos_; }
     uint8_t hpos() const { return hpos_; }
     uint16_t bplcon0() const { return bplcon0_; }
+    uint16_t bplcon2() const { return bplcon2_; }
+    uint16_t diwstrt() const { return diwstrt_; }
+    uint16_t diwstop() const { return diwstop_; }
+    uint32_t spr_pt(int i) const { return sprites_[i].pt; }
+    uint16_t spr_vstart(int i) const { return sprites_[i].vstart; }
+    uint16_t spr_vstop(int i) const { return sprites_[i].vstop; }
+    uint16_t spr_hstart(int i) const { return sprites_[i].hstart; }
+    bool spr_done(int i) const { return sprites_[i].done; }
     uint16_t fmode() const { return fmode_; }
     uint16_t ddfstrt() const { return ddfstrt_; }
     uint16_t ddfstop() const { return ddfstop_; }
