@@ -179,6 +179,7 @@ bool AmigaBus::load_rom(const uint8_t* data, size_t size) {
     } else {
         std::copy_n(data, size, rom_.begin());
     }
+    rom_version_ = static_cast<uint16_t>((data[12] << 8) | data[13]);
     return true;
 }
 
@@ -274,11 +275,11 @@ uint8_t AmigaBus::read8(uint32_t addr) {
         return read_z3_autoconfig8(a - 0xFF000000u);
     }
 
-    if (hd_ && hd_->handles_read(a)) {
+    if (hd_ && expansion_diag_supported() && hd_->handles_read(a)) {
         return hd_->read8(a);
     }
 
-    if (shared_folder_ && shared_folder_->handles_read(a)) {
+    if (shared_folder_ && expansion_diag_supported() && shared_folder_->handles_read(a)) {
         return shared_folder_->read8(a);
     }
 
@@ -430,12 +431,12 @@ void AmigaBus::write8(uint32_t addr, uint8_t val) {
         return;
     }
 
-    if (hd_ && hd_->handles_write(a)) {
+    if (hd_ && expansion_diag_supported() && hd_->handles_write(a)) {
         hd_->write8(a, val, *this);
         return;
     }
 
-    if (shared_folder_ && shared_folder_->handles_write(a)) {
+    if (shared_folder_ && expansion_diag_supported() && shared_folder_->handles_write(a)) {
         shared_folder_->write8(a, val, *this);
         return;
     }

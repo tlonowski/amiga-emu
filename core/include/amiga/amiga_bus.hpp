@@ -165,6 +165,9 @@ private:
     CustomChips& custom_;
     HardDriveController* hd_ = nullptr;
     SharedFolderDevice* shared_folder_ = nullptr;
+    uint16_t rom_version_ = 0;
+
+    bool expansion_diag_supported() const { return rom_version_ == 0 || rom_version_ >= 34; }
     GayleIde* gayle_ide_ = nullptr;
 
     std::vector<uint8_t> chip_ram_;
