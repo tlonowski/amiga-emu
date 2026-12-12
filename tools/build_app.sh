@@ -10,8 +10,9 @@ ICONSET_DIR="$ROOT_DIR/build/AppIcon.iconset"
 
 cd "$ROOT_DIR"
 
-echo "==> Building release binary..."
-swift build -c release
+echo "==> Building release Universal Binary (arm64 + x86_64)..."
+swift build -c release --arch arm64 --arch x86_64
+BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
 
 echo "==> Generating AppIcon.icns from macos/Sources/AppIcon.swift..."
 rm -rf "$ICONSET_DIR"
@@ -62,7 +63,7 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
 iconutil -c icns "$ICONSET_DIR" -o "$RES_DIR/AppIcon.icns"
 rm -rf "$ICONSET_DIR"
 
-cp "$ROOT_DIR/.build/release/AmigaEmu" "$MACOS_DIR/AmigaEmu"
+cp "$BIN_DIR/AmigaEmu" "$MACOS_DIR/AmigaEmu"
 chmod +x "$MACOS_DIR/AmigaEmu"
 
 APP_VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION" 2>/dev/null || echo "1.0.0")"
