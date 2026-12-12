@@ -4,6 +4,7 @@ protocol RightDiskBrowserDelegate: AnyObject {
     func diskBrowserDidSelectDisk(_ path: String, unit: Int, resetMachine: Bool)
     func diskBrowserDidSelectDiskSet(_ paths: [String], resetMachine: Bool)
     func diskBrowserDidSelectSnapshot(_ path: String)
+    func diskBrowserDidSelectWHDLoad(_ path: String)
     func diskBrowserDidRequestBlankDisk(unit: Int)
 }
 
@@ -17,14 +18,21 @@ private final class DiskTreeNode {
         guard let p = path?.lowercased() else { return false }
         return p.hasSuffix(".arf")
     }
+    var isWHDLoad: Bool {
+        guard let p = path?.lowercased() else { return false }
+        return p.hasSuffix(".lha") || p.hasSuffix(".lzh")
+    }
 
-    /// If this folder directly contains 1..4 floppy images (and no subfolders or .arf snapshots), returns their sorted paths.
+    /// If this folder directly contains 1..4 floppy images (and no subfolders or .arf/.lha packages), returns their sorted paths.
     var autoMountDiskPaths: [String]? {
         guard isFolder, !children.isEmpty, children.count <= 4 else { return nil }
-        if name.lowercased() == "saves" { return nil }
+        if name.lowercased() == "saves" || name.lowercased() == "whdload" { return nil }
         let paths = children.compactMap { $0.path }
         guard paths.count == children.count else { return nil }
-        if paths.contains(where: { $0.lowercased().hasSuffix(".arf") }) { return nil }
+        if paths.contains(where: {
+            let l = $0.lowercased()
+            return l.hasSuffix(".arf") || l.hasSuffix(".lha") || l.hasSuffix(".lzh")
+        }) { return nil }
         return paths
     }
 
@@ -193,11 +201,14 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
     private func buildTree(from items: [DiskImageItem]) -> [DiskTreeNode] {
         let root = DiskTreeNode(name: "")
         let prefix = DiskLibrary.rootPath.hasSuffix("/") ? DiskLibrary.rootPath : (DiskLibrary.rootPath + "/")
+        let whdPrefix = AmigaPaths.whdloadDirectoryPath.hasSuffix("/") ? AmigaPaths.whdloadDirectoryPath : (AmigaPaths.whdloadDirectoryPath + "/")
 
         for item in items {
             let rel: String
             if item.path.hasPrefix(prefix) {
                 rel = String(item.path.dropFirst(prefix.count))
+            } else if item.path.hasPrefix(whdPrefix) {
+                rel = "WHDLoad/" + String(item.path.dropFirst(whdPrefix.count))
             } else {
                 rel = "\(item.category)/\(item.name)"
             }
@@ -277,6 +288,8 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
         } else if let path = node.path {
             if node.isSnapshot {
                 delegate?.diskBrowserDidSelectSnapshot(path)
+            } else if node.isWHDLoad {
+                delegate?.diskBrowserDidSelectWHDLoad(path)
             } else {
                 delegate?.diskBrowserDidSelectDisk(path, unit: 0, resetMachine: false)
             }
@@ -290,6 +303,8 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
         } else if let path = node.path {
             if node.isSnapshot {
                 delegate?.diskBrowserDidSelectSnapshot(path)
+            } else if node.isWHDLoad {
+                delegate?.diskBrowserDidSelectWHDLoad(path)
             } else {
                 let unit = max(0, unitPopup.selectedTag())
                 delegate?.diskBrowserDidSelectDisk(path, unit: unit, resetMachine: false)
@@ -304,6 +319,8 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
         } else if let path = node.path {
             if node.isSnapshot {
                 delegate?.diskBrowserDidSelectSnapshot(path)
+            } else if node.isWHDLoad {
+                delegate?.diskBrowserDidSelectWHDLoad(path)
             } else {
                 delegate?.diskBrowserDidSelectDisk(path, unit: 0, resetMachine: true)
             }
@@ -367,6 +384,9 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
         } else if node.isSnapshot {
             symbolName = "snowflake"
             tintColor = MonokaiTheme.pink
+        } else if node.isWHDLoad {
+            symbolName = "shippingbox.fill"
+            tintColor = MonokaiTheme.orange
         } else {
             symbolName = "opticaldiscdrive"
             tintColor = MonokaiTheme.cyan
@@ -380,6 +400,8 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
             labelText = "\(node.name) (\(autoDisks.count) ADF)"
         } else if node.isSnapshot {
             labelText = "\(node.name).arf"
+        } else if node.isWHDLoad {
+            labelText = "\(node.name).lha"
         } else {
             labelText = node.name
         }

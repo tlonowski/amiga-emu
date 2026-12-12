@@ -5,6 +5,7 @@
 - [ ] **Automatyczne profile i konfiguracja per gra (macOS):** zapamiętywanie modelu (A500/A600/A1200/A4000), konfiguracji RAM i trybu wejścia pod konkretną grę/dyskietkę (na wzór `GameProfilesManager` z iOS) oraz opcjonalne auto-rozpoznawanie wymagań.
 - [ ] **Obsługa paczek WHDLoad (`.lha`):** bezpośrednie uruchamianie gier z archiwów `.lha` bez ręcznego konfigurowania Workbencha i żonglowania dyskietkami, z zachowaniem zapisów stanu/high-score'ów.
 - [ ] **Płynne przechwytywanie myszy (*Seamless Mouse* / *Mouse Grab*):** automatyczne lub jednoprzyciskowe przechodzenie kursora w Workbenchu oraz pewne przechwytywanie ruchu relatywnego w grach na macOS (również na wielu monitorach i w trybie pełnoekranowym).
+- [ ] **A4000 (`68030`) zapis na `.hdf` (`C:Copy`) i pełna zgodność z `KS 3.X`:** zdiagnozować przerywanie zapisu większych plików przez `C:Copy` na A4000 (podczas gdy na A1200 działa poprawnie) oraz dopracować obsługę systemów opartych o `KS 3.X`.
 
 ## Zgodność sprzętowa A500 / OCS
 - [x] **Emulacja *cycle-exact* magistrali i DMA:** podział wykonania instrukcji na cykle szyny oraz spowalnianie 68000 przez kradzież cykli DMA (bitplany, Copper, Blitter, Audio, Disk) — kluczowe dla wymagających dem scenowych i trików z wiązką w połowie linii.

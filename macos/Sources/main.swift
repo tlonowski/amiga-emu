@@ -1196,6 +1196,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         loadMachineSnapshot(path: path)
     }
 
+    func diskBrowserDidSelectWHDLoad(_ path: String) {
+        do {
+            let pkg = try WHDLoadManager.preparePackage(lhaPath: path)
+            amiga_set_shared_folder_path(machine, pkg.gameDirPath, "Mac")
+            let profile = profiles[activeModel]
+            let hasHardDrive = !(profile?.hardDrives.isEmpty ?? true)
+            if hasHardDrive {
+                amiga_reset(machine)
+                window.makeFirstResponder(metalView)
+            }
+            let pkgTitle = URL(fileURLWithPath: path).lastPathComponent
+            let slaveText = pkg.slaveName ?? L10n.t("(nie znaleziono pliku .slave)", "(no .slave file found)")
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = L10n.t("Przygotowano paczkę WHDLoad: \(pkgTitle)", "Prepared WHDLoad package: \(pkgTitle)")
+            if hasHardDrive {
+                alert.informativeText = L10n.t(
+                    "Rozpakowano do:\n\(pkg.gameDirPath)\n\nKatalog został zamontowany w Amidze jako dysk Mac: (Slave: \(slaveText)).\n\nPo starcie systemu wpisz w Shellu:\nExecute Mac:\(pkg.scriptName)",
+                    "Extracted to:\n\(pkg.gameDirPath)\n\nMounted in Amiga as Mac: (Slave: \(slaveText)).\n\nOnce Workbench boots, run in Shell:\nExecute Mac:\(pkg.scriptName)"
+                )
+            } else {
+                alert.informativeText = L10n.t(
+                    "Rozpakowano do:\n\(pkg.gameDirPath)\n\nKatalog został zamontowany jako Mac: (Slave: \(slaveText)).\n\nAby uruchomić grę WHDLoad, podepnij w lewym panelu dysk twardy (.hdf) z systemem Workbench i programem C:WHDLoad, a następnie wpisz:\nExecute Mac:\(pkg.scriptName)",
+                    "Extracted to:\n\(pkg.gameDirPath)\n\nMounted as Mac: (Slave: \(slaveText)).\n\nTo run WHDLoad games, attach a bootable .hdf with Workbench and C:WHDLoad in the left sidebar, then run:\nExecute Mac:\(pkg.scriptName)"
+                )
+            }
+            alert.addButton(withTitle: "OK")
+            alert.addButton(withTitle: L10n.t("Otwórz w Finderze", "Reveal in Finder"))
+            if alert.runModal() == .alertSecondButtonReturn {
+                NSWorkspace.shared.open(URL(fileURLWithPath: pkg.gameDirPath))
+            }
+        } catch {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L10n.t("Błąd rozpakowania WHDLoad", "WHDLoad Extraction Failed")
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
+    }
+
     func diskBrowserDidSelectDiskSet(_ paths: [String], resetMachine: Bool) {
         guard let profile = profiles[activeModel], !paths.isEmpty else { return }
         let count = min(4, paths.count)

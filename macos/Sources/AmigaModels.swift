@@ -326,13 +326,17 @@ enum AmigaPaths {
 
     static func ensureDirectoryStructure() {
         let fm = FileManager.default
-        let subdirs = ["Kickstart", "adf", "adf/Saves", "Saves", "Hard Drives"]
+        let subdirs = ["Kickstart", "adf", "adf/Saves", "Saves", "Hard Drives", "WHDLoad"]
         for sub in subdirs {
             let url = URL(fileURLWithPath: appRoot).appendingPathComponent(sub, isDirectory: true)
             if !fm.fileExists(atPath: url.path) {
                 try? fm.createDirectory(at: url, withIntermediateDirectories: true)
             }
         }
+    }
+
+    static var whdloadDirectoryPath: String {
+        appRoot + "/WHDLoad"
     }
 
     static var savesDirectoryPath: String {
@@ -373,16 +377,37 @@ enum DiskLibrary {
         var seenPaths = Set<String>()
         for case let fileURL as URL in enumerator {
             let ext = fileURL.pathExtension.lowercased()
-            guard ext == "adf" || ext == "adz" || ext == "dms" || ext == "scp" || ext == "arf" else { continue }
+            guard ext == "adf" || ext == "adz" || ext == "dms" || ext == "scp" || ext == "arf" || ext == "lha" || ext == "lzh" else { continue }
             seenPaths.insert(fileURL.path)
             let rel = fileURL.path.replacingOccurrences(of: rootPath + "/", with: "")
             let parts = rel.split(separator: "/")
-            let category = parts.count > 1 ? String(parts[0]) : (ext == "arf" ? "Saves" : "Inne")
+            let category = parts.count > 1 ? String(parts[0]) : (ext == "arf" ? "Saves" : (ext == "lha" || ext == "lzh" ? "WHDLoad" : "Inne"))
             items.append(DiskImageItem(
                 name: fileURL.deletingPathExtension().lastPathComponent,
                 category: category,
                 path: fileURL.path
             ))
+        }
+        let whdURL = URL(fileURLWithPath: AmigaPaths.whdloadDirectoryPath)
+        if let whdEnum = fm.enumerator(
+            at: whdURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for case let fileURL as URL in whdEnum {
+                if fileURL.path.contains("/_Extracted/") { continue }
+                let ext = fileURL.pathExtension.lowercased()
+                guard ext == "lha" || ext == "lzh", !seenPaths.contains(fileURL.path) else { continue }
+                seenPaths.insert(fileURL.path)
+                let rel = fileURL.path.replacingOccurrences(of: AmigaPaths.whdloadDirectoryPath + "/", with: "")
+                let parts = rel.split(separator: "/")
+                let category = parts.count > 1 ? "WHDLoad/\(parts[0])" : "WHDLoad"
+                items.append(DiskImageItem(
+                    name: fileURL.deletingPathExtension().lastPathComponent,
+                    category: category,
+                    path: fileURL.path
+                ))
+            }
         }
         for extraSaves in [AmigaPaths.appRoot + "/Saves", AmigaPaths.appRoot + "/saves"] {
             let savesURL = URL(fileURLWithPath: extraSaves)
