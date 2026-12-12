@@ -1477,18 +1477,11 @@ void CustomChips::render_scanline(uint16_t line) {
       sp.armed = true;
       sp.done = false;
 
-      if (sp.vstart >= PAL_LINES || sp.vstop == sp.vstart) {
+      // On Agnus, V == VSTART is an equality comparator: a sprite whose
+      // VSTART is already behind the current scanline cannot arm this frame.
+      if (sp.vstart < line || sp.vstart >= PAL_LINES || sp.vstop == sp.vstart) {
         sp.done = true;
         return;
-      }
-      const uint16_t vstop_eff = eff_vstop(sp);
-      if (line > sp.vstart) {
-        const uint16_t skipped = static_cast<uint16_t>(
-            std::min<uint16_t>(line, vstop_eff) - sp.vstart);
-        const uint32_t data_rows =
-            sscan2 ? static_cast<uint32_t>((skipped + 1u) / 2u)
-                   : static_cast<uint32_t>(skipped);
-        sp.pt += data_rows * spr_stride;
       }
     };
 
