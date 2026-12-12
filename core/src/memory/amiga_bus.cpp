@@ -217,7 +217,7 @@ bool AmigaBus::is_data_cacheable(uint32_t addr) const {
 
 void AmigaBus::account_chip_wait(uint32_t a, bool is_32bit) {
     if (suppress_wait_) return;
-    if ((a < chip_ram_.size() && !ovl_active()) || (a >= 0xDFF000u && a < 0xE00000u)) {
+    if ((a < chip_ram_.size() && !ovl_active()) || (a >= 0xDF0000u && a < 0xE00000u)) {
         pending_wait_cycles_ += custom_.cpu_chip_wait_cycles(is_32bit);
     }
 }
@@ -261,7 +261,7 @@ uint8_t AmigaBus::read8(uint32_t addr) {
         return cia_b_.read(static_cast<uint8_t>((a >> 8) & 0x0Fu));
     }
 
-    if (a >= 0xDFF000u && a < 0xE00000u) {
+    if (a >= 0xDF0000u && a < 0xE00000u) {
         const uint16_t w = custom_.read16(static_cast<uint16_t>(a & 0x1FEu));
         return static_cast<uint8_t>((a & 1u) ? (w & 0xFFu) : (w >> 8));
     }
@@ -329,7 +329,7 @@ uint8_t AmigaBus::read8(uint32_t addr) {
 uint16_t AmigaBus::read16(uint32_t addr) {
     const uint32_t a = (model_ == AmigaModel::A4000) ? addr : (addr & 0x00FFFFFFu);
     account_chip_wait(a, false);
-    if (a >= 0xDFF000u && a < 0xE00000u) {
+    if (a >= 0xDF0000u && a < 0xE00000u) {
         return custom_.read16(static_cast<uint16_t>(a & 0x1FEu));
     }
     if (((model_ == AmigaModel::A1200 || model_ == AmigaModel::A600) &&
@@ -392,7 +392,7 @@ void AmigaBus::write8(uint32_t addr, uint8_t val) {
         return;
     }
 
-    if (a >= 0xDFF000u && a < 0xE00000u) {
+    if (a >= 0xDF0000u && a < 0xE00000u) {
         custom_.write16(static_cast<uint16_t>(a & 0x1FEu), static_cast<uint16_t>(val));
         return;
     }
@@ -468,7 +468,7 @@ void AmigaBus::write8(uint32_t addr, uint8_t val) {
 void AmigaBus::write16(uint32_t addr, uint16_t val) {
     const uint32_t a = (model_ == AmigaModel::A4000) ? addr : (addr & 0x00FFFFFFu);
     account_chip_wait(a, false);
-    if (a >= 0xDFF000u && a < 0xE00000u) {
+    if (a >= 0xDF0000u && a < 0xE00000u) {
         custom_.write16(static_cast<uint16_t>(a & 0x1FEu), val);
         return;
     }
