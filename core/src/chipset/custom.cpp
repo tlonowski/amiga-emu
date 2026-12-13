@@ -1,6 +1,7 @@
 #include "amiga/custom.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 
 namespace amiga {
@@ -124,6 +125,22 @@ void CustomChips::reset() {
   filter_l_ = 0.0f;
   filter_r_ = 0.0f;
   led_filter_ = false;
+  la_write_ = 0;
+  la_count_ = 0;
+  for (auto& buf : la_ch_) buf.fill(0.0f);
+  for (auto& pbuf : la_per_) pbuf.fill(0);
+  ch_pan_ = {-0.25f, 0.25f, 0.25f, -0.25f};
+  dsp_lp1_l_ = dsp_lp2_l_ = 0.0f;
+  dsp_lp1_r_ = dsp_lp2_r_ = 0.0f;
+  dsp_bass_l_ = dsp_bass_r_ = 0.0f;
+  dsp_presence_l_ = dsp_presence_r_ = 0.0f;
+  dsp_room_lp_l_ = dsp_room_lp_r_ = 0.0f;
+  dsp_room_l_.fill(0.0f);
+  dsp_room_r_.fill(0.0f);
+  dsp_room2_l_.fill(0.0f);
+  dsp_room2_r_.fill(0.0f);
+  dsp_room_pos_ = 0;
+  dsp_room2_pos_ = 0;
   floppy_step_env_ = 0.0f;
   floppy_step_phase_ = 0.0f;
   floppy_step_freq_ = 165.0f;
@@ -1812,11 +1829,145 @@ void CustomChips::tick_audio(uint32_t cpu_cycles) {
              8192.0f;
     };
 
-    const float raw_l = (ch_out(0) + ch_out(3)) * 0.5f;
-    const float raw_r = (ch_out(1) + ch_out(2)) * 0.5f;
-    // Slight stereo crossfeed so headphones sound natural
-    const float mix_l = raw_l * 0.85f + raw_r * 0.15f;
-    const float mix_r = raw_r * 0.85f + raw_l * 0.15f;
+    const float c0 = ch_out(0);
+    const float c1 = ch_out(1);
+    const float c2 = ch_out(2);
+    const float c3 = ch_out(3);
+    const float raw_l = (c0 + c3) * 0.5f;
+    const float raw_r = (c1 + c2) * 0.5f;
+    float mix_l = 0.0f;
+    float mix_r = 0.0f;
+    if (!smart_stereo_enabled_) {
+      // Slight stereo crossfeed so headphones sound natural
+      mix_l = raw_l * 0.85f + raw_r * 0.15f;
+      mix_r = raw_r * 0.85f + raw_l * 0.15f;
+    } else if (la_count_ < kLookaheadSize) {
+      const float ch_vals[4] = {c0, c1, c2, c3};
+      for (size_t ch = 0; ch < 4u; ++ch) {
+        la_ch_[ch][la_write_] = ch_vals[ch];
+        la_per_[ch][la_write_] = audio_[ch].per;
+      }
+      la_write_ = (la_write_ + 1u) % kLookaheadSize;
+      ++la_count_;
+    } else {
+      const float ch_in[4] = {c0, c1, c2, c3};
+      float ch_out_s[4]{};
+      for (size_t ch = 0; ch < 4u; ++ch) {
+        ch_out_s[ch] = la_ch_[ch][la_write_];
+        la_ch_[ch][la_write_] = ch_in[ch];
+        la_per_[ch][la_write_] = audio_[ch].per;
+      }
+      la_write_ = (la_write_ + 1u) % kLookaheadSize;
+
+      // 4-channel musical lookahead analyzer across next 15 ms (sampled every 16 frames)
+      float energy[4]{};
+      uint32_t per_sum[4]{};
+      uint32_t per_cnt[4]{};
+      for (size_t i = 0; i < kLookaheadSize; i += 16u) {
+        for (size_t ch = 0; ch < 4u; ++ch) {
+          const float v = la_ch_[ch][i];
+          energy[ch] += v * v;
+          if (la_per_[ch][i] > 0u) {
+            per_sum[ch] += la_per_[ch][i];
+            ++per_cnt[ch];
+          }
+        }
+      }
+      float total_e = 0.0f;
+      int active_ch = 0;
+      float avg_per[4]{};
+      for (size_t ch = 0; ch < 4u; ++ch) {
+        total_e += energy[ch];
+        if (energy[ch] > 1e-4f) ++active_ch;
+        avg_per[ch] = per_cnt[ch] > 0u ? static_cast<float>(per_sum[ch]) / static_cast<float>(per_cnt[ch]) : 0.0f;
+      }
+
+      // Intelligent per-channel modern mixing pan (-1 = left, 0 = center, +1 = right)
+      constexpr float kDefaultSide[4] = {-1.0f, 1.0f, 1.0f, -1.0f};
+      const float avg_active_e = active_ch > 0 ? (total_e / static_cast<float>(active_ch)) : 0.0f;
+      for (size_t ch = 0; ch < 4u; ++ch) {
+        float target_pan = 0.0f;
+        if (energy[ch] > 1e-4f) {
+          const bool is_bass = (avg_per[ch] > 320.0f);
+          const bool is_solo_sfx = (active_ch == 1) || (energy[ch] > avg_active_e * 2.6f && active_ch <= 2);
+          // Check if opposite-side channel plays a similar-pitch chorus/echo
+          const size_t opp = (ch == 0 || ch == 3) ? 1u : 0u;
+          const bool has_stereo_echo =
+              (avg_per[ch] > 40.0f && avg_per[opp] > 40.0f &&
+               std::fabs(avg_per[ch] - avg_per[opp]) < avg_per[ch] * 0.04f &&
+               energy[opp] > 1e-4f);
+          if (is_bass) {
+            target_pan = 0.0f; // Bass sits centered like modern mixes
+          } else if (is_solo_sfx) {
+            target_pan = kDefaultSide[ch] * 0.78f; // Wide directional SFX
+          } else if (has_stereo_echo) {
+            target_pan = kDefaultSide[ch] * 0.52f; // Rich stereo chorus/echo
+          } else {
+            // Normal tracker music: cohesive +/-24% musical stage (no hole in the head)
+            target_pan = kDefaultSide[ch] * 0.24f;
+          }
+        }
+        const float pan_coeff =
+            (std::fabs(target_pan) > std::fabs(ch_pan_[ch])) ? 0.015f : 0.0006f;
+        ch_pan_[ch] += pan_coeff * (target_pan - ch_pan_[ch]);
+      }
+
+      // Constant-power per-channel stereo panning mix
+      float stage_in_l = 0.0f;
+      float stage_in_r = 0.0f;
+      for (size_t ch = 0; ch < 4u; ++ch) {
+        const float p = std::clamp(ch_pan_[ch], -1.0f, 1.0f);
+        const float g_l = std::sqrt(0.5f * (1.0f - p));
+        const float g_r = std::sqrt(0.5f * (1.0f + p));
+        stage_in_l += ch_out_s[ch] * g_l * 0.58f;
+        stage_in_r += ch_out_s[ch] * g_r * 0.58f;
+      }
+
+      // 1. 2-pole analog-style low-pass (~10.5 kHz @ 48 kHz) trims Nyquist grit while keeping crisp highs
+      constexpr float kLpAlpha = 0.78f;
+      dsp_lp1_l_ += kLpAlpha * (stage_in_l - dsp_lp1_l_);
+      dsp_lp2_l_ += kLpAlpha * (dsp_lp1_l_ - dsp_lp2_l_);
+      dsp_lp1_r_ += kLpAlpha * (stage_in_r - dsp_lp1_r_);
+      dsp_lp2_r_ += kLpAlpha * (dsp_lp1_r_ - dsp_lp2_r_);
+      float smooth_l = dsp_lp2_l_;
+      float smooth_r = dsp_lp2_r_;
+
+      // 2. Very gentle presence smoothing (~4.5 kHz tilt -0.9 dB) without dulling the air
+      constexpr float kPresAlpha = 0.40f;
+      dsp_presence_l_ += kPresAlpha * (smooth_l - dsp_presence_l_);
+      dsp_presence_r_ += kPresAlpha * (smooth_r - dsp_presence_r_);
+      smooth_l = dsp_presence_l_ + (smooth_l - dsp_presence_l_) * 0.90f;
+      smooth_r = dsp_presence_r_ + (smooth_r - dsp_presence_r_) * 0.90f;
+
+      // 3. Split sub/bass (< ~180 Hz): mono bass foundation + warm +1.6 dB low-end body
+      constexpr float kBassAlpha = 0.023f;
+      dsp_bass_l_ += kBassAlpha * (smooth_l - dsp_bass_l_);
+      dsp_bass_r_ += kBassAlpha * (smooth_r - dsp_bass_r_);
+      const float bass_mono = (dsp_bass_l_ + dsp_bass_r_) * 0.5f * 1.18f;
+      const float hi_l = smooth_l - dsp_bass_l_;
+      const float hi_r = smooth_r - dsp_bass_r_;
+      const float stage_l = bass_mono + hi_l;
+      const float stage_r = bass_mono + hi_r;
+
+      // 4. Dual-tap studio room/plate glue (~11 ms + ~19 ms filtered reflections)
+      const float tap1_l = dsp_room_l_[dsp_room_pos_];
+      const float tap1_r = dsp_room_r_[dsp_room_pos_];
+      const float tap2_l = dsp_room2_l_[dsp_room2_pos_];
+      const float tap2_r = dsp_room2_r_[dsp_room2_pos_];
+      dsp_room_lp_l_ += 0.28f * (stage_r - dsp_room_lp_l_);
+      dsp_room_lp_r_ += 0.28f * (stage_l - dsp_room_lp_r_);
+      dsp_room_l_[dsp_room_pos_] = dsp_room_lp_l_ * 0.16f + tap2_r * 0.14f;
+      dsp_room_r_[dsp_room_pos_] = dsp_room_lp_r_ * 0.16f + tap2_l * 0.14f;
+      dsp_room2_l_[dsp_room2_pos_] = stage_l * 0.11f + tap1_r * 0.18f;
+      dsp_room2_r_[dsp_room2_pos_] = stage_r * 0.11f + tap1_l * 0.18f;
+      dsp_room_pos_ = (dsp_room_pos_ + 1u) % kRoomDelaySize;
+      dsp_room2_pos_ = (dsp_room2_pos_ + 1u) % kRoomDelay2Size;
+
+      // 5. Gentle analog tape/tube soft saturation so 4-channel peaks stay musical
+      constexpr float kDrive = 1.20f;
+      mix_l = std::tanh((stage_l + tap1_l + tap2_l * 0.7f) * kDrive) / kDrive;
+      mix_r = std::tanh((stage_r + tap1_r + tap2_r * 0.7f) * kDrive) / kDrive;
+    }
 
     const float alpha = led_filter_ ? 0.35f : 0.85f;
     filter_l_ += alpha * (mix_l - filter_l_);

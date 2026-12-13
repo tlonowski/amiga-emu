@@ -4,7 +4,7 @@ import AmigaCore
 struct WHDLoadPackage {
     let lhaPath: String
     let gameDirPath: String
-    let slaveName: String
+    let slaveName: String?
     let hasWHDLoadBinary: Bool
 }
 
@@ -55,22 +55,29 @@ enum WHDLoadManager {
         }
 
         let gameDir = resolveGameDirectory(root: destRoot)
-        guard let slaveName = findSlaveName(in: gameDir) else {
-            throw WHDLoadError.noSlaveFound(
-                L10n.t(
-                    "W archiwum \(lhaURL.lastPathComponent) nie znaleziono pliku .slave (to nie jest gotowa gra/demo WHDLoad).",
-                    "No .slave file found in \(lhaURL.lastPathComponent) (not a runnable WHDLoad game/demo package)."
-                )
+        let slaveName = findSlaveName(in: gameDir)
+        guard let slave = slaveName else {
+            return WHDLoadPackage(
+                lhaPath: lhaPath,
+                gameDirPath: gameDir.path,
+                slaveName: nil,
+                hasWHDLoadBinary: true
             )
         }
 
-        // Ensure C/WHDLoad binary is available in the bootable Mac: directory
+        // Ensure C/WHDLoad and C/Installer binaries are available in the bootable Mac: directory
         let cDir = gameDir.appendingPathComponent("C", isDirectory: true)
         try? fm.createDirectory(at: cDir, withIntermediateDirectories: true)
         let whdBinURL = cDir.appendingPathComponent("WHDLoad")
         if !fm.fileExists(atPath: whdBinURL.path) {
             if let cachedBin = ensureCachedWHDLoadBinary() {
                 try? fm.copyItem(at: cachedBin, to: whdBinURL)
+            }
+        }
+        let installerBinURL = cDir.appendingPathComponent("Installer")
+        if !fm.fileExists(atPath: installerBinURL.path) {
+            if let cachedInst = ensureCachedInstallerBinary() {
+                try? fm.copyItem(at: cachedInst, to: installerBinURL)
             }
         }
 
@@ -81,13 +88,21 @@ enum WHDLoadManager {
         let sDir = gameDir.appendingPathComponent("S", isDirectory: true)
         try? fm.createDirectory(at: sDir, withIntermediateDirectories: true)
         let startupURL = sDir.appendingPathComponent("Startup-Sequence")
-        let startup = "C:WHDLoad SLAVE=\"\(slaveName)\" PRELOAD\n"
+        let slaveURL = URL(fileURLWithPath: slave)
+        let slaveSubdir = slaveURL.deletingLastPathComponent().path
+        let slaveFile = slaveURL.lastPathComponent
+        let startup: String
+        if !slaveSubdir.isEmpty && slaveSubdir != "." {
+            startup = "CD \"\(slaveSubdir.replacingOccurrences(of: "/", with: "/"))\"\nC:WHDLoad SLAVE=\"\(slaveFile)\" PRELOAD\n"
+        } else {
+            startup = "C:WHDLoad SLAVE=\"\(slaveFile)\" PRELOAD\n"
+        }
         try? startup.write(to: startupURL, atomically: true, encoding: .utf8)
 
         return WHDLoadPackage(
             lhaPath: lhaPath,
             gameDirPath: gameDir.path,
-            slaveName: slaveName,
+            slaveName: slave,
             hasWHDLoadBinary: fm.fileExists(atPath: whdBinURL.path)
         )
     }
@@ -115,6 +130,42 @@ enum WHDLoadManager {
         return nil
     }
 
+    private static func ensureCachedInstallerBinary() -> URL? {
+        let fm = FileManager.default
+        let cacheBin = URL(fileURLWithPath: tempRootPath, isDirectory: true)
+            .appendingPathComponent("InstallerRuntime/Installer/Installer")
+        if fm.fileExists(atPath: cacheBin.path) {
+            return cacheBin
+        }
+        guard let whdItems = try? fm.contentsOfDirectory(atPath: AmigaPaths.whdloadDirectoryPath) else {
+            return nil
+        }
+        guard let instArchive = whdItems.sorted().first(where: {
+            $0.lowercased().hasPrefix("installer") &&
+            ($0.lowercased().hasSuffix(".lha") || $0.lowercased().hasSuffix(".lzh"))
+        }) else {
+            return nil
+        }
+        let archivePath = (AmigaPaths.whdloadDirectoryPath as NSString).appendingPathComponent(instArchive)
+        let runtimeDir = URL(fileURLWithPath: tempRootPath, isDirectory: true)
+            .appendingPathComponent("InstallerRuntime", isDirectory: true)
+        try? fm.createDirectory(at: runtimeDir, withIntermediateDirectories: true)
+        guard (try? extractArchive(lhaPath: archivePath, into: runtimeDir.path)) != nil else {
+            return nil
+        }
+        if fm.fileExists(atPath: cacheBin.path) {
+            return cacheBin
+        }
+        if let enumerator = fm.enumerator(at: runtimeDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            for case let url as URL in enumerator {
+                if url.lastPathComponent == "Installer" {
+                    return url
+                }
+            }
+        }
+        return nil
+    }
+
     private static func populateKickstarts(into gameDir: URL) {
         let fm = FileManager.default
         let devsKick = gameDir.appendingPathComponent("Devs/Kickstarts", isDirectory: true)
@@ -123,9 +174,11 @@ enum WHDLoadManager {
         guard let items = try? fm.contentsOfDirectory(atPath: kickDir) else { return }
 
         let crcMap: [UInt32: String] = [
+            0xA6CE1636: "kick33180.A500",
             0xC4F0F55F: "kick34005.A500",
             0xC3BDB240: "kick37175.A500",
             0xFC24AE0D: "kick40063.A600",
+            0x6C9B07D2: "kick39106.A1200",
             0x1483A091: "kick40068.A1200",
             0xD6BAE334: "kick40068.A4000",
         ]

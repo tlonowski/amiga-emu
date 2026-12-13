@@ -6,6 +6,7 @@
 #include "amiga/gayle_ide.hpp"
 #include "amiga/hard_drive.hpp"
 #include "amiga/shared_folder.hpp"
+#include "amiga/rtg.hpp"
 #include "amiga/model.hpp"
 
 #include <array>
@@ -14,6 +15,8 @@
 #include <vector>
 
 namespace amiga {
+
+class M68k;
 
 /// Amiga 500 24-bit memory map and I/O bus.
 class AmigaBus final : public Bus {
@@ -39,6 +42,7 @@ public:
     void reset_peripherals() override;
     uint32_t take_wait_cycles() override;
     bool is_data_cacheable(uint32_t addr) const override;
+    void invalidate_dcache() override;
     bool load_rom(const uint8_t* data, size_t size);
     bool load_ext_rom(const uint8_t* data, size_t size);
     void clear_ext_rom();
@@ -55,7 +59,11 @@ public:
     const uint8_t* chip_ram() const { return chip_ram_.data(); }
     void set_hard_drive(HardDriveController* hd) { hd_ = hd; }
     void set_shared_folder(SharedFolderDevice* sf) { shared_folder_ = sf; }
+    void set_whd_folder(SharedFolderDevice* wf) { whd_folder_ = wf; }
+    void set_cd_folder(SharedFolderDevice* cf) { cd_folder_ = cf; }
     void set_gayle_ide(GayleIde* ide) { gayle_ide_ = ide; }
+    void set_rtg(RtgDevice* rtg) { rtg_ = rtg; }
+    void set_cpu(M68k* cpu) { cpu_ = cpu; }
 
     struct ConfigStateSnapshot {
         uint8_t model = 0;
@@ -165,10 +173,14 @@ private:
     CustomChips& custom_;
     HardDriveController* hd_ = nullptr;
     SharedFolderDevice* shared_folder_ = nullptr;
+    SharedFolderDevice* whd_folder_ = nullptr;
+    SharedFolderDevice* cd_folder_ = nullptr;
     uint16_t rom_version_ = 0;
 
     bool expansion_diag_supported() const { return rom_version_ == 0 || rom_version_ >= 34; }
     GayleIde* gayle_ide_ = nullptr;
+    RtgDevice* rtg_ = nullptr;
+    M68k* cpu_ = nullptr;
 
     std::vector<uint8_t> chip_ram_;
     std::vector<uint8_t> slow_ram_;

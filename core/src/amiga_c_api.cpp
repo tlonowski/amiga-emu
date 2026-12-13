@@ -109,6 +109,16 @@ void amiga_set_floppy_sound_enabled(AmigaMachine* machine, int enabled) {
     }
 }
 
+void amiga_set_smart_stereo_enabled(AmigaMachine* machine, int enabled) {
+    if (machine) {
+        machine->a500.custom().set_smart_stereo_enabled(enabled != 0);
+    }
+}
+
+int amiga_get_smart_stereo_enabled(const AmigaMachine* machine) {
+    return (machine && machine->a500.custom().smart_stereo_enabled()) ? 1 : 0;
+}
+
 void amiga_clear_hdfs(AmigaMachine* machine) {
     if (machine) {
         machine->a500.clear_hdfs();
@@ -144,6 +154,26 @@ void amiga_set_shared_folder_bootable(AmigaMachine* machine, const char* path, c
 const char* amiga_get_shared_folder_path(const AmigaMachine* machine) {
     if (!machine) return "";
     return machine->a500.shared_folder_path().c_str();
+}
+
+void amiga_set_whd_folder_bootable(AmigaMachine* machine, const char* path, const char* volume_name, int bootable) {
+    if (!machine) return;
+    machine->a500.set_whd_folder(path ? path : "", (volume_name && volume_name[0]) ? volume_name : "WHD", bootable != 0);
+}
+
+const char* amiga_get_whd_folder_path(const AmigaMachine* machine) {
+    if (!machine) return "";
+    return machine->a500.whd_folder_path().c_str();
+}
+
+void amiga_set_cd_folder_path(AmigaMachine* machine, const char* path, const char* volume_name) {
+    if (!machine) return;
+    machine->a500.set_cd_folder(path ? path : "", (volume_name && volume_name[0]) ? volume_name : "CD0");
+}
+
+const char* amiga_get_cd_folder_path(const AmigaMachine* machine) {
+    if (!machine) return "";
+    return machine->a500.cd_folder_path().c_str();
 }
 
 namespace {
@@ -299,7 +329,11 @@ uint32_t amiga_get_led_state(const AmigaMachine* machine) {
 }
 
 const uint32_t* amiga_framebuffer(const AmigaMachine* machine) {
-    return machine ? machine->a500.custom().framebuffer() : nullptr;
+    if (!machine) return nullptr;
+    if (machine->a500.rtg().active()) {
+        return machine->a500.rtg().framebuffer();
+    }
+    return machine->a500.custom().framebuffer();
 }
 
 uint16_t amiga_fb_width(void) {
@@ -310,6 +344,34 @@ uint16_t amiga_fb_height(void) {
     return amiga::CustomChips::FB_HEIGHT;
 }
 
+uint16_t amiga_active_fb_width(const AmigaMachine* machine) {
+    if (machine && machine->a500.rtg().active()) {
+        return machine->a500.rtg().width();
+    }
+    return amiga::CustomChips::FB_WIDTH;
+}
+
+uint16_t amiga_active_fb_height(const AmigaMachine* machine) {
+    if (machine && machine->a500.rtg().active()) {
+        return machine->a500.rtg().height();
+    }
+    return amiga::CustomChips::FB_HEIGHT;
+}
+
+int amiga_is_rtg_active(const AmigaMachine* machine) {
+    return (machine && machine->a500.rtg().active()) ? 1 : 0;
+}
+
+void amiga_set_rtg_enabled(AmigaMachine* machine, int enabled) {
+    if (machine) {
+        machine->a500.set_rtg_enabled(enabled != 0);
+    }
+}
+
+int amiga_get_rtg_enabled(const AmigaMachine* machine) {
+    return (machine && machine->a500.rtg_enabled()) ? 1 : 0;
+}
+
 size_t amiga_read_audio(AmigaMachine* machine, float* out_stereo, size_t max_frames) {
     return machine ? machine->a500.custom().read_audio(out_stereo, max_frames) : 0;
 }
@@ -318,6 +380,23 @@ void amiga_key_event(AmigaMachine* machine, uint8_t rawkey, int pressed) {
     if (machine) {
         machine->a500.key_event(rawkey, pressed != 0);
     }
+}
+
+void amiga_type_text(AmigaMachine* machine, const char* utf8_text) {
+    if (machine && utf8_text) {
+        machine->a500.type_text(utf8_text);
+    }
+}
+
+size_t amiga_read_clipboard_text(const AmigaMachine* machine, char* out_buf, size_t max_len) {
+    if (!machine || !out_buf || max_len == 0) return 0;
+    const std::string text = machine->a500.read_clipboard_text();
+    const size_t n = std::min(text.size(), max_len - 1u);
+    if (n > 0) {
+        std::memcpy(out_buf, text.data(), n);
+    }
+    out_buf[n] = '\0';
+    return n;
 }
 
 void amiga_set_joystick(AmigaMachine* machine, int up, int down, int left, int right, int fire) {

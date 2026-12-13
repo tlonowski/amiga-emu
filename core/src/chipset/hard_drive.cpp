@@ -924,6 +924,7 @@ void HardDriveController::handle_begin_io(uint32_t io_addr, Bus& bus) {
 
     bus.write8(io_addr + 0x1Fu, err);
     write_be32_bus(bus, io_addr + 0x20u, actual);
+    bus.invalidate_dcache();
 }
 
 }  // namespace amiga

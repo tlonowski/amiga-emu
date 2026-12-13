@@ -7,6 +7,7 @@
 #include "amiga/gayle_ide.hpp"
 #include "amiga/hard_drive.hpp"
 #include "amiga/shared_folder.hpp"
+#include "amiga/rtg.hpp"
 #include "amiga/m68k.hpp"
 
 #include <cstddef>
@@ -41,8 +42,16 @@ public:
     void remove_hdf(size_t index);
     void set_shared_folder(const std::string& path, const std::string& volume_name = "Mac", bool bootable = false);
     const std::string& shared_folder_path() const { return shared_folder_.shared_folder_path(); }
+    void set_whd_folder(const std::string& path, const std::string& volume_name = "WHD", bool bootable = false);
+    const std::string& whd_folder_path() const { return whd_folder_.shared_folder_path(); }
+    void set_cd_folder(const std::string& path, const std::string& volume_name = "CD0");
+    const std::string& cd_folder_path() const { return cd_folder_.shared_folder_path(); }
+    void set_rtg_enabled(bool enabled) { rtg_.set_enabled(enabled); }
+    bool rtg_enabled() const { return rtg_.enabled(); }
     void reset();
     void key_event(uint8_t rawkey, bool pressed);
+    void type_text(const std::string& text);
+    std::string read_clipboard_text() const;
     void set_joystick(bool up, bool down, bool left, bool right, bool fire);
     void set_joystick_port(int port, bool up, bool down, bool left, bool right, bool fire, bool fire2 = false);
     void mouse_move(int32_t dx, int32_t dy);
@@ -68,6 +77,8 @@ public:
     const FloppyDrive& floppy(size_t unit) const { return floppies_[unit < 4 ? unit : 0]; }
     GayleIde& gayle_ide() { return gayle_ide_; }
     const GayleIde& gayle_ide() const { return gayle_ide_; }
+    RtgDevice& rtg() { return rtg_; }
+    const RtgDevice& rtg() const { return rtg_; }
     uint32_t led_state() const;
     bool save_arf_file(const std::string& path) const;
     bool load_arf_file(const std::string& path);
@@ -80,7 +91,10 @@ private:
     std::array<FloppyDrive, 4> floppies_;
     HardDriveController hd_;
     SharedFolderDevice shared_folder_;
+    SharedFolderDevice whd_folder_;
+    SharedFolderDevice cd_folder_;
     GayleIde gayle_ide_;
+    RtgDevice rtg_;
     AmigaBus bus_;
     M68k cpu_;
     uint32_t e_clock_rem_ = 0;

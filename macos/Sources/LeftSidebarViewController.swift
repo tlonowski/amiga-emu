@@ -1,7 +1,7 @@
 import AppKit
 
 enum SidebarTool: Int {
-    case reset, freeze, warp, joystick, print, fullScreen
+    case reset, freeze, warp, joystick, smartStereo, floppySound, print, fullScreen
 }
 
 protocol LeftSidebarDelegate: AnyObject {
@@ -24,6 +24,7 @@ protocol LeftSidebarDelegate: AnyObject {
     func sidebarDidChangeA500ChipRam(use512KB: Bool, for profile: AmigaProfileConfig)
     func sidebarDidChangeA600ChipRam(use2MB: Bool, for profile: AmigaProfileConfig)
     func sidebarDidChangeFastRam(mb: Int, for profile: AmigaProfileConfig)
+    func sidebarDidSelectMountedISO(path: String?, volumeName: String?)
     func sidebarDidRequestApplyAndReset(profile: AmigaProfileConfig)
 }
 
@@ -383,6 +384,8 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
     private var freezeToolBtn: NSButton!
     private var warpToolBtn: NSButton!
     private var joyToolBtn: NSButton!
+    private var smartStereoToolBtn: NSButton!
+    private var floppySoundToolBtn: NSButton!
     private var printToolBtn: NSButton!
     private var fullToolBtn: NSButton!
     private let toolsRow = NSStackView()
@@ -394,34 +397,52 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
     private var lastLedState: UInt32 = 0xFFFF_FFFF
     private var currentWarpState = false
     private var currentJoystickState = false
+    private var currentSmartStereoState = false
+    private var currentFloppySoundState = true
     private var currentFullScreenState = false
+    private var mountedCDPath: String = ""
+    private struct MountedISO {
+        let path: String
+        let name: String
+    }
+    private var mountedISOs: [MountedISO] = []
 
     func configure(profiles: [AmigaModelType: AmigaProfileConfig], selected: AmigaModelType) {
         self.profiles = profiles
         self.selectedModel = selected
         reloadUI()
-        setToolStates(warp: currentWarpState, joystick: currentJoystickState, fullScreen: currentFullScreenState)
+        setToolStates(warp: currentWarpState, joystick: currentJoystickState, fullScreen: currentFullScreenState, smartStereo: currentSmartStereoState, floppySound: currentFloppySoundState)
     }
 
     func updateSelected(_ model: AmigaModelType) {
         self.selectedModel = model
         reloadUI()
-        setToolStates(warp: currentWarpState, joystick: currentJoystickState, fullScreen: currentFullScreenState)
+        setToolStates(warp: currentWarpState, joystick: currentJoystickState, fullScreen: currentFullScreenState, smartStereo: currentSmartStereoState, floppySound: currentFloppySoundState)
     }
 
-    func setToolStates(warp: Bool, joystick: Bool, fullScreen: Bool = false, slomo: Bool? = nil) {
+    func setToolStates(warp: Bool, joystick: Bool, fullScreen: Bool = false, slomo: Bool? = nil, smartStereo: Bool? = nil, floppySound: Bool? = nil) {
         currentWarpState = warp
         currentJoystickState = joystick
         currentFullScreenState = fullScreen
+        if let ss = smartStereo {
+            currentSmartStereoState = ss
+        }
+        if let fs = floppySound {
+            currentFloppySoundState = fs
+        }
         if let slomo = slomo {
             slomoRow.isSlomoOn = slomo
         }
         guard isViewLoaded else { return }
         warpToolBtn?.state = warp ? .on : .off
         joyToolBtn?.state = joystick ? .on : .off
+        smartStereoToolBtn?.state = currentSmartStereoState ? .on : .off
+        floppySoundToolBtn?.state = currentFloppySoundState ? .on : .off
         fullToolBtn?.state = fullScreen ? .on : .off
         applyToolButtonStyle(warpToolBtn, active: warp, activeColor: MonokaiTheme.orange)
         applyToolButtonStyle(joyToolBtn, active: joystick, activeColor: MonokaiTheme.green)
+        applyToolButtonStyle(smartStereoToolBtn, active: currentSmartStereoState, activeColor: MonokaiTheme.cyan)
+        applyToolButtonStyle(floppySoundToolBtn, active: currentFloppySoundState, activeColor: MonokaiTheme.yellow)
         applyToolButtonStyle(fullToolBtn, active: fullScreen, activeColor: MonokaiTheme.cyan)
     }
 
@@ -538,6 +559,8 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
         freezeToolBtn?.toolTip = L10n.t("Zamroź i zapisz stan maszyny (.arf) do Saves (Ctrl+S)", "Freeze & Save machine state (.arf) to Saves (Ctrl+S)")
         warpToolBtn?.toolTip = L10n.t("Tryb Warp 12x (Ctrl+T)", "Warp 12x mode (Ctrl+T)")
         joyToolBtn?.toolTip = L10n.t("Joystick na strzałkach + Shift (Ctrl+J)", "Arrow keys + Shift Joystick (Ctrl+J)")
+        smartStereoToolBtn?.toolTip = L10n.t("Procesor dźwięku: muzyczne stereo + efekty", "Audio Processor: Musical Stereo + SFX")
+        floppySoundToolBtn?.toolTip = L10n.t("Dźwięk stacji dyskietek (Ctrl+Shift+D)", "Floppy Drive Sound (Ctrl+Shift+D)")
         printToolBtn?.toolTip = L10n.t("Drukuj wydruk z Amigi (Ctrl+P)", "Print Amiga output (Ctrl+P)")
         fullToolBtn?.toolTip = L10n.t("Pełen ekran (Ctrl+F)", "Full Screen (Ctrl+F)")
         modelTable.reloadData()
@@ -614,13 +637,15 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
         freezeToolBtn = makeToolButton("snowflake", L10n.t("Zamroź i zapisz stan maszyny (.arf) do Saves (Ctrl+S)", "Freeze & Save machine state (.arf) to Saves (Ctrl+S)"), .freeze, toggle: false)
         warpToolBtn = makeToolButton("hare", L10n.t("Tryb Warp 12x (Ctrl+T)", "Warp 12x mode (Ctrl+T)"), .warp, toggle: true)
         joyToolBtn = makeToolButton("gamecontroller", L10n.t("Joystick na strzałkach + Shift (Ctrl+J)", "Arrow keys + Shift Joystick (Ctrl+J)"), .joystick, toggle: true)
+        smartStereoToolBtn = makeToolButton("waveform", L10n.t("Procesor dźwięku: muzyczne stereo + efekty", "Audio Processor: Musical Stereo + SFX"), .smartStereo, toggle: true)
+        floppySoundToolBtn = makeToolButton("externaldrive", L10n.t("Dźwięk stacji dyskietek (Ctrl+Shift+D)", "Floppy Drive Sound (Ctrl+Shift+D)"), .floppySound, toggle: true)
         printToolBtn = makeToolButton("printer", L10n.t("Drukuj wydruk z Amigi (Ctrl+P)", "Print Amiga output (Ctrl+P)"), .print, toggle: false)
         fullToolBtn = makeToolButton("arrow.up.left.and.arrow.down.right", L10n.t("Pełen ekran (Ctrl+F)", "Full Screen (Ctrl+F)"), .fullScreen, toggle: false)
         toolsRow.orientation = .horizontal
         toolsRow.distribution = .fillEqually
-        toolsRow.spacing = 6
+        toolsRow.spacing = 4
         toolsRow.translatesAutoresizingMaskIntoConstraints = false
-        for b in [resetToolBtn!, freezeToolBtn!, warpToolBtn!, joyToolBtn!, printToolBtn!, fullToolBtn!] {
+        for b in [resetToolBtn!, freezeToolBtn!, warpToolBtn!, joyToolBtn!, smartStereoToolBtn!, floppySoundToolBtn!, printToolBtn!, fullToolBtn!] {
             toolsRow.addArrangedSubview(b)
         }
 
@@ -850,6 +875,83 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
         ramSeg.controlSize = .small
         ramSeg.selectedSegment = ramValues.firstIndex(of: profile.fastRamMB) ?? 0
         hardwareStack.addArrangedSubview(ramSeg)
+
+        // 6. Mounted macOS .iso images -> Amiga CD0:
+        refreshMountedISOs()
+        let cdHeaderRow = NSStackView()
+        cdHeaderRow.orientation = .horizontal
+        cdHeaderRow.spacing = 6
+        cdHeaderRow.alignment = .centerY
+        cdHeaderRow.addArrangedSubview(makeSubTitle(L10n.t("Napęd CD-ROM (.iso)", "CD-ROM Drive (.iso)")))
+        let refreshCdBtn = NSButton(title: "↻", target: self, action: #selector(onRefreshCDClicked))
+        refreshCdBtn.bezelStyle = .inline
+        refreshCdBtn.controlSize = .mini
+        refreshCdBtn.toolTip = L10n.t("Odśwież zamontowane obrazy .iso", "Refresh mounted .iso images")
+        cdHeaderRow.addArrangedSubview(refreshCdBtn)
+        hardwareStack.addArrangedSubview(cdHeaderRow)
+
+        if mountedISOs.isEmpty {
+            let hint = NSTextField(labelWithString: L10n.t("Zamontuj .iso w Finderze i kliknij ↻", "Mount .iso in Finder, then click ↻"))
+            hint.font = .systemFont(ofSize: 10)
+            hint.textColor = MonokaiTheme.text.withAlphaComponent(0.55)
+            hardwareStack.addArrangedSubview(hint)
+        } else {
+            for (idx, iso) in mountedISOs.enumerated() {
+                let isMounted = (mountedCDPath == iso.path)
+                let btnTitle = isMounted ? L10n.t("Wysuń", "Eject") : L10n.t("Montuj", "Mount")
+                let row = makeRow(icon: "opticaldisc", title: iso.name, buttonTitle: btnTitle, action: #selector(onMountedISOClicked(_:)))
+                if let btn = row.subviews.compactMap({ $0 as? NSButton }).first {
+                    btn.tag = idx
+                }
+                if let img = row.subviews.compactMap({ $0 as? NSImageView }).first {
+                    img.contentTintColor = isMounted ? MonokaiTheme.cyan : MonokaiTheme.text.withAlphaComponent(0.75)
+                }
+                hardwareStack.addArrangedSubview(row)
+            }
+        }
+    }
+
+    func setMountedCDPath(_ path: String) {
+        mountedCDPath = path
+        if isViewLoaded {
+            rebuildHardwareSection()
+        }
+    }
+
+    private func refreshMountedISOs() {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.volumeNameKey, .volumeIsReadOnlyKey, .volumeIsInternalKey]
+        guard let urls = fm.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) else {
+            mountedISOs = []
+            return
+        }
+        var found: [MountedISO] = []
+        for url in urls {
+            guard url.path.hasPrefix("/Volumes/") else { continue }
+            guard let vals = try? url.resourceValues(forKeys: Set(keys)),
+                  vals.volumeIsReadOnly == true else { continue }
+            let name = vals.volumeName ?? url.lastPathComponent
+            found.append(MountedISO(path: url.path, name: name))
+        }
+        mountedISOs = found
+    }
+
+    @objc private func onRefreshCDClicked() {
+        rebuildHardwareSection()
+    }
+
+    @objc private func onMountedISOClicked(_ sender: NSButton) {
+        let idx = sender.tag
+        guard idx >= 0, idx < mountedISOs.count else { return }
+        let iso = mountedISOs[idx]
+        if mountedCDPath == iso.path {
+            mountedCDPath = ""
+            delegate?.sidebarDidSelectMountedISO(path: nil, volumeName: nil)
+        } else {
+            mountedCDPath = iso.path
+            delegate?.sidebarDidSelectMountedISO(path: iso.path, volumeName: iso.name)
+        }
+        rebuildHardwareSection()
     }
 
     private func makeSubTitle(_ text: String) -> NSTextField {

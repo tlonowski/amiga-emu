@@ -28,6 +28,28 @@ public:
     }
     void set_floppy_sound_enabled(bool enabled) { floppy_sound_enabled_ = enabled; }
     bool floppy_sound_enabled() const { return floppy_sound_enabled_; }
+    void set_smart_stereo_enabled(bool enabled) {
+        if (smart_stereo_enabled_ != enabled) {
+            smart_stereo_enabled_ = enabled;
+            for (auto& buf : la_ch_) buf.fill(0.0f);
+            for (auto& pbuf : la_per_) pbuf.fill(0);
+            la_write_ = 0;
+            la_count_ = 0;
+            ch_pan_ = {-0.25f, 0.25f, 0.25f, -0.25f};
+            dsp_lp1_l_ = dsp_lp2_l_ = 0.0f;
+            dsp_lp1_r_ = dsp_lp2_r_ = 0.0f;
+            dsp_bass_l_ = dsp_bass_r_ = 0.0f;
+            dsp_presence_l_ = dsp_presence_r_ = 0.0f;
+            dsp_room_lp_l_ = dsp_room_lp_r_ = 0.0f;
+            dsp_room_l_.fill(0.0f);
+            dsp_room_r_.fill(0.0f);
+            dsp_room2_l_.fill(0.0f);
+            dsp_room2_r_.fill(0.0f);
+            dsp_room_pos_ = 0;
+            dsp_room2_pos_ = 0;
+        }
+    }
+    bool smart_stereo_enabled() const { return smart_stereo_enabled_; }
     void set_joy0(bool up, bool down, bool left, bool right);
     void set_joy1(bool up, bool down, bool left, bool right);
     void add_mouse_delta(int32_t dx, int32_t dy);
@@ -613,6 +635,27 @@ private:
     float floppy_motor_phase_ = 0.0f;
     uint32_t floppy_noise_rng_ = 0x12345678u;
     bool floppy_sound_enabled_ = true;
+    bool smart_stereo_enabled_ = false;
+    static constexpr size_t kLookaheadSize = 720;   // 15.0 ms @ 48 kHz (< 1 PAL frame)
+    static constexpr size_t kRoomDelaySize = 528;   // ~11.0 ms @ 48 kHz
+    static constexpr size_t kRoomDelay2Size = 912;  // ~19.0 ms @ 48 kHz
+    std::array<std::array<float, kLookaheadSize>, 4> la_ch_{};
+    std::array<std::array<uint16_t, kLookaheadSize>, 4> la_per_{};
+    size_t la_write_ = 0;
+    size_t la_count_ = 0;
+    std::array<float, 4> ch_pan_{-0.25f, 0.25f, 0.25f, -0.25f};
+    // Musical DSP state (2-pole anti-aliasing LP, mono bass, dual-tap studio room)
+    float dsp_lp1_l_ = 0.0f, dsp_lp2_l_ = 0.0f;
+    float dsp_lp1_r_ = 0.0f, dsp_lp2_r_ = 0.0f;
+    float dsp_bass_l_ = 0.0f, dsp_bass_r_ = 0.0f;
+    float dsp_presence_l_ = 0.0f, dsp_presence_r_ = 0.0f;
+    float dsp_room_lp_l_ = 0.0f, dsp_room_lp_r_ = 0.0f;
+    std::array<float, kRoomDelaySize> dsp_room_l_{};
+    std::array<float, kRoomDelaySize> dsp_room_r_{};
+    std::array<float, kRoomDelay2Size> dsp_room2_l_{};
+    std::array<float, kRoomDelay2Size> dsp_room2_r_{};
+    size_t dsp_room_pos_ = 0;
+    size_t dsp_room2_pos_ = 0;
 
     // Paula Serial UART state
     uint16_t serper_ = 372u;  // 9600 bps default

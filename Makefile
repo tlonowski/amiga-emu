@@ -11,6 +11,7 @@ CORE_SRCS := \
 	core/src/chipset/gayle_ide.cpp \
 	core/src/chipset/hard_drive.cpp \
 	core/src/chipset/shared_folder.cpp \
+	core/src/chipset/rtg.cpp \
 	core/src/memory/amiga_bus.cpp \
 	core/src/memory/rom_loader.cpp \
 	core/src/machine.cpp \
@@ -20,9 +21,10 @@ CORE_OBJS := $(patsubst core/src/%.cpp,build/core/%.o,$(CORE_SRCS))
 
 TEST_M68K := build/test_m68k
 TEST_BOOT := build/test_amiga_boot
+TEST_VECTORS := build/test_m68k_vectors
 PROBE_BIN := build/kickstart_probe
 
-.PHONY: all test clean probe app
+.PHONY: all test test-vectors clean probe app
 
 app:
 	./tools/build_app.sh
@@ -40,6 +42,13 @@ $(TEST_M68K): tests/test_m68k.cpp $(CORE_OBJS)
 $(TEST_BOOT): tests/test_amiga_boot.cpp $(CORE_OBJS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(SANITIZE) tests/test_amiga_boot.cpp $(CORE_OBJS) -lz -o $@
+
+$(TEST_VECTORS): tests/test_m68k_vectors.cpp core/src/cpu/m68k.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) tests/test_m68k_vectors.cpp core/src/cpu/m68k.cpp -o $@
+
+test-vectors: $(TEST_VECTORS)
+	./$(TEST_VECTORS) $(SST_DIR)
 
 $(PROBE_BIN): tools/kickstart_probe.cpp $(CORE_OBJS)
 	@mkdir -p $(dir $@)

@@ -18,7 +18,13 @@ Amiga500::Amiga500()
     }
     bus_.set_hard_drive(&hd_);
     bus_.set_shared_folder(&shared_folder_);
+    whd_folder_.set_identity(3, "WHD0");
+    bus_.set_whd_folder(&whd_folder_);
+    cd_folder_.set_identity(4, "CD0", true);
+    bus_.set_cd_folder(&cd_folder_);
     bus_.set_gayle_ide(&gayle_ide_);
+    bus_.set_rtg(&rtg_);
+    bus_.set_cpu(&cpu_);
 }
 
 void Amiga500::set_model(AmigaModel model) {
@@ -28,10 +34,16 @@ void Amiga500::set_model(AmigaModel model) {
     custom_.set_aga(model == AmigaModel::A1200 || model == AmigaModel::A4000);
     if (model == AmigaModel::A4000) {
         cpu_.set_cpu_model(M68k::CpuModel::M68030);
+        rtg_.set_zorro3(true);
+        rtg_.set_enabled(true);
     } else if (model == AmigaModel::A1200) {
         cpu_.set_cpu_model(M68k::CpuModel::M68EC020);
+        rtg_.set_zorro3(false);
+        rtg_.set_enabled(false);
     } else {
         cpu_.set_cpu_model(M68k::CpuModel::M68000);
+        rtg_.set_zorro3(false);
+        rtg_.set_enabled(false);
     }
 }
 
@@ -89,6 +101,14 @@ void Amiga500::set_shared_folder(const std::string& path, const std::string& vol
     shared_folder_.set_shared_folder(path, volume_name, bootable);
 }
 
+void Amiga500::set_whd_folder(const std::string& path, const std::string& volume_name, bool bootable) {
+    whd_folder_.set_shared_folder(path, volume_name, bootable);
+}
+
+void Amiga500::set_cd_folder(const std::string& path, const std::string& volume_name) {
+    cd_folder_.set_shared_folder(path, volume_name, false);
+}
+
 void Amiga500::reset() {
     cia_a_.reset();
     cia_b_.reset();
@@ -98,7 +118,10 @@ void Amiga500::reset() {
     }
     hd_.reset();
     shared_folder_.reset();
+    whd_folder_.reset();
+    cd_folder_.reset();
     gayle_ide_.reset();
+    rtg_.reset();
     bus_.reset();
     cpu_.reset();
     e_clock_rem_ = 0;
@@ -121,9 +144,156 @@ void Amiga500::reset() {
 void Amiga500::key_event(uint8_t rawkey, bool pressed) {
     const uint8_t code = static_cast<uint8_t>(((rawkey & 0x7Fu) << 1) | (pressed ? 0u : 1u));
     const uint8_t sdr = static_cast<uint8_t>(~code);
-    if (key_queue_.size() < 64) {
+    if (key_queue_.size() < 4096) {
         key_queue_.push_back(sdr);
     }
+}
+
+void Amiga500::type_text(const std::string& text) {
+    // Release modifier keys that may still be held from the host shortcut (e.g. Ctrl+Shift+V)
+    for (uint8_t mod : {0x60u, 0x61u, 0x63u, 0x64u, 0x65u, 0x66u, 0x67u}) {
+        key_event(mod, false);
+    }
+
+    auto map_char = [](unsigned char ch, uint8_t& rawkey, bool& shift) -> bool {
+        shift = false;
+        if (ch >= 'a' && ch <= 'z') {
+            static constexpr uint8_t kLetters[26] = {
+                0x20, 0x35, 0x33, 0x22, 0x12, 0x23, 0x24, 0x25, 0x17, 0x26,
+                0x27, 0x28, 0x37, 0x36, 0x18, 0x19, 0x10, 0x13, 0x21, 0x14,
+                0x16, 0x34, 0x11, 0x32, 0x15, 0x31
+            };
+            rawkey = kLetters[ch - 'a'];
+            return true;
+        }
+        if (ch >= 'A' && ch <= 'Z') {
+            static constexpr uint8_t kLetters[26] = {
+                0x20, 0x35, 0x33, 0x22, 0x12, 0x23, 0x24, 0x25, 0x17, 0x26,
+                0x27, 0x28, 0x37, 0x36, 0x18, 0x19, 0x10, 0x13, 0x21, 0x14,
+                0x16, 0x34, 0x11, 0x32, 0x15, 0x31
+            };
+            rawkey = kLetters[ch - 'A'];
+            shift = true;
+            return true;
+        }
+        if (ch >= '1' && ch <= '9') {
+            rawkey = static_cast<uint8_t>(0x01u + (ch - '1'));
+            return true;
+        }
+        switch (ch) {
+            case '0': rawkey = 0x0A; return true;
+            case ' ': rawkey = 0x40; return true;
+            case '\n': case '\r': rawkey = 0x44; return true;
+            case '\t': rawkey = 0x42; return true;
+            case '`': rawkey = 0x00; return true;
+            case '~': rawkey = 0x00; shift = true; return true;
+            case '!': rawkey = 0x01; shift = true; return true;
+            case '@': rawkey = 0x02; shift = true; return true;
+            case '#': rawkey = 0x03; shift = true; return true;
+            case '$': rawkey = 0x04; shift = true; return true;
+            case '%': rawkey = 0x05; shift = true; return true;
+            case '^': rawkey = 0x06; shift = true; return true;
+            case '&': rawkey = 0x07; shift = true; return true;
+            case '*': rawkey = 0x08; shift = true; return true;
+            case '(': rawkey = 0x09; shift = true; return true;
+            case ')': rawkey = 0x0A; shift = true; return true;
+            case '-': rawkey = 0x0B; return true;
+            case '_': rawkey = 0x0B; shift = true; return true;
+            case '=': rawkey = 0x0C; return true;
+            case '+': rawkey = 0x0C; shift = true; return true;
+            case '\\': rawkey = 0x0D; return true;
+            case '|': rawkey = 0x0D; shift = true; return true;
+            case '[': rawkey = 0x1A; return true;
+            case '{': rawkey = 0x1A; shift = true; return true;
+            case ']': rawkey = 0x1B; return true;
+            case '}': rawkey = 0x1B; shift = true; return true;
+            case ';': rawkey = 0x29; return true;
+            case ':': rawkey = 0x29; shift = true; return true;
+            case '\'': rawkey = 0x2A; return true;
+            case '"': rawkey = 0x2A; shift = true; return true;
+            case ',': rawkey = 0x38; return true;
+            case '<': rawkey = 0x38; shift = true; return true;
+            case '.': rawkey = 0x39; return true;
+            case '>': rawkey = 0x39; shift = true; return true;
+            case '/': rawkey = 0x3A; return true;
+            case '?': rawkey = 0x3A; shift = true; return true;
+            default: return false;
+        }
+    };
+
+    bool shift_held = false;
+    for (size_t i = 0; i < text.size(); ++i) {
+        unsigned char ch = static_cast<unsigned char>(text[i]);
+        if (ch == '\r' && i + 1 < text.size() && text[i + 1] == '\n') {
+            continue;
+        }
+        uint8_t rawkey = 0;
+        bool shift = false;
+        if (!map_char(ch, rawkey, shift)) continue;
+        if (shift != shift_held) {
+            key_event(0x60u, shift);
+            shift_held = shift;
+        }
+        key_event(rawkey, true);
+        key_event(rawkey, false);
+    }
+    if (shift_held) {
+        key_event(0x60u, false);
+    }
+}
+
+std::string Amiga500::read_clipboard_text() const {
+    auto scan_vec = [](const std::vector<uint8_t>& mem) -> std::string {
+        if (mem.size() < 20u) return {};
+        std::string found;
+        for (size_t off = 0; off + 20u <= mem.size(); off += 2u) {
+            if (mem[off] != 'F' || mem[off + 1u] != 'O' ||
+                mem[off + 2u] != 'R' || mem[off + 3u] != 'M') {
+                continue;
+            }
+            const uint32_t form_len =
+                (static_cast<uint32_t>(mem[off + 4u]) << 24) |
+                (static_cast<uint32_t>(mem[off + 5u]) << 16) |
+                (static_cast<uint32_t>(mem[off + 6u]) << 8) |
+                static_cast<uint32_t>(mem[off + 7u]);
+            if (form_len < 12u || form_len > 262144u || off + 8u + form_len > mem.size()) continue;
+            if (mem[off + 8u] != 'F' || mem[off + 9u] != 'T' ||
+                mem[off + 10u] != 'X' || mem[off + 11u] != 'T') {
+                continue;
+            }
+            uint32_t pos = 12u;
+            std::string candidate;
+            while (pos + 8u <= 8u + form_len) {
+                const size_t cpos = off + pos;
+                const uint32_t clen =
+                    (static_cast<uint32_t>(mem[cpos + 4u]) << 24) |
+                    (static_cast<uint32_t>(mem[cpos + 5u]) << 16) |
+                    (static_cast<uint32_t>(mem[cpos + 6u]) << 8) |
+                    static_cast<uint32_t>(mem[cpos + 7u]);
+                if (pos + 8u + clen > 8u + form_len) break;
+                if (mem[cpos] == 'C' && mem[cpos + 1u] == 'H' &&
+                    mem[cpos + 2u] == 'R' && mem[cpos + 3u] == 'S') {
+                    for (uint32_t k = 0; k < clen; ++k) {
+                        const uint8_t ch = mem[cpos + 8u + k];
+                        if (ch >= 0x20u || ch == '\n' || ch == '\r' || ch == '\t') {
+                            candidate.push_back(static_cast<char>(ch));
+                        }
+                    }
+                }
+                pos += 8u + ((clen + 1u) & ~1u);
+            }
+            if (!candidate.empty()) {
+                found = std::move(candidate);
+            }
+        }
+        return found;
+    };
+
+    std::string res = scan_vec(bus_.chip_ram_vec());
+    if (auto s = scan_vec(bus_.slow_ram_vec()); !s.empty()) res = std::move(s);
+    if (auto m = scan_vec(bus_.mb_fast_ram_vec()); !m.empty()) res = std::move(m);
+    if (auto f = scan_vec(bus_.fast_ram_vec()); !f.empty()) res = std::move(f);
+    return res;
 }
 
 void Amiga500::set_joystick(bool up, bool down, bool left, bool right, bool fire) {
@@ -200,7 +370,7 @@ uint32_t Amiga500::step_instruction() {
         const uint8_t sdr = key_queue_.front();
         key_queue_.pop_front();
         cia_a_.send_serial_byte(sdr);
-        key_cooldown_cycles_ = 4000;
+        key_cooldown_cycles_ = 20000;
     }
 
     e_clock_rem_ += cycles;
@@ -225,6 +395,8 @@ uint32_t Amiga500::step_instruction() {
         cia_a_.tick_tod();  // VSYNC
         hd_.tick_frame();
         shared_folder_.tick_frame();
+        whd_folder_.tick_frame();
+        cd_folder_.tick_frame();
         if (mouse_left_hold_ > 0) {
             --mouse_left_hold_;
             if (mouse_left_hold_ == 0 && !mouse_left_physical_) {
@@ -256,6 +428,9 @@ void Amiga500::step_frame() {
             break;
         }
     }
+    if (rtg_.active()) {
+        rtg_.render_frame();
+    }
 }
 
 uint32_t Amiga500::led_state() const {
@@ -280,7 +455,7 @@ uint32_t Amiga500::led_state() const {
         }
     }
     state |= (sel_motor_mask != 0u) ? sel_motor_mask : any_motor_mask;
-    if (hd_.active() || shared_folder_.active()) {
+    if (hd_.active() || shared_folder_.active() || whd_folder_.active() || cd_folder_.active()) {
         state |= 0x04u;      // Bit 2: HD LED
     }
     state |= (static_cast<uint32_t>(active_cyl) << 8);

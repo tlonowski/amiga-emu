@@ -23,8 +23,14 @@ public:
     /// Consumes accumulated bus wait cycles (in 7.09 MHz bus clocks) from DMA contention.
     virtual uint32_t take_wait_cycles() { return 0; }
 
+    /// Notifies the bus of an individual CPU bus access (typically 4 cycles per word, 8 per long).
+    virtual void on_bus_access(uint32_t /*cycles*/) {}
+
     /// Returns true if the address is data-cacheable by the 68030 D-Cache (false when hardware /CIIN is asserted).
     virtual bool is_data_cacheable(uint32_t /*addr*/) const { return true; }
+
+    /// Invalidates the CPU data cache after host/DMA writes directly to RAM.
+    virtual void invalidate_dcache() {}
 };
 
 }  // namespace amiga

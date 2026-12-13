@@ -1093,6 +1093,151 @@ void test_kickstart_identification() {
     fs::remove_all(tmp_dir);
 }
 
+void test_a4000_dcache_dma_coherency() {
+    amiga::Amiga500 a4000;
+    a4000.set_model(amiga::AmigaModel::A4000);
+    std::vector<uint8_t> rom(512u * 1024u, 0xFFu);
+    auto w16 = [&](uint32_t off, uint16_t v) {
+        rom[off] = static_cast<uint8_t>(v >> 8);
+        rom[off + 1u] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto w32 = [&](uint32_t off, uint32_t v) {
+        w16(off, static_cast<uint16_t>(v >> 16));
+        w16(off + 2u, static_cast<uint16_t>(v & 0xFFFFu));
+    };
+    w32(0x00u, 0x00080000u);  // SSP
+    w32(0x04u, 0x00F80100u);  // PC
+
+    // 0xF80100:
+    //   MOVE.L #$1100, D0   (ED + DBE)
+    //   MOVEC  D0, CACR
+    //   MOVE.L ($07001000).L, D1   (populates D-Cache)
+    //   NOP                         (host DMA write + invalidate_dcache happens here)
+    //   MOVE.L ($07001000).L, D2   (must see updated value, not stale D-Cache)
+    //   STOP   #$2700
+    w16(0x100u, 0x7000u);  // MOVEQ #0, D0 -> actually use MOVE.L #imm, D0:
+    w16(0x100u, 0x203Cu); w32(0x102u, 0x00001100u);  // MOVE.L #$1100, D0
+    w16(0x106u, 0x4E7Bu); w16(0x108u, 0x0002u);      // MOVEC D0, CACR
+    w16(0x10Au, 0x2239u); w32(0x10Cu, 0x07001000u);  // MOVE.L $07001000.L, D1
+    w16(0x110u, 0x4E71u);                            // NOP
+    w16(0x112u, 0x2439u); w32(0x114u, 0x07001000u);  // MOVE.L $07001000.L, D2
+    w16(0x118u, 0x4E72u); w16(0x11Au, 0x2700u);      // STOP #$2700
+
+    a4000.load_rom(rom.data(), rom.size());
+    a4000.reset();
+    a4000.bus().write32(0x07001000u, 0x11223344u);
+
+    a4000.step_instruction();  // MOVE.L #$1100, D0
+    a4000.step_instruction();  // MOVEC D0, CACR
+    a4000.step_instruction();  // MOVE.L $07001000.L, D1
+    EXPECT_EQ(a4000.cpu().d(1), 0x11223344u);
+
+    // Simulate virtual DMA write directly to Fast RAM + D-Cache invalidation
+    a4000.bus().write32(0x07001000u, 0xAABBCCDDu);
+    a4000.bus().invalidate_dcache();
+
+    a4000.step_instruction();  // NOP
+    a4000.step_instruction();  // MOVE.L $07001000.L, D2
+    EXPECT_EQ(a4000.cpu().d(2), 0xAABBCCDDu);
+}
+
+void test_rtg_zorro3_autoconfig_and_2d_accel() {
+    // 1. A4000 Zorro III RTG Autoconfig ($FF000000)
+    amiga::Amiga500 a4000;
+    a4000.set_model(amiga::AmigaModel::A4000);
+    a4000.set_fast_ram_mb(16);
+    a4000.reset();
+    EXPECT_EQ(a4000.rtg_enabled(), true);
+    EXPECT_EQ(a4000.rtg().zorro3(), true);
+
+    // First Zorro III board is 16 MB Fast RAM; configure it at $10000000 first
+    a4000.bus().write16(0xFF000044u, 0x1000u);
+
+    // Next Zorro III board is RTG: read Autoconfig er_Type (0x80 = Z3, no MEMLIST)
+    const uint8_t type_hi = a4000.bus().read8(0xFF000000u);
+    const uint8_t type_lo = a4000.bus().read8(0xFF000100u);
+    EXPECT_EQ(static_cast<uint8_t>((type_hi & 0xF0u) | ((type_lo >> 4) & 0x0Fu)), 0x80u);
+
+    // Configure at $40000000 via 16-bit write to $FF000044
+    a4000.bus().write16(0xFF000044u, 0x4000u);
+    EXPECT_EQ(a4000.rtg().configured(), true);
+    EXPECT_EQ(a4000.rtg().base_addr(), 0x40000000u);
+
+    const uint32_t mmio = 0x40000000u + amiga::RtgDevice::kZ3MmioOffset;
+    EXPECT_EQ(a4000.bus().read32(mmio + 0x0000u), 0x41525447u);  // 'ARTG'
+    EXPECT_EQ(a4000.bus().read32(mmio + 0x0008u), amiga::RtgDevice::kZ3VramSize);
+
+    // Set 640x480 ARGB32 mode
+    a4000.bus().write32(mmio + 0x0010u, 640u);
+    a4000.bus().write32(mmio + 0x0014u, 480u);
+    a4000.bus().write32(mmio + 0x0018u, 640u * 4u);
+    a4000.bus().write32(mmio + 0x001Cu, 3u);  // Argb32
+    a4000.bus().write32(mmio + 0x000Cu, 1u);  // Enable display
+    EXPECT_EQ(a4000.rtg().active(), true);
+
+    // Hardware 2D FillRect (10,10, 20x10) with 0x00112233
+    a4000.bus().write32(mmio + 0x0104u, 0u);          // DST_ADDR
+    a4000.bus().write32(mmio + 0x010Cu, 640u * 4u);   // DST_PITCH
+    a4000.bus().write32(mmio + 0x0118u, 10u);         // DST_X
+    a4000.bus().write32(mmio + 0x011Cu, 10u);         // DST_Y
+    a4000.bus().write32(mmio + 0x0120u, 20u);         // WIDTH
+    a4000.bus().write32(mmio + 0x0124u, 10u);         // HEIGHT
+    a4000.bus().write32(mmio + 0x0128u, 0x00112233u); // FG_COLOR
+    a4000.bus().write32(mmio + 0x0130u, 0xFFFFFFFFu); // MASK
+    a4000.bus().write32(mmio + 0x0134u, 4u);          // BPP
+    a4000.bus().write32(mmio + 0x013Cu, 0xCCu);       // SRCCOPY
+    a4000.bus().write32(mmio + 0x0138u, 1u);          // FillRect
+
+    // Hardware 2D BlitRect (overlapping: 10,10 -> 15,12, 10x5)
+    a4000.bus().write32(mmio + 0x0100u, 0u);
+    a4000.bus().write32(mmio + 0x0108u, 640u * 4u);
+    a4000.bus().write32(mmio + 0x0110u, 10u);
+    a4000.bus().write32(mmio + 0x0114u, 10u);
+    a4000.bus().write32(mmio + 0x0118u, 15u);
+    a4000.bus().write32(mmio + 0x011Cu, 12u);
+    a4000.bus().write32(mmio + 0x0120u, 10u);
+    a4000.bus().write32(mmio + 0x0124u, 5u);
+    a4000.bus().write32(mmio + 0x0138u, 2u);          // BlitRect
+
+    // Hardware DrawLine from (0,0) to (5,5) with 0x00FF0000
+    a4000.bus().write32(mmio + 0x0110u, 0u);
+    a4000.bus().write32(mmio + 0x0114u, 0u);
+    a4000.bus().write32(mmio + 0x0118u, 5u);
+    a4000.bus().write32(mmio + 0x011Cu, 5u);
+    a4000.bus().write32(mmio + 0x0128u, 0x00FF0000u);
+    a4000.bus().write32(mmio + 0x0130u, 0xFFFFu);
+    a4000.bus().write32(mmio + 0x0138u, 6u);          // DrawLine
+
+    // Hardware Cursor at (100,100) 2x2
+    a4000.bus().write32(mmio + 0x0204u, 100u);
+    a4000.bus().write32(mmio + 0x0208u, 100u);
+    a4000.bus().write32(mmio + 0x020Cu, 2u);
+    a4000.bus().write32(mmio + 0x0210u, 2u);
+    a4000.bus().write32(mmio + 0x021Cu, 0x0000FF00u); // Color 1 = Green
+    a4000.bus().write32(mmio + 0x0800u, 0x80000000u); // Plane 0 pixel (0,0) = 1
+    a4000.bus().write32(mmio + 0x0200u, 1u);          // Enable cursor
+
+    a4000.rtg().render_frame();
+    const uint32_t* fb = a4000.rtg().framebuffer();
+    EXPECT_EQ(fb[3u * 640u + 3u], 0xFFFF0000u);     // Line pixel
+    EXPECT_EQ(fb[10u * 640u + 10u], 0xFF112233u);   // FillRect pixel
+    EXPECT_EQ(fb[14u * 640u + 20u], 0xFF112233u);   // BlitRect pixel
+    EXPECT_EQ(fb[100u * 640u + 100u], 0xFF00FF00u); // Hardware cursor pixel
+
+    // 2. A1200 Zorro II RTG Autoconfig ($E80000)
+    amiga::Amiga500 a1200;
+    a1200.set_model(amiga::AmigaModel::A1200);
+    a1200.set_rtg_enabled(true);
+    a1200.reset();
+    EXPECT_EQ(a1200.rtg().zorro3(), false);
+    const uint8_t z2_hi = a1200.bus().read8(0xE80000u);
+    const uint8_t z2_lo = a1200.bus().read8(0xE80002u);
+    EXPECT_EQ(static_cast<uint8_t>((z2_hi & 0xF0u) | ((z2_lo >> 4) & 0x0Fu)), 0xC6u);
+    a1200.bus().write8(0xE80048u, 0x20u);  // Configure at $200000
+    EXPECT_EQ(a1200.rtg().base_addr(), 0x200000u);
+    EXPECT_EQ(a1200.bus().read32(0x200000u + amiga::RtgDevice::kZ2MmioOffset), 0x41525447u);
+}
+
 int main() {
     test_ovl_boot_and_cia_irq();
     test_zorro2_fast_ram_autoconfig();
@@ -1115,6 +1260,8 @@ int main() {
     test_dual_joystick_ports_and_fire2();
     test_shared_folder_amigados_packets();
     test_kickstart_identification();
+    test_a4000_dcache_dma_coherency();
+    test_rtg_zorro3_autoconfig_and_2d_accel();
 
     if (g_failures == 0) {
         std::printf("All Amiga boot tests passed.\n");

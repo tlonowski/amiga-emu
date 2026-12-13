@@ -198,6 +198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var widescreenFullScreen = true
     private var widescreenMenuItem: NSMenuItem?
     private var floppySoundEnabled = (UserDefaults.standard.object(forKey: "floppySoundEnabled") as? Bool) ?? true
+    private var smartStereoEnabled = UserDefaults.standard.bool(forKey: "smartStereoEnabled")
     private var savedWindowFrame: NSRect = .zero
     private var savedLeftCollapsed = false
     private var savedRightCollapsed = false
@@ -214,6 +215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var slomoMenuItem: NSMenuItem?
     private var joystickMenuItem: NSMenuItem?
     private var fullScreenMenuItem: NSMenuItem?
+    private var floppySoundMenuItem: NSMenuItem?
     private let ledBarView = AmigaLedBarView()
     private var ledTimer: Timer?
     private let printerSpooler = AmigaPrinterSpooler()
@@ -242,6 +244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
         machine = amiga_create()
         amiga_set_floppy_sound_enabled(machine, floppySoundEnabled ? 1 : 0)
+        amiga_set_smart_stereo_enabled(machine, smartStereoEnabled ? 1 : 0)
         if let profile = profiles[activeModel] {
             applyProfileToMachine(profile)
         } else {
@@ -533,10 +536,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         widescreenMenuItem = wsItem
         let crtSaved = UserDefaults.standard.bool(forKey: "crtScanlines")
         metalView.crtScanlines = crtSaved
-        let crtItem = addCtrlItem(L10n.t("Filtr CRT / Scanlines (1084S)", "CRT / Scanlines Filter (1084S)"), action: #selector(toggleCRTScanlines(_:)), key: "c", extraModifiers: [.shift])
+        let crtItem = addCtrlItem(L10n.t("Filtr CRT / Scanlines (1084S)", "CRT / Scanlines Filter (1084S)"), action: #selector(toggleCRTScanlines(_:)), key: "s", extraModifiers: [.shift])
         crtItem.state = crtSaved ? .on : .off
-        let floppySoundItem = addCtrlItem(L10n.t("Dźwięk stacji dyskietek", "Floppy Drive Sound"), action: #selector(toggleFloppySound(_:)), key: "")
+        let floppySoundItem = addCtrlItem(L10n.t("Dźwięk stacji dyskietek", "Floppy Drive Sound"), action: #selector(toggleFloppySound(_:)), key: "d", extraModifiers: [.shift])
         floppySoundItem.state = floppySoundEnabled ? .on : .off
+        floppySoundMenuItem = floppySoundItem
+        appMenu.addItem(NSMenuItem.separator())
+        addCtrlItem(L10n.t("Kopiuj z Amigi do macOS", "Copy from Amiga to macOS"), action: #selector(copyAmigaClipboardToMac), key: "c", extraModifiers: [.shift])
+        addCtrlItem(L10n.t("Wklej z macOS do Amigi", "Paste from macOS to Amiga"), action: #selector(pasteMacClipboardToAmiga), key: "v", extraModifiers: [.shift])
         appMenu.addItem(NSMenuItem.separator())
         addCtrlItem(L10n.t("Drukuj z Amigi (PRT: / PAR: / SER:)...", "Print from Amiga (PRT: / PAR: / SER:)..."), action: #selector(printAmigaOutput), key: "p")
         let autoPrintItem = addCtrlItem(L10n.t("Automatyczny wydruk z Amigi na macOS", "Auto-Print from Amiga to macOS"), action: #selector(toggleAutoPrint(_:)), key: "")
@@ -659,7 +666,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             warp: metalView.warpMode,
             joystick: metalView.joystickMode || hasController,
             fullScreen: isFull,
-            slomo: metalView.slomoEnabled
+            slomo: metalView.slomoEnabled,
+            smartStereo: smartStereoEnabled,
+            floppySound: floppySoundEnabled
         )
     }
 
@@ -736,12 +745,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     @objc private func toggleFloppySound(_ sender: NSMenuItem) {
+        toggleFloppySoundToolbar()
+    }
+
+    @objc private func toggleFloppySoundToolbar() {
         floppySoundEnabled.toggle()
         UserDefaults.standard.set(floppySoundEnabled, forKey: "floppySoundEnabled")
-        sender.state = floppySoundEnabled ? .on : .off
+        floppySoundMenuItem?.state = floppySoundEnabled ? .on : .off
         if let machine = machine {
             amiga_set_floppy_sound_enabled(machine, floppySoundEnabled ? 1 : 0)
         }
+        updateWindowTitle()
+    }
+
+    @objc private func pasteMacClipboardToAmiga() {
+        guard let machine = machine,
+              let text = NSPasteboard.general.string(forType: .string),
+              !text.isEmpty else { return }
+        amiga_type_text(machine, text)
+        window.makeFirstResponder(metalView)
+    }
+
+    @objc private func copyAmigaClipboardToMac() {
+        guard let machine = machine else { return }
+        var buf = [CChar](repeating: 0, count: 65536)
+        let len = amiga_read_clipboard_text(machine, &buf, buf.count)
+        let text: String
+        if len > 0 {
+            text = String(cString: buf)
+        } else {
+            return
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
     }
 
     @objc private func printAmigaOutput() {
@@ -855,9 +892,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         case .freeze: freezeMachineSnapshot()
         case .warp: toggleWarpToolbar()
         case .joystick: toggleJoystickToolbar()
+        case .smartStereo: toggleSmartStereoToolbar()
+        case .floppySound: toggleFloppySoundToolbar()
         case .print: printAmigaOutput()
         case .fullScreen: toggleFullScreen()
         }
+    }
+
+    @objc private func toggleSmartStereoToolbar() {
+        smartStereoEnabled.toggle()
+        UserDefaults.standard.set(smartStereoEnabled, forKey: "smartStereoEnabled")
+        if let m = machine {
+            amiga_set_smart_stereo_enabled(m, smartStereoEnabled ? 1 : 0)
+        }
+        updateWindowTitle()
     }
 
     @objc private func freezeMachineSnapshot() {
@@ -1173,6 +1221,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
+    func sidebarDidSelectMountedISO(path: String?, volumeName: String?) {
+        guard let machine = machine else { return }
+        if let p = path, !p.isEmpty {
+            let vol = (volumeName?.isEmpty == false) ? volumeName! : URL(fileURLWithPath: p).lastPathComponent
+            amiga_set_cd_folder_path(machine, p, vol)
+            leftVC?.setMountedCDPath(p)
+        } else {
+            amiga_set_cd_folder_path(machine, "", "CD0")
+            leftVC?.setMountedCDPath("")
+        }
+        amiga_reset(machine)
+        window.makeFirstResponder(metalView)
+    }
+
     func sidebarDidRequestApplyAndReset(profile: AmigaProfileConfig) {
         activeModel = profile.model
         saveConfig()
@@ -1199,6 +1261,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     func diskBrowserDidSelectWHDLoad(_ path: String) {
         do {
             let pkg = try WHDLoadManager.prepareBootablePackage(lhaPath: path)
+            if pkg.slaveName == nil {
+                amiga_set_whd_folder_bootable(machine, pkg.gameDirPath, "WHD", 0)
+                amiga_reset(machine)
+                window.makeFirstResponder(metalView)
+                return
+            }
             guard pkg.hasWHDLoadBinary else {
                 let alert = NSAlert()
                 alert.alertStyle = .warning
@@ -1214,7 +1282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             for u in 0..<4 {
                 amiga_eject_adf_unit(machine, Int32(u))
             }
-            amiga_set_shared_folder_bootable(machine, pkg.gameDirPath, "Mac", 1)
+            amiga_set_whd_folder_bootable(machine, pkg.gameDirPath, "WHD", 1)
             amiga_reset(machine)
             window.makeFirstResponder(metalView)
         } catch {

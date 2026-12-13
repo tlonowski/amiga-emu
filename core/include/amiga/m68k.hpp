@@ -1,6 +1,7 @@
 #pragma once
 
 #include "amiga/bus.hpp"
+#include "amiga/fpu80.hpp"
 
 #include <array>
 #include <cstdint>
@@ -30,9 +31,11 @@ public:
     static constexpr uint16_t FLAG_N = 1u << 3;
     static constexpr uint16_t FLAG_X = 1u << 4;
     static constexpr uint16_t FLAG_IPL_MASK = 0x0700u;
+    static constexpr uint16_t FLAG_M = 1u << 12;
     static constexpr uint16_t FLAG_S = 1u << 13;
     static constexpr uint16_t FLAG_T = 1u << 15;
     static constexpr uint16_t SR_MASK = 0xA71Fu;
+    static constexpr uint16_t SR_MASK_020 = 0xF71Fu;
 
     explicit M68k(Bus& bus);
 
@@ -49,6 +52,9 @@ public:
 
     /// Raises an exception for the given vector number (0..255).
     void raise_exception(uint8_t vector);
+
+    /// Raises a Bus Error (vector 2) or Address Error (vector 3) hardware fault frame.
+    void raise_bus_error(uint32_t fault_addr, bool is_write, bool is_instruction = false);
 
     /// Sets the current external interrupt priority level (0 = none, 1..7 = IPL1..IPL7).
     void set_ipl(uint8_t level) { pending_ipl_ = level & 0x7u; }
@@ -71,8 +77,12 @@ public:
 
     uint32_t usp() const { return is_supervisor() ? usp_ : a_[7]; }
     uint32_t ssp() const { return is_supervisor() ? a_[7] : ssp_; }
+    uint32_t isp() const { return (is_supervisor() && !(is_020() && (sr_ & FLAG_M) != 0)) ? a_[7] : ssp_; }
+    uint32_t msp() const { return (is_supervisor() && is_020() && (sr_ & FLAG_M) != 0) ? a_[7] : msp_; }
     void set_usp(uint32_t val);
     void set_ssp(uint32_t val);
+    void set_isp(uint32_t val);
+    void set_msp(uint32_t val);
 
     uint64_t total_cycles() const { return total_cycles_; }
     bool halted() const { return halted_; }
@@ -83,6 +93,7 @@ public:
         std::array<uint32_t, 8> a{};
         uint32_t usp = 0;
         uint32_t ssp = 0;
+        uint32_t msp = 0;
         uint32_t vbr = 0;
         uint32_t cacr = 0;
         uint32_t caar = 0;
@@ -94,7 +105,11 @@ public:
         uint32_t mmu_tt0 = 0;
         uint32_t mmu_tt1 = 0;
         uint16_t mmu_sr = 0;
-        std::array<double, 8> fp{};
+        uint32_t mmu_itt0 = 0;
+        uint32_t mmu_itt1 = 0;
+        uint32_t mmu_dtt0 = 0;
+        uint32_t mmu_dtt1 = 0;
+        std::array<Float80, 8> fp{};
         uint32_t fpcr = 0;
         uint32_t fpsr = 0;
         uint32_t fpiar = 0;
@@ -115,6 +130,7 @@ public:
         s.a = a_;
         s.usp = usp_;
         s.ssp = ssp_;
+        s.msp = msp_;
         s.vbr = vbr_;
         s.cacr = cacr_;
         s.caar = caar_;
@@ -126,6 +142,10 @@ public:
         s.mmu_tt0 = mmu_tt0_;
         s.mmu_tt1 = mmu_tt1_;
         s.mmu_sr = mmu_sr_;
+        s.mmu_itt0 = mmu_itt0_;
+        s.mmu_itt1 = mmu_itt1_;
+        s.mmu_dtt0 = mmu_dtt0_;
+        s.mmu_dtt1 = mmu_dtt1_;
         s.fp = fp_;
         s.fpcr = fpcr_;
         s.fpsr = fpsr_;
@@ -147,6 +167,7 @@ public:
         a_ = s.a;
         usp_ = s.usp;
         ssp_ = s.ssp;
+        msp_ = s.msp;
         vbr_ = s.vbr;
         cacr_ = s.cacr;
         caar_ = s.caar;
@@ -158,6 +179,10 @@ public:
         mmu_tt0_ = s.mmu_tt0;
         mmu_tt1_ = s.mmu_tt1;
         mmu_sr_ = s.mmu_sr;
+        mmu_itt0_ = s.mmu_itt0;
+        mmu_itt1_ = s.mmu_itt1;
+        mmu_dtt0_ = s.mmu_dtt0;
+        mmu_dtt1_ = s.mmu_dtt1;
         fp_ = s.fp;
         fpcr_ = s.fpcr;
         fpsr_ = s.fpsr;
@@ -174,6 +199,8 @@ public:
         invalidate_dcache();
         flush_prefetch();
     }
+
+    void invalidate_dcache();
 
 private:
     struct ResolvedEA {
@@ -228,9 +255,8 @@ private:
     void invalidate_icache();
     void invalidate_icache_entry(uint32_t addr);
     uint16_t icache_read16(uint32_t addr);
-    void invalidate_dcache();
     void invalidate_dcache_entry(uint32_t addr);
-    uint32_t translate_mmu_addr(uint32_t logical_addr, bool is_write, bool& out_cache_inhibit, uint16_t* out_mmusr = nullptr, uint32_t* out_desc_addr = nullptr) const;
+    uint32_t translate_mmu_addr(uint32_t logical_addr, bool is_write, bool& out_cache_inhibit, uint16_t* out_mmusr = nullptr, uint32_t* out_desc_addr = nullptr, bool is_instruction = false) const;
     uint32_t dcache_read(uint32_t addr, Size s);
     void dcache_write(uint32_t addr, Size s, uint32_t val);
 
@@ -241,12 +267,21 @@ private:
     };
     static constexpr size_t ICACHE_ENTRIES = 64;  // 64 x 4 bytes = 256 bytes (68020/68EC020/68030)
 
+    struct HardwareFault {
+        uint8_t vector = 2;
+        uint32_t addr = 0;
+        bool is_write = false;
+        bool is_instruction = false;
+    };
+    void raise_hardware_fault(const HardwareFault& fault);
+
     Bus& bus_;
     CpuModel cpu_model_ = CpuModel::M68000;
     std::array<uint32_t, 8> d_{};
     std::array<uint32_t, 8> a_{};
     uint32_t usp_ = 0;
     uint32_t ssp_ = 0;
+    uint32_t msp_ = 0;
     uint32_t vbr_ = 0;
     uint32_t cacr_ = 0;
     uint32_t caar_ = 0;
@@ -259,11 +294,15 @@ private:
     uint32_t mmu_tt0_ = 0;
     uint32_t mmu_tt1_ = 0;
     uint16_t mmu_sr_ = 0;
+    uint32_t mmu_itt0_ = 0;
+    uint32_t mmu_itt1_ = 0;
+    uint32_t mmu_dtt0_ = 0;
+    uint32_t mmu_dtt1_ = 0;
     std::array<ICacheEntry, ICACHE_ENTRIES> icache_{};
     std::array<ICacheEntry, ICACHE_ENTRIES> dcache_{};
     uint32_t icache_hits_in_step_ = 0;
     uint32_t dcache_hits_in_step_ = 0;
-    std::array<double, 8> fp_{};
+    std::array<Float80, 8> fp_{};
     uint32_t fpcr_ = 0;
     uint32_t fpsr_ = 0;
     uint32_t fpiar_ = 0;
@@ -275,6 +314,8 @@ private:
     uint8_t pending_ipl_ = 0;
     bool halted_ = false;
     bool exception_taken_ = false;
+    bool in_step_ = false;
+    uint16_t current_ir_ = 0;
     uint16_t prefetch_q0_ = 0;
     uint16_t prefetch_q1_ = 0;
     uint32_t prefetch_pc_ = 0;

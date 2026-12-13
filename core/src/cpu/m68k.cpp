@@ -111,17 +111,22 @@ void M68k::reset() {
   mmu_tt0_ = 0;
   mmu_tt1_ = 0;
   mmu_sr_ = 0;
+  mmu_itt0_ = 0;
+  mmu_itt1_ = 0;
+  mmu_dtt0_ = 0;
+  mmu_dtt1_ = 0;
   invalidate_icache();
   invalidate_dcache();
   icache_hits_in_step_ = 0;
   dcache_hits_in_step_ = 0;
-  fp_.fill(0.0);
+  fp_.fill(Float80::zero());
   fpcr_ = 0;
   fpsr_ = 0;
   fpiar_ = 0;
   fpu_initialized_ = false;
   usp_ = 0;
   ssp_ = 0;
+  msp_ = 0;
   sr_ = 0x2700;
   halted_ = false;
   pending_ipl_ = 0;
@@ -134,19 +139,34 @@ void M68k::reset() {
 }
 
 void M68k::set_sr(uint16_t new_sr) {
-  new_sr &= SR_MASK;
-  const bool was_sup = is_supervisor();
-  const bool now_sup = (new_sr & FLAG_S) != 0;
-  if (was_sup != now_sup) {
-    if (was_sup) {
-      ssp_ = a_[7];
-      a_[7] = usp_;
-    } else {
+  new_sr &= is_020() ? SR_MASK_020 : SR_MASK;
+  auto save_sp = [&](uint16_t sr_val) {
+    if ((sr_val & FLAG_S) == 0) {
       usp_ = a_[7];
+    } else if (is_020() && (sr_val & FLAG_M) != 0) {
+      msp_ = a_[7];
+    } else {
+      ssp_ = a_[7];
+    }
+  };
+  auto load_sp = [&](uint16_t sr_val) {
+    if ((sr_val & FLAG_S) == 0) {
+      a_[7] = usp_;
+    } else if (is_020() && (sr_val & FLAG_M) != 0) {
+      a_[7] = msp_;
+    } else {
       a_[7] = ssp_;
     }
+  };
+  const uint16_t old_mode = sr_ & (FLAG_S | FLAG_M);
+  const uint16_t new_mode = new_sr & (FLAG_S | FLAG_M);
+  if (old_mode != new_mode) {
+    save_sp(sr_);
+    sr_ = new_sr;
+    load_sp(sr_);
+  } else {
+    sr_ = new_sr;
   }
-  sr_ = new_sr;
 }
 
 void M68k::set_usp(uint32_t val) {
@@ -158,10 +178,22 @@ void M68k::set_usp(uint32_t val) {
 }
 
 void M68k::set_ssp(uint32_t val) {
-  if (is_supervisor()) {
+  if (is_supervisor() && !(is_020() && (sr_ & FLAG_M) != 0)) {
     a_[7] = val;
   } else {
     ssp_ = val;
+  }
+}
+
+void M68k::set_isp(uint32_t val) {
+  set_ssp(val);
+}
+
+void M68k::set_msp(uint32_t val) {
+  if (is_supervisor() && is_020() && (sr_ & FLAG_M) != 0) {
+    a_[7] = val;
+  } else {
+    msp_ = val;
   }
 }
 
@@ -177,11 +209,17 @@ void M68k::invalidate_icache_entry(uint32_t addr) {
 }
 
 uint16_t M68k::icache_read16(uint32_t logical_addr) {
+  if (in_step_ && (logical_addr & 1u) != 0u) {
+    throw HardwareFault{3u, logical_addr, false, true};
+  }
   bool mmu_ci = false;
-  const uint32_t addr = (is_32bit() && (mmu_tc_ & 0x80000000u) != 0u)
-                            ? translate_mmu_addr(logical_addr, false, mmu_ci)
-                            : logical_addr;
+  const uint32_t addr =
+      (is_32bit() && ((mmu_tc_ & 0x80000000u) != 0u ||
+                      ((mmu_tt0_ | mmu_tt1_) & 0x8000u) != 0u))
+          ? translate_mmu_addr(logical_addr, false, mmu_ci, nullptr, nullptr, true)
+          : logical_addr;
   if (!is_020() || (cacr_ & 0x0001u) == 0u || mmu_ci) {
+    if (in_step_) bus_.on_bus_access(4u);
     return bus_.read16(addr);
   }
   const uint32_t eff = is_32bit() ? addr : (addr & 0x00FFFFFFu);
@@ -230,7 +268,8 @@ void M68k::invalidate_dcache_entry(uint32_t addr) {
 
 uint32_t M68k::translate_mmu_addr(uint32_t logical_addr, bool is_write,
                                   bool &out_cache_inhibit, uint16_t *out_mmusr,
-                                  uint32_t *out_desc_addr) const {
+                                  uint32_t *out_desc_addr,
+                                  bool is_instruction) const {
   out_cache_inhibit = false;
   if (!is_32bit()) {
     return logical_addr;
@@ -288,6 +327,8 @@ uint32_t M68k::translate_mmu_addr(uint32_t logical_addr, bool is_write,
   if (dt < 2u) {
     if (out_mmusr)
       *out_mmusr = 0x0400u; // Invalid
+    else if (in_step_)
+      throw HardwareFault{2u, logical_addr, is_write, is_instruction};
     return logical_addr;
   }
 
@@ -306,6 +347,8 @@ uint32_t M68k::translate_mmu_addr(uint32_t logical_addr, bool is_write,
         *out_mmusr = 0x0400u;
       if (out_desc_addr)
         *out_desc_addr = last_desc_addr;
+      if (!out_mmusr && in_step_)
+        throw HardwareFault{2u, logical_addr, is_write, is_instruction};
       return logical_addr;
     }
     table_addr = d1 & 0xFFFFFFF0u;
@@ -333,14 +376,25 @@ uint32_t M68k::translate_mmu_addr(uint32_t logical_addr, bool is_write,
         *out_mmusr = static_cast<uint16_t>(0x0400u | (levels & 7u));
       if (out_desc_addr)
         *out_desc_addr = last_desc_addr;
+      if (!out_mmusr && in_step_)
+        throw HardwareFault{2u, logical_addr, is_write, is_instruction};
       return logical_addr;
     }
     if (next_dt == 1u) { // Page descriptor (leaf or early termination)
       out_cache_inhibit = ci;
+      if (!out_mmusr && in_step_ && is_write && wp) {
+        throw HardwareFault{2u, logical_addr, true, is_instruction};
+      }
       const uint32_t page_bits = (shift < 32u) ? (32u - shift) : 0u;
       const uint32_t page_mask =
           (page_bits >= 32u) ? 0xFFFFFFFFu : ((1u << page_bits) - 1u);
       const uint32_t phys = (d1 & ~page_mask) | (logical_addr & page_mask);
+      if (!out_mmusr && in_step_) {
+        const uint32_t um_bits = is_write ? 0x00000018u : 0x00000008u;
+        if ((d0 & um_bits) != um_bits) {
+          bus_.write32(last_desc_addr, d0 | um_bits);
+        }
+      }
       if (out_mmusr) {
         uint16_t sr = static_cast<uint16_t>(levels & 7u);
         if (ci)
@@ -360,13 +414,18 @@ uint32_t M68k::translate_mmu_addr(uint32_t logical_addr, bool is_write,
   }
 
   if (out_mmusr)
-    *out_mmusr = static_cast<uint16_t>(levels & 7u);
+    *out_mmusr = static_cast<uint16_t>(0x0400u | (levels & 7u));
   if (out_desc_addr)
     *out_desc_addr = last_desc_addr;
+  if (!out_mmusr && in_step_)
+    throw HardwareFault{2u, logical_addr, is_write, is_instruction};
   return logical_addr;
 }
 
 uint32_t M68k::dcache_read(uint32_t logical_addr, Size s) {
+  if (in_step_ && !is_020() && s != Size::Byte && (logical_addr & 1u) != 0u) {
+    throw HardwareFault{3u, logical_addr, false, false};
+  }
   bool mmu_ci = false;
   const uint32_t addr =
       (is_32bit() && ((mmu_tc_ & 0x80000000u) != 0u ||
@@ -375,6 +434,7 @@ uint32_t M68k::dcache_read(uint32_t logical_addr, Size s) {
           : logical_addr;
   if (!is_32bit() || (cacr_ & 0x0100u) == 0u || mmu_ci ||
       !bus_.is_data_cacheable(addr)) {
+    if (in_step_) bus_.on_bus_access((s == Size::Long) ? 8u : 4u);
     return read_sized(bus_, addr, s);
   }
   const uint32_t byte_off = addr & 3u;
@@ -427,6 +487,9 @@ uint32_t M68k::dcache_read(uint32_t logical_addr, Size s) {
 }
 
 void M68k::dcache_write(uint32_t logical_addr, Size s, uint32_t val) {
+  if (in_step_ && !is_020() && s != Size::Byte && (logical_addr & 1u) != 0u) {
+    throw HardwareFault{3u, logical_addr, true, false};
+  }
   bool mmu_ci = false;
   const uint32_t addr =
       (is_32bit() && ((mmu_tc_ & 0x80000000u) != 0u ||
@@ -434,6 +497,7 @@ void M68k::dcache_write(uint32_t logical_addr, Size s, uint32_t val) {
           ? translate_mmu_addr(logical_addr, true, mmu_ci)
           : logical_addr;
   // 68030 D-Cache is always write-through to the external bus
+  if (in_step_) bus_.on_bus_access((s == Size::Long) ? 8u : 4u);
   write_sized(bus_, addr, s, val);
   if (is_020() && (cacr_ & 0x0001u) != 0u) {
     const uint32_t eff = is_32bit() ? addr : (addr & 0x00FFFFFFu);
@@ -548,6 +612,50 @@ void M68k::raise_exception(uint8_t vector) {
   total_cycles_ += 34;
 }
 
+void M68k::raise_bus_error(uint32_t fault_addr, bool is_write, bool is_instruction) {
+  raise_hardware_fault(HardwareFault{2u, fault_addr, is_write, is_instruction});
+}
+
+void M68k::raise_hardware_fault(const HardwareFault& fault) {
+  exception_taken_ = true;
+  const uint16_t old_sr = sr_;
+  set_sr(static_cast<uint16_t>((sr_ | FLAG_S) & ~FLAG_T));
+  if (!is_020() && (a_[7] & 1u) != 0u) {
+    // Double bus fault on 68000 halts the processor.
+    halted_ = true;
+    flush_prefetch();
+    total_cycles_ += 50;
+    return;
+  }
+  if (is_020()) {
+    // Format $A (Short Bus Cycle Fault): 16 words total (12 extra words + 4 standard words).
+    for (int i = 0; i < 12; ++i) {
+      push16(i == 4 ? static_cast<uint16_t>(fault.addr >> 16)
+                    : (i == 5 ? static_cast<uint16_t>(fault.addr & 0xFFFFu) : 0u));
+    }
+    push16(static_cast<uint16_t>(0xA000u | (static_cast<uint16_t>(fault.vector) * 4u)));
+    push32(instr_pc_);
+    push16(old_sr);
+  } else {
+    // 68000 Group 0 7-word stack frame: PC, SR, IR, fault_addr, status_word.
+    const uint16_t fc = static_cast<uint16_t>(((old_sr & FLAG_S) != 0 ? 4u : 0u) |
+                                              (fault.is_instruction ? 2u : 1u));
+    const uint16_t rw_bit = fault.is_write ? 0x0000u : 0x0010u;
+    const uint16_t in_bit = fault.is_instruction ? 0x0000u : 0x0008u;
+    const uint16_t status_word =
+        static_cast<uint16_t>((current_ir_ & 0xFFE0u) | rw_bit | in_bit | fc);
+    push32(pc_);
+    push16(old_sr);
+    push16(current_ir_);
+    push32(fault.addr);
+    push16(status_word);
+  }
+  const uint32_t handler_pc = bus_.read32(vbr_ + static_cast<uint32_t>(fault.vector) * 4u);
+  pc_ = handler_pc;
+  flush_prefetch();
+  total_cycles_ += 50;
+}
+
 M68k::ResolvedEA M68k::resolve_indexed_ea(uint32_t base_addr,
                                           bool /*base_is_pc*/) {
   ResolvedEA ea{};
@@ -566,7 +674,7 @@ M68k::ResolvedEA M68k::resolve_indexed_ea(uint32_t base_addr,
     const auto disp = static_cast<int8_t>(ext & 0xFFu);
     ea.addr = static_cast<uint32_t>(static_cast<int64_t>(base_addr) + disp +
                                     x_scaled);
-    ea.cycles = 10;
+    ea.cycles = is_020() ? 6u : 10u;
     return ea;
   }
 
@@ -586,7 +694,7 @@ M68k::ResolvedEA M68k::resolve_indexed_ea(uint32_t base_addr,
 
   if (iis == 0) {
     ea.addr = static_cast<uint32_t>(static_cast<int64_t>(base) + bd + idx);
-    ea.cycles = 12;
+    ea.cycles = is_020() ? 8u : 12u;
     return ea;
   }
 
@@ -604,13 +712,13 @@ M68k::ResolvedEA M68k::resolve_indexed_ea(uint32_t base_addr,
   const uint32_t ptr = dcache_read(ptr_addr, Size::Long);
   ea.addr = post ? static_cast<uint32_t>(static_cast<int64_t>(ptr) + idx + od)
                  : static_cast<uint32_t>(static_cast<int64_t>(ptr) + od);
-  ea.cycles = 18;
+  ea.cycles = is_020() ? 12u : 18u;
   return ea;
 }
 
 M68k::ResolvedEA M68k::resolve_ea(uint8_t mode, uint8_t reg, Size size) {
   ResolvedEA ea{};
-  const uint32_t word_penalty = (size == Size::Long) ? 4u : 0u;
+  const uint32_t word_penalty = (!is_020() && size == Size::Long) ? 4u : 0u;
 
   switch (mode & 0x7u) {
   case 0: // Dn
@@ -624,25 +732,25 @@ M68k::ResolvedEA M68k::resolve_ea(uint8_t mode, uint8_t reg, Size size) {
   case 2: // (An)
     ea.kind = ResolvedEA::Kind::Memory;
     ea.addr = a_[reg];
-    ea.cycles = 4 + word_penalty;
+    ea.cycles = (is_020() ? 2u : 4u) + word_penalty;
     return ea;
   case 3: // (An)+
     ea.kind = ResolvedEA::Kind::Memory;
     ea.addr = a_[reg];
     a_[reg] += addr_increment(reg, size);
-    ea.cycles = 4 + word_penalty;
+    ea.cycles = (is_020() ? 2u : 4u) + word_penalty;
     return ea;
   case 4: // -(An)
     a_[reg] -= addr_increment(reg, size);
     ea.kind = ResolvedEA::Kind::Memory;
     ea.addr = a_[reg];
-    ea.cycles = 6 + word_penalty;
+    ea.cycles = (is_32bit() ? 2u : (is_020() ? 3u : 6u)) + word_penalty;
     return ea;
   case 5: { // (d16, An)
     const auto disp = static_cast<int16_t>(fetch16());
     ea.kind = ResolvedEA::Kind::Memory;
     ea.addr = static_cast<uint32_t>(static_cast<int32_t>(a_[reg]) + disp);
-    ea.cycles = 8 + word_penalty;
+    ea.cycles = (is_020() ? 4u : 8u) + word_penalty;
     return ea;
   }
   case 6: { // (d8, An, Xn) / 68020 full ext
@@ -656,19 +764,19 @@ M68k::ResolvedEA M68k::resolve_ea(uint8_t mode, uint8_t reg, Size size) {
       ea.kind = ResolvedEA::Kind::Memory;
       ea.addr = static_cast<uint32_t>(
           static_cast<int32_t>(static_cast<int16_t>(fetch16())));
-      ea.cycles = 8 + word_penalty;
+      ea.cycles = (is_020() ? 4u : 8u) + word_penalty;
       return ea;
     case 1: // (xxx).L
       ea.kind = ResolvedEA::Kind::Memory;
       ea.addr = fetch32();
-      ea.cycles = 12 + word_penalty;
+      ea.cycles = (is_020() ? 6u : 12u) + word_penalty;
       return ea;
     case 2: { // (d16, PC)
       const uint32_t base = pc_;
       const auto disp = static_cast<int16_t>(fetch16());
       ea.kind = ResolvedEA::Kind::Memory;
       ea.addr = static_cast<uint32_t>(static_cast<int32_t>(base) + disp);
-      ea.cycles = 8 + word_penalty;
+      ea.cycles = (is_020() ? 4u : 8u) + word_penalty;
       return ea;
     }
     case 3: { // (d8, PC, Xn) / 68020 full ext
@@ -681,10 +789,10 @@ M68k::ResolvedEA M68k::resolve_ea(uint8_t mode, uint8_t reg, Size size) {
       ea.kind = ResolvedEA::Kind::Immediate;
       if (size == Size::Long) {
         ea.imm = fetch32();
-        ea.cycles = 8;
+        ea.cycles = is_020() ? 4u : 8u;
       } else {
         ea.imm = fetch16() & size_mask(size);
-        ea.cycles = 4;
+        ea.cycles = is_020() ? 2u : 4u;
       }
       return ea;
     default:
@@ -768,7 +876,8 @@ uint32_t M68k::add_with_flags(uint32_t dst, uint32_t src, Size size,
   const bool overflow = ((~(d ^ s)) & (d ^ res) & sbit) != 0;
 
   uint16_t clear_mask =
-      FLAG_C | FLAG_V | FLAG_Z | FLAG_N | (set_x ? FLAG_X : 0u);
+      FLAG_C | FLAG_V | FLAG_N | (set_x ? FLAG_X : 0u) |
+      ((!with_x || res != 0) ? FLAG_Z : 0u);
   sr_ &= static_cast<uint16_t>(~clear_mask);
   if (carry) {
     sr_ |= FLAG_C;
@@ -804,7 +913,8 @@ uint32_t M68k::sub_with_flags(uint32_t dst, uint32_t src, Size size,
   const bool overflow = ((d ^ s) & (d ^ res) & sbit) != 0;
 
   uint16_t clear_mask =
-      FLAG_C | FLAG_V | FLAG_Z | FLAG_N | (set_x ? FLAG_X : 0u);
+      FLAG_C | FLAG_V | FLAG_N | (set_x ? FLAG_X : 0u) |
+      ((!with_x || res != 0) ? FLAG_Z : 0u);
   sr_ &= static_cast<uint16_t>(~clear_mask);
   if (borrow) {
     sr_ |= FLAG_C;
@@ -878,12 +988,24 @@ uint32_t M68k::step() {
     const uint16_t new_sr =
         static_cast<uint16_t>(((sr_ | FLAG_S) & ~FLAG_T & ~FLAG_IPL_MASK) |
                               (static_cast<uint16_t>(level) << 8));
-    set_sr(new_sr);
-    if (is_020()) {
+    if (is_020() && (old_sr & FLAG_M) != 0) {
+      // 68020/030: stack format $0 on MSP, then clear M and stack throwaway $1 on ISP.
+      set_sr(static_cast<uint16_t>(new_sr | FLAG_M));
       push16(static_cast<uint16_t>((24u + level) * 4u));
+      push32(pc_);
+      push16(old_sr);
+      set_sr(static_cast<uint16_t>(new_sr & ~FLAG_M));
+      push16(static_cast<uint16_t>(0x1000u | ((24u + level) * 4u)));
+      push32(pc_);
+      push16(old_sr);
+    } else {
+      set_sr(new_sr);
+      if (is_020()) {
+        push16(static_cast<uint16_t>((24u + level) * 4u));
+      }
+      push32(pc_);
+      push16(old_sr);
     }
-    push32(pc_);
-    push16(old_sr);
     pc_ = bus_.read32(vbr_ + static_cast<uint32_t>(24u + level) * 4u);
     flush_prefetch();
     total_cycles_ += 44;
@@ -901,32 +1023,66 @@ uint32_t M68k::step() {
   icache_hits_in_step_ = 0;
   dcache_hits_in_step_ = 0;
   (void)bus_.take_wait_cycles();
-  uint16_t op = 0;
-  if (!is_020()) {
-    if (prefetch_count_ == 0 || prefetch_pc_ != pc_) {
+
+  in_step_ = true;
+  uint32_t cycles = 0;
+  uint16_t executed_op = 0;
+  try {
+    uint16_t op = 0;
+    if (!is_020()) {
+      if (prefetch_count_ == 0 || prefetch_pc_ != pc_) {
+        prefetch_pc_ = pc_;
+        prefetch_q0_ = icache_read16(pc_);
+        prefetch_q1_ = icache_read16(pc_ + 2u);
+        prefetch_count_ = 2;
+      } else if (prefetch_count_ == 1) {
+        prefetch_q1_ = icache_read16(pc_ + 2u);
+        prefetch_count_ = 2;
+      }
+      op = prefetch_q0_;
+      pc_ += 2u;
       prefetch_pc_ = pc_;
-      prefetch_q0_ = icache_read16(pc_);
-      prefetch_q1_ = icache_read16(pc_ + 2u);
-      prefetch_count_ = 2;
-    } else if (prefetch_count_ == 1) {
-      prefetch_q1_ = icache_read16(pc_ + 2u);
-      prefetch_count_ = 2;
+      prefetch_q0_ = prefetch_q1_;
+      prefetch_count_ = 1;
+    } else {
+      op = fetch16();
     }
-    op = prefetch_q0_;
-    pc_ += 2u;
-    prefetch_pc_ = pc_;
-    prefetch_q0_ = prefetch_q1_;
-    prefetch_count_ = 1;
-  } else {
-    op = fetch16();
+    executed_op = op;
+    current_ir_ = op;
+    cycles = execute_opcode(op);
+    if (!is_020() && !halted_ && !exception_taken_) {
+      if (prefetch_count_ == 1 && prefetch_pc_ == pc_) {
+        prefetch_q1_ = icache_read16(pc_ + 2u);
+        prefetch_count_ = 2;
+      } else if (prefetch_pc_ != pc_) {
+        flush_prefetch();
+      }
+    }
+    in_step_ = false;
+  } catch (const HardwareFault& fault) {
+    in_step_ = false;
+    raise_hardware_fault(fault);
+    return 50;
   }
-  uint32_t cycles = execute_opcode(op);
-  if (!is_020() && !halted_ && !exception_taken_) {
-    if (prefetch_count_ == 1 && prefetch_pc_ == pc_) {
-      prefetch_q1_ = icache_read16(pc_ + 2u);
-      prefetch_count_ = 2;
-    } else if (prefetch_pc_ != pc_) {
-      flush_prefetch();
+  if (is_020() && !exception_taken_) {
+    const bool is_mul_div_w =
+        ((executed_op & 0xF0C0u) == 0xC0C0u || (executed_op & 0xF0C0u) == 0x80C0u);
+    const bool is_mul_div_l = ((executed_op & 0xFF80u) == 0x4C00u);
+    const bool is_reg_shift =
+        ((executed_op & 0xF000u) == 0xE000u && ((executed_op >> 6) & 0x3u) < 3u);
+    if (!is_mul_div_w && !is_mul_div_l && !is_reg_shift) {
+      if (executed_op == 0x4E71u) {
+        cycles = 2u;
+      } else if (executed_op == 0x4E75u || executed_op == 0x4E74u) {
+        cycles = is_32bit() ? 8u : 10u;
+      } else if (executed_op == 0x4E77u) {
+        cycles = is_32bit() ? 10u : 12u;
+      } else if (executed_op == 0x4E73u) {
+        cycles = is_32bit() ? 18u : 20u;
+      } else {
+        const uint32_t scale = is_32bit() ? 55u : 65u;
+        cycles = std::max(2u, (cycles * scale + 50u) / 100u);
+      }
     }
   }
   const uint32_t total_cache_hits = icache_hits_in_step_ + dcache_hits_in_step_;
@@ -1022,20 +1178,27 @@ uint32_t M68k::exec_bit_op(uint8_t bit_op, uint8_t bit_num, uint8_t ea_mode,
 
   uint32_t res = val;
   uint32_t base_cycles = 8;
+  const uint8_t eff_bit = bit_num & (is_reg ? 31u : 7u);
   switch (bit_op & 0x3u) {
-  case 0:
-    return (is_reg ? 6u : 4u) + extra_cycles + ea.cycles; // BTST
-  case 1:
+  case 0: { // BTST
+    const bool is_imm_ea = (ea_mode == 7 && ea_reg == 4);
+    return ((is_reg || is_imm_ea) ? 6u : 4u) + extra_cycles + ea.cycles;
+  }
+  case 1: // BCHG
     res = val ^ bit;
-    break; // BCHG
-  case 2:
+    if (is_reg)
+      base_cycles = (eff_bit < 16u) ? 6u : 8u;
+    break;
+  case 2: // BCLR
     res = val & ~bit;
     if (is_reg)
-      base_cycles = 10;
-    break; // BCLR
-  case 3:
+      base_cycles = (eff_bit < 16u) ? 8u : 10u;
+    break;
+  case 3: // BSET
     res = val | bit;
-    break; // BSET
+    if (is_reg)
+      base_cycles = (eff_bit < 16u) ? 6u : 8u;
+    break;
   }
   write_ea(ea, size, res);
   return base_cycles + extra_cycles + ea.cycles;
@@ -1071,6 +1234,147 @@ uint32_t M68k::exec_group0(uint16_t op) {
       d_[dn] = (d_[dn] & ~mask) | (res & mask);
     }
     return is_long ? 24 : 16;
+  }
+
+  // CHK2 / CMP2 (68020/030): 0000 0 s s 0 11 eam ear (size_bits == 3, bits 10..9 = 00/01/10)
+  if ((op & 0xF9C0u) == 0x00C0u && is_020()) {
+    const uint8_t sz_code = static_cast<uint8_t>((op >> 9) & 0x3u);
+    if (sz_code < 3u && ea_mode >= 2u) {
+      const Size size = decode_size_00_01_10(sz_code);
+      const uint16_t ext = fetch16();
+      const bool is_addr = (ext & 0x8000u) != 0;
+      const uint8_t rn = static_cast<uint8_t>((ext >> 12) & 0x7u);
+      const bool is_chk2 = (ext & 0x0800u) != 0;
+      const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, size);
+      const uint32_t lower_raw = dcache_read(ea.addr, size);
+      const uint32_t upper_raw = dcache_read(ea.addr + static_cast<uint32_t>(size), size);
+      uint32_t val = 0, lower = 0, upper = 0;
+      if (is_addr && size != Size::Long) {
+        val = a_[rn];
+        lower = sign_extend_to_32(lower_raw, size);
+        upper = sign_extend_to_32(upper_raw, size);
+      } else {
+        const uint32_t mask = size_mask(size);
+        val = (is_addr ? a_[rn] : d_[rn]) & mask;
+        lower = lower_raw & mask;
+        upper = upper_raw & mask;
+      }
+      const uint32_t cmp_mask = (is_addr && size != Size::Long) ? 0xFFFFFFFFu : size_mask(size);
+      const uint32_t span = (upper - lower) & cmp_mask;
+      const uint32_t dist = (val - lower) & cmp_mask;
+      const bool out_of_bounds = (dist > span);
+      sr_ &= static_cast<uint16_t>(~(FLAG_Z | FLAG_C));
+      if (val == lower || val == upper) {
+        sr_ |= FLAG_Z;
+      }
+      if (out_of_bounds) {
+        sr_ |= FLAG_C;
+        if (is_chk2) {
+          raise_exception(6);
+          return 40 + ea.cycles;
+        }
+      }
+      return 12 + ea.cycles;
+    }
+  }
+
+  // CAS / CAS2 (68020/030): 0000 1 s s 0 11 eam ear (bits 10..9 = 01/10/11)
+  if ((op & 0xF9C0u) == 0x08C0u && is_020()) {
+    const uint8_t sz_code = static_cast<uint8_t>((op >> 9) & 0x3u);
+    if (sz_code >= 1u) {
+      const Size size = (sz_code == 1u) ? Size::Byte : ((sz_code == 2u) ? Size::Word : Size::Long);
+      const uint32_t mask = size_mask(size);
+      if (ea_mode == 7 && ea_reg == 4 && sz_code >= 2u) {
+        // CAS2 Dc1:Dc2, Du1:Du2, (Rn1):(Rn2)
+        const uint16_t ext1 = fetch16();
+        const uint16_t ext2 = fetch16();
+        const uint8_t dc1 = static_cast<uint8_t>(ext1 & 0x7u);
+        const uint8_t du1 = static_cast<uint8_t>((ext1 >> 6) & 0x7u);
+        const uint8_t r1 = static_cast<uint8_t>((ext1 >> 12) & 0x7u);
+        const bool r1_addr = (ext1 & 0x8000u) != 0;
+        const uint8_t dc2 = static_cast<uint8_t>(ext2 & 0x7u);
+        const uint8_t du2 = static_cast<uint8_t>((ext2 >> 6) & 0x7u);
+        const uint8_t r2 = static_cast<uint8_t>((ext2 >> 12) & 0x7u);
+        const bool r2_addr = (ext2 & 0x8000u) != 0;
+        const uint32_t addr1 = r1_addr ? a_[r1] : d_[r1];
+        const uint32_t addr2 = r2_addr ? a_[r2] : d_[r2];
+        const uint32_t mem1 = dcache_read(addr1, size) & mask;
+        const uint32_t mem2 = dcache_read(addr2, size) & mask;
+        (void)sub_with_flags(mem1, d_[dc1], size, false, false);
+        const bool eq1 = (sr_ & FLAG_Z) != 0;
+        bool eq2 = false;
+        if (eq1) {
+          (void)sub_with_flags(mem2, d_[dc2], size, false, false);
+          eq2 = (sr_ & FLAG_Z) != 0;
+        }
+        if (eq1 && eq2) {
+          dcache_write(addr1, size, d_[du1] & mask);
+          dcache_write(addr2, size, d_[du2] & mask);
+        } else {
+          d_[dc1] = (d_[dc1] & ~mask) | mem1;
+          d_[dc2] = (d_[dc2] & ~mask) | mem2;
+        }
+        return 24;
+      }
+      if (ea_mode >= 2u) {
+        // CAS Dc, Du, <ea>
+        const uint16_t ext = fetch16();
+        const uint8_t dc = static_cast<uint8_t>(ext & 0x7u);
+        const uint8_t du = static_cast<uint8_t>((ext >> 6) & 0x7u);
+        ResolvedEA ea{};
+        const uint32_t mem = read_modify_write_ea(ea_mode, ea_reg, size, ea) & mask;
+        (void)sub_with_flags(mem, d_[dc], size, false, false);
+        if ((sr_ & FLAG_Z) != 0) {
+          write_ea(ea, size, d_[du] & mask);
+        } else {
+          d_[dc] = (d_[dc] & ~mask) | mem;
+        }
+        return 12 + ea.cycles;
+      }
+    }
+  }
+
+  // CALLM / RTM (68020 only; removed on 68030)
+  if ((op & 0xFFC0u) == 0x06C0u && cpu_model_ == CpuModel::M68EC020) {
+    if (ea_mode <= 1u) {
+      // RTM Rn (0x06C0..0x06CF)
+      const bool is_addr = (op & 0x0008u) != 0;
+      const uint8_t rn = static_cast<uint8_t>(op & 0x7u);
+      const uint16_t type_sr = pop16();
+      const uint32_t saved_pc = pop32();
+      const uint32_t saved_mod_ptr = pop32();
+      const uint16_t arg_cnt = pop16() & 0xFFu;
+      if ((type_sr & 0x0100u) != 0u) {
+        const uint32_t saved_sp = pop32();
+        a_[7] = saved_sp + arg_cnt;
+      } else {
+        a_[7] += arg_cnt;
+      }
+      if (is_addr) a_[rn] = saved_mod_ptr;
+      else d_[rn] = saved_mod_ptr;
+      set_ccr(static_cast<uint8_t>(type_sr & 0x1Fu));
+      pc_ = saved_pc;
+      return 18;
+    }
+    // CALLM #arg_count, <ea>
+    const uint16_t arg_cnt = fetch16() & 0xFFu;
+    const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Long);
+    const uint32_t desc_opt = dcache_read(ea.addr, Size::Long);
+    const uint32_t entry_ptr = dcache_read(ea.addr + 4u, Size::Long);
+    const uint32_t mod_data_ptr = dcache_read(ea.addr + 8u, Size::Long);
+    const uint32_t mod_sp = dcache_read(ea.addr + 12u, Size::Long);
+    const uint16_t saved_sr = static_cast<uint16_t>((sr_ & 0x1Fu) | ((desc_opt >> 16) & 0xFF00u));
+    const uint32_t caller_sp = a_[7];
+    if ((desc_opt & 0x01000000u) != 0u) {
+      a_[7] = mod_sp;
+      push32(caller_sp);
+    }
+    push16(arg_cnt);
+    push32(mod_data_ptr);
+    push32(pc_);
+    push16(saved_sr);
+    pc_ = entry_ptr;
+    return 28 + ea.cycles;
   }
 
   // Dynamic bit operations: BTST/BCHG/BCLR/BSET Dn, <ea>
@@ -1227,6 +1531,13 @@ uint32_t M68k::exec_group4(uint16_t op) {
     raise_exception(4);
     return 34;
   }
+  if (op == 0x4E76u) { // TRAPV
+    if ((sr_ & FLAG_V) != 0) {
+      raise_exception(7);
+      return 34;
+    }
+    return 4;
+  }
   if (op == 0x4E72u) { // STOP #imm
     if (!is_supervisor()) {
       raise_exception(8);
@@ -1250,16 +1561,34 @@ uint32_t M68k::exec_group4(uint16_t op) {
       raise_exception(8);
       return 34;
     }
-    const uint16_t new_sr = pop16();
-    const uint32_t new_pc = pop32();
-    if (is_020()) {
-      const uint16_t fmt = pop16();
-      if ((fmt >> 12) == 2u) {
-        (void)pop32();
+    for (int iter = 0; iter < 2; ++iter) {
+      const uint16_t new_sr = pop16();
+      const uint32_t new_pc = pop32();
+      if (!is_020()) {
+        set_sr(new_sr);
+        pc_ = new_pc;
+        return 20;
       }
+      const uint16_t fmt_word = pop16();
+      const uint8_t fmt = static_cast<uint8_t>(fmt_word >> 12);
+      if (fmt == 1u) {
+        // Throwaway frame: switch SP according to new_sr (e.g. ISP -> MSP) and pop next frame.
+        set_sr(new_sr);
+        continue;
+      }
+      if (fmt == 2u) {
+        (void)pop32(); // 2 extra words
+      } else if (fmt == 9u) {
+        for (int i = 0; i < 6; ++i) (void)pop16(); // 6 extra words (coprocessor mid-instr)
+      } else if (fmt == 0xAu) {
+        for (int i = 0; i < 12; ++i) (void)pop16(); // 12 extra words (short bus fault)
+      } else if (fmt == 0xBu) {
+        for (int i = 0; i < 42; ++i) (void)pop16(); // 42 extra words (long bus fault)
+      }
+      set_sr(new_sr);
+      pc_ = new_pc;
+      return 20;
     }
-    set_sr(new_sr);
-    pc_ = new_pc;
     return 20;
   }
   if (op == 0x4E74u && is_020()) { // RTD #disp16
@@ -1317,17 +1646,61 @@ uint32_t M68k::exec_group4(uint16_t op) {
           caar_ = val & 0xFFFFFFFCu;
         return {caar_, true};
       case 0x803:
+        if (write)
+          set_msp(val);
+        return {msp(), true};
       case 0x804:
-        return {a_[7], true}; // MSP/ISP
-      case 0x003:
-      case 0x004:
-      case 0x005:
-      case 0x006:
-      case 0x007:
-      case 0x805:
-      case 0x806:
-      case 0x807:
-        return {0, is_32bit()}; // 68030/040 MMU stubs
+        if (write)
+          set_isp(val);
+        return {isp(), true};
+      case 0x003: // TC
+        if (!is_32bit())
+          return {0, false};
+        if (write)
+          mmu_tc_ = val;
+        return {mmu_tc_, true};
+      case 0x004: // ITT0
+        if (!is_32bit())
+          return {0, false};
+        if (write)
+          mmu_itt0_ = val;
+        return {mmu_itt0_, true};
+      case 0x005: // ITT1
+        if (!is_32bit())
+          return {0, false};
+        if (write)
+          mmu_itt1_ = val;
+        return {mmu_itt1_, true};
+      case 0x006: // DTT0
+        if (!is_32bit())
+          return {0, false};
+        if (write)
+          mmu_dtt0_ = val;
+        return {mmu_dtt0_, true};
+      case 0x007: // DTT1
+        if (!is_32bit())
+          return {0, false};
+        if (write)
+          mmu_dtt1_ = val;
+        return {mmu_dtt1_, true};
+      case 0x805: // MMUSR
+        if (!is_32bit())
+          return {0, false};
+        if (write)
+          mmu_sr_ = static_cast<uint16_t>(val & 0xFFFFu);
+        return {mmu_sr_, true};
+      case 0x806: // URP (CRP low 32 bits)
+        if (!is_32bit())
+          return {0, false};
+        if (write)
+          mmu_crp_ = (mmu_crp_ & 0xFFFFFFFF00000000ull) | val;
+        return {static_cast<uint32_t>(mmu_crp_ & 0xFFFFFFFFu), true};
+      case 0x807: // SRP (SRP low 32 bits)
+        if (!is_32bit())
+          return {0, false};
+        if (write)
+          mmu_srp_ = (mmu_srp_ & 0xFFFFFFFF00000000ull) | val;
+        return {static_cast<uint32_t>(mmu_srp_ & 0xFFFFFFFFu), true};
       default:
         return {0, false};
       }
@@ -1405,9 +1778,10 @@ uint32_t M68k::exec_group4(uint16_t op) {
       (ea_mode == 2 || ea_mode == 5 || ea_mode == 6 ||
        (ea_mode == 7 && ea_reg <= 3))) {
     const uint8_t reg = (op >> 9) & 0x7u;
-    const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Long);
+    const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Word);
     a_[reg] = ea.addr;
-    return ea.cycles;
+    const uint32_t extra = (ea_mode == 6 || (ea_mode == 7 && ea_reg == 3)) ? 2u : 0u;
+    return ea.cycles + extra;
   }
 
   // CHK.W <ea>, Dn
@@ -1416,15 +1790,19 @@ uint32_t M68k::exec_group4(uint16_t op) {
     const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Word);
     const int16_t bound = static_cast<int16_t>(read_ea(ea, Size::Word));
     const int16_t val = static_cast<int16_t>(d_[reg] & 0xFFFFu);
+    sr_ &= static_cast<uint16_t>(~(FLAG_C | FLAG_V | FLAG_Z | FLAG_N));
+    if (val == 0) {
+      sr_ |= FLAG_Z;
+    }
     if (val < 0) {
       sr_ |= FLAG_N;
       raise_exception(6);
-      return 40 + ea.cycles;
+      return 38 + ea.cycles;
     }
     if (val > bound) {
-      sr_ &= static_cast<uint16_t>(~FLAG_N);
+      sr_ &= static_cast<uint16_t>(~FLAG_Z);
       raise_exception(6);
-      return 40 + ea.cycles;
+      return 38 + ea.cycles;
     }
     return 10 + ea.cycles;
   }
@@ -1433,7 +1811,7 @@ uint32_t M68k::exec_group4(uint16_t op) {
   if ((op & 0xFFC0u) == 0x40C0u) {
     const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Word);
     write_ea(ea, Size::Word, sr_);
-    return 6 + ea.cycles;
+    return (ea_mode == 0 ? 6u : 8u) + ea.cycles;
   }
 
   // MOVE from CCR (0x42C0, 68010/020)
@@ -1461,11 +1839,18 @@ uint32_t M68k::exec_group4(uint16_t op) {
     return 12 + ea.cycles;
   }
 
+  // BKPT #vector (68020/030): 0x4848..0x484F -> Illegal Instruction when unacknowledged
+  if ((op & 0xFFF8u) == 0x4848u && is_020()) {
+    raise_exception(4);
+    return 34;
+  }
+
   // PEA <ea>
   if ((op & 0xFFC0u) == 0x4840u && ea_mode != 0) {
-    const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Long);
+    const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Word);
     push32(ea.addr);
-    return 8 + ea.cycles;
+    const uint32_t extra = (ea_mode == 6 || (ea_mode == 7 && ea_reg == 3)) ? 2u : 0u;
+    return 8 + ea.cycles + extra;
   }
 
   // SWAP Dn
@@ -1528,7 +1913,7 @@ uint32_t M68k::exec_group4(uint16_t op) {
           sr_ |= FLAG_V;
       }
     }
-    return 28 + ea.cycles;
+    return (is_32bit() ? 38u : 41u) + ea.cycles;
   }
 
   // DIVS.L / DIVU.L / DIVSL.L / DIVUL.L (0x4C40..0x4C7F, 68020)
@@ -1586,7 +1971,7 @@ uint32_t M68k::exec_group4(uint16_t op) {
       d_[dq] = quot;
       update_nz_flags(quot, Size::Long, false);
     }
-    return 44 + ea.cycles;
+    return (is_signed ? (is_32bit() ? 84u : 90u) : (is_32bit() ? 72u : 78u)) + ea.cycles;
   }
 
   // NBCD <ea>
@@ -1596,7 +1981,7 @@ uint32_t M68k::exec_group4(uint16_t op) {
         read_modify_write_ea(ea_mode, ea_reg, Size::Byte, ea));
     const uint32_t res = exec_bcd_sub(0, dst);
     write_ea(ea, Size::Byte, res);
-    return 6 + ea.cycles;
+    return (ea_mode == 0 ? 6u : 8u) + ea.cycles;
   }
 
   // EXT.W / EXT.L Dn
@@ -1644,7 +2029,7 @@ uint32_t M68k::exec_group4(uint16_t op) {
         }
         a_[ea_reg] = addr;
       } else {
-        const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, size);
+        const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Word);
         uint32_t addr = ea.addr;
         for (int i = 0; i < 16; ++i) {
           if ((mask & (1u << i)) != 0) {
@@ -1653,16 +2038,16 @@ uint32_t M68k::exec_group4(uint16_t op) {
             cycles += (size == Size::Long) ? 8 : 4;
           }
         }
-        cycles += ea.cycles;
+        cycles += (ea.cycles >= 4u) ? (ea.cycles - 4u) : 0u;
       }
     } else {
       uint32_t addr = 0;
       if (ea_mode == 3) { // (An)+
         addr = a_[ea_reg];
       } else {
-        const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, size);
+        const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Word);
         addr = ea.addr;
-        cycles += ea.cycles;
+        cycles += (ea.cycles >= 4u) ? (ea.cycles - 4u) : 0u;
       }
       for (int i = 0; i < 16; ++i) {
         if ((mask & (1u << i)) != 0) {
@@ -1684,12 +2069,19 @@ uint32_t M68k::exec_group4(uint16_t op) {
 
   // JSR / JMP
   if ((op & 0xFF80u) == 0x4E80u) {
-    const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Long);
-    if ((op & 0x0040u) == 0) {
+    const bool is_jmp = (op & 0x0040u) != 0;
+    const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Word);
+    if (!is_jmp) {
       push32(pc_);
     }
     pc_ = ea.addr;
-    return 8 + ea.cycles;
+    uint32_t jmp_cycles = 8u;
+    if (ea_mode == 2) jmp_cycles = 8u;
+    else if (ea_mode == 5 || (ea_mode == 7 && (ea_reg == 0 || ea_reg == 2))) jmp_cycles = 10u;
+    else if (ea_mode == 7 && ea_reg == 1) jmp_cycles = 12u;
+    else if (ea_mode == 6 || (ea_mode == 7 && ea_reg == 3)) jmp_cycles = 14u;
+    else jmp_cycles = ea.cycles;
+    return is_jmp ? jmp_cycles : (jmp_cycles + 8u);
   }
 
   // TAS <ea>
@@ -1699,7 +2091,7 @@ uint32_t M68k::exec_group4(uint16_t op) {
         read_modify_write_ea(ea_mode, ea_reg, Size::Byte, ea));
     update_nz_flags(val, Size::Byte);
     write_ea(ea, Size::Byte, val | 0x80u);
-    return 4 + ea.cycles;
+    return (ea_mode == 0 ? 4u : 10u) + ea.cycles;
   }
 
   // NEGX (0x4000), CLR (0x4200), NEG (0x4400), NOT (0x4600), TST (0x4A00)
@@ -1707,26 +2099,29 @@ uint32_t M68k::exec_group4(uint16_t op) {
   if (size_bits < 3) {
     const Size size = decode_size_00_01_10(size_bits);
     const uint16_t prefix = op & 0xFF00u;
+    const uint32_t rmw_base =
+        (ea_mode == 0) ? ((size == Size::Long) ? 6u : 4u)
+                       : ((size == Size::Long) ? 12u : 8u);
     if (prefix == 0x4000u) { // NEGX
       ResolvedEA ea{};
       const uint32_t dst = read_modify_write_ea(ea_mode, ea_reg, size, ea);
       const uint32_t res = sub_with_flags(0, dst, size, true, true);
       write_ea(ea, size, res);
-      return 4 + ea.cycles;
+      return rmw_base + ea.cycles;
     }
     if (prefix == 0x4200u) { // CLR
       ResolvedEA ea{};
       (void)read_modify_write_ea(ea_mode, ea_reg, size, ea);
       write_ea(ea, size, 0);
       update_nz_flags(0, size);
-      return 4 + ea.cycles;
+      return rmw_base + ea.cycles;
     }
     if (prefix == 0x4400u) { // NEG
       ResolvedEA ea{};
       const uint32_t dst = read_modify_write_ea(ea_mode, ea_reg, size, ea);
       const uint32_t res = sub_with_flags(0, dst, size, false, true);
       write_ea(ea, size, res);
-      return 4 + ea.cycles;
+      return rmw_base + ea.cycles;
     }
     if (prefix == 0x4600u) { // NOT
       ResolvedEA ea{};
@@ -1734,7 +2129,7 @@ uint32_t M68k::exec_group4(uint16_t op) {
       const uint32_t res = (~dst) & size_mask(size);
       write_ea(ea, size, res);
       update_nz_flags(res, size);
-      return 4 + ea.cycles;
+      return rmw_base + ea.cycles;
     }
     if (prefix == 0x4A00u) { // TST
       const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, size);
@@ -1848,62 +2243,161 @@ uint32_t M68k::exec_group6(uint16_t op) {
 }
 
 uint32_t M68k::exec_bcd_add(uint8_t dst, uint8_t src) {
-  const uint8_t x = (sr_ & FLAG_X) ? 1u : 0u;
-  uint16_t lo = (dst & 0x0Fu) + (src & 0x0Fu) + x;
-  uint16_t carry = 0;
-  if (lo > 9u) {
-    lo -= 10u;
-    carry = 1u;
+  const uint32_t x = (sr_ & FLAG_X) ? 1u : 0u;
+  const uint32_t ss = static_cast<uint32_t>(dst) + static_cast<uint32_t>(src) + x;
+  uint32_t res = (dst & 0x0Fu) + (src & 0x0Fu) + x;
+  uint32_t corf = 0;
+  if (res > 9u) {
+    corf += 6u;
   }
-  uint16_t hi = (dst >> 4) + (src >> 4) + carry;
-  bool c_out = false;
-  if (hi > 9u) {
-    hi -= 10u;
-    c_out = true;
+  const uint32_t uncorf = ss + corf;
+  const bool c_out = (uncorf > 0x99u);
+  if (c_out) {
+    corf += 0x60u;
   }
-  const uint8_t res = static_cast<uint8_t>(((hi & 0x0Fu) << 4) | (lo & 0x0Fu));
-  sr_ &= static_cast<uint16_t>(~(FLAG_C | FLAG_X));
+  const uint8_t res8 = static_cast<uint8_t>((ss + corf) & 0xFFu);
+  const bool v_flag = (((~ss) & res8) & 0x80u) != 0u;
+  sr_ &= static_cast<uint16_t>(~(FLAG_C | FLAG_X | FLAG_V | FLAG_N));
   if (c_out) {
     sr_ |= FLAG_C | FLAG_X;
   }
-  if (res != 0) {
+  if (v_flag) {
+    sr_ |= FLAG_V;
+  }
+  if (res8 != 0) {
     sr_ &= static_cast<uint16_t>(~FLAG_Z);
   }
-  return res;
+  if ((res8 & 0x80u) != 0) {
+    sr_ |= FLAG_N;
+  }
+  return res8;
 }
 
 uint32_t M68k::exec_bcd_sub(uint8_t dst, uint8_t src) {
-  const uint8_t x = (sr_ & FLAG_X) ? 1u : 0u;
-  int16_t lo =
-      static_cast<int16_t>(dst & 0x0Fu) - static_cast<int16_t>(src & 0x0Fu) - x;
-  int16_t borrow = 0;
+  const int32_t x = (sr_ & FLAG_X) ? 1 : 0;
+  const int32_t diff = static_cast<int32_t>(dst) - static_cast<int32_t>(src) - x;
+  const int32_t lo = static_cast<int32_t>(dst & 0x0Fu) - static_cast<int32_t>(src & 0x0Fu) - x;
+  int32_t corf = 0;
   if (lo < 0) {
-    lo += 10;
-    borrow = 1;
+    corf -= 6;
   }
-  int16_t hi =
-      static_cast<int16_t>(dst >> 4) - static_cast<int16_t>(src >> 4) - borrow;
-  bool c_out = false;
-  if (hi < 0) {
-    hi += 10;
-    c_out = true;
+  const int32_t uncorf = diff + corf;
+  const bool c_out = (uncorf < 0);
+  if (c_out) {
+    corf -= 0x60;
   }
-  const uint8_t res = static_cast<uint8_t>(((hi & 0x0Fu) << 4) | (lo & 0x0Fu));
-  sr_ &= static_cast<uint16_t>(~(FLAG_C | FLAG_X));
+  const uint8_t res8 = static_cast<uint8_t>((diff + corf) & 0xFF);
+  const bool v_flag = ((diff & ~static_cast<int32_t>(res8)) & 0x80) != 0;
+  sr_ &= static_cast<uint16_t>(~(FLAG_C | FLAG_X | FLAG_V | FLAG_N));
   if (c_out) {
     sr_ |= FLAG_C | FLAG_X;
   }
-  if (res != 0) {
+  if (v_flag) {
+    sr_ |= FLAG_V;
+  }
+  if (res8 != 0) {
     sr_ &= static_cast<uint16_t>(~FLAG_Z);
   }
-  return res;
+  if ((res8 & 0x80u) != 0) {
+    sr_ |= FLAG_N;
+  }
+  return res8;
 }
+
+namespace {
+uint32_t divu68k_cycles(uint32_t dividend, uint16_t divisor) {
+  uint32_t hdivisor = static_cast<uint32_t>(divisor) << 16;
+  if (dividend >= hdivisor) {
+    return 10u; // Early overflow
+  }
+  uint32_t mcycles = 38u;
+  for (int i = 0; i < 15; ++i) {
+    const uint32_t temp = dividend;
+    dividend <<= 1;
+    if (static_cast<int32_t>(temp) < 0) {
+      dividend -= hdivisor;
+    } else {
+      mcycles += 2u;
+      if (dividend >= hdivisor) {
+        dividend -= hdivisor;
+      } else {
+        mcycles -= 1u;
+      }
+    }
+  }
+  return mcycles * 2u;
+}
+
+uint32_t divs68k_cycles(int32_t dividend, int16_t divisor) {
+  uint32_t mcycles = 6u;
+  if (dividend < 0) {
+    ++mcycles;
+  }
+  const uint32_t abs_divd = static_cast<uint32_t>(
+      dividend < 0 ? -static_cast<int64_t>(dividend) : static_cast<int64_t>(dividend));
+  const uint32_t abs_divr = static_cast<uint32_t>(
+      divisor < 0 ? -static_cast<int32_t>(divisor) : static_cast<int32_t>(divisor));
+  if ((abs_divd >> 16) >= abs_divr) {
+    return (mcycles + 2u) * 2u;
+  }
+  mcycles += 55u;
+  if (divisor >= 0) {
+    if (dividend >= 0) {
+      --mcycles;
+    } else {
+      ++mcycles;
+    }
+  }
+  const uint32_t quot = abs_divd / abs_divr;
+  for (int i = 0; i < 15; ++i) {
+    if ((static_cast<int16_t>(quot) & (1 << i)) == 0) {
+      ++mcycles;
+    }
+  }
+  return mcycles * 2u;
+}
+} // namespace
 
 uint32_t M68k::exec_group8(uint16_t op) {
   const uint8_t size_bits = (op >> 6) & 0x3u;
   const uint8_t reg = (op >> 9) & 0x7u;
   const uint8_t ea_mode = (op >> 3) & 0x7u;
   const uint8_t ea_reg = op & 0x7u;
+
+  // PACK (0x8140..0x814F) / UNPK (0x8180..0x818F) (68020/030)
+  if ((op & 0x01F0u) == 0x0140u && is_020()) {
+    const uint16_t adj = fetch16();
+    if ((op & 0x0008u) == 0) {
+      const uint32_t sum = (d_[ea_reg] & 0xFFFFu) + adj;
+      const uint8_t packed = static_cast<uint8_t>(((sum >> 4) & 0xF0u) | (sum & 0x0Fu));
+      d_[reg] = (d_[reg] & 0xFFFFFF00u) | packed;
+      return 6;
+    }
+    a_[ea_reg] -= 2u;
+    const uint32_t src = dcache_read(a_[ea_reg], Size::Word) & 0xFFFFu;
+    const uint32_t sum = src + adj;
+    const uint8_t packed = static_cast<uint8_t>(((sum >> 4) & 0xF0u) | (sum & 0x0Fu));
+    a_[reg] -= addr_increment(reg, Size::Byte);
+    dcache_write(a_[reg], Size::Byte, packed);
+    return 14;
+  }
+  if ((op & 0x01F0u) == 0x0180u && is_020()) {
+    const uint16_t adj = fetch16();
+    if ((op & 0x0008u) == 0) {
+      const uint8_t src = static_cast<uint8_t>(d_[ea_reg] & 0xFFu);
+      const uint16_t unpacked = static_cast<uint16_t>(((src & 0xF0u) << 4) | (src & 0x0Fu));
+      const uint16_t res = static_cast<uint16_t>((unpacked + adj) & 0xFFFFu);
+      d_[reg] = (d_[reg] & 0xFFFF0000u) | res;
+      return 6;
+    }
+    a_[ea_reg] -= addr_increment(ea_reg, Size::Byte);
+    const uint8_t src = static_cast<uint8_t>(dcache_read(a_[ea_reg], Size::Byte) & 0xFFu);
+    const uint16_t unpacked = static_cast<uint16_t>(((src & 0xF0u) << 4) | (src & 0x0Fu));
+    const uint16_t res = static_cast<uint16_t>((unpacked + adj) & 0xFFFFu);
+    a_[reg] -= 2u;
+    dcache_write(a_[reg], Size::Word, res);
+    return 14;
+  }
 
   // SBCD
   if ((op & 0x01F0u) == 0x0100u) {
@@ -1939,30 +2433,39 @@ uint32_t M68k::exec_group8(uint16_t op) {
       const uint32_t quotient = dividend / divisor_u16;
       const uint32_t rem = dividend % divisor_u16;
       if (quotient > 0xFFFFu) {
-        sr_ |= FLAG_V;
+        sr_ &= static_cast<uint16_t>(~FLAG_Z);
+        sr_ |= FLAG_V | FLAG_N;
       } else {
         d_[reg] = (rem << 16) | (quotient & 0xFFFFu);
         update_nz_flags(quotient, Size::Word);
       }
-      return 140 + ea.cycles;
+      return (is_020() ? (is_32bit() ? 40u : 44u)
+                       : divu68k_cycles(dividend, divisor_u16)) +
+             ea.cycles;
     }
 
     const int32_t dividend = static_cast<int32_t>(d_[reg]);
     const int16_t divisor = static_cast<int16_t>(divisor_u16);
     if (dividend == INT32_MIN && divisor == -1) {
-      sr_ |= FLAG_V;
-      return 158 + ea.cycles;
+      sr_ &= static_cast<uint16_t>(~FLAG_Z);
+      sr_ |= FLAG_V | FLAG_N;
+      return (is_020() ? (is_32bit() ? 50u : 56u)
+                       : divs68k_cycles(dividend, divisor)) +
+             ea.cycles;
     }
     const int32_t quotient = dividend / divisor;
     const int32_t rem = dividend % divisor;
     if (quotient < -32768 || quotient > 32767) {
-      sr_ |= FLAG_V;
+      sr_ &= static_cast<uint16_t>(~FLAG_Z);
+      sr_ |= FLAG_V | FLAG_N;
     } else {
       d_[reg] = (static_cast<uint32_t>(static_cast<uint16_t>(rem)) << 16) |
                 static_cast<uint16_t>(quotient);
       update_nz_flags(static_cast<uint32_t>(quotient), Size::Word);
     }
-    return 158 + ea.cycles;
+    return (is_020() ? (is_32bit() ? 50u : 56u)
+                     : divs68k_cycles(dividend, divisor)) +
+           ea.cycles;
   }
 
   // OR
@@ -2157,6 +2660,9 @@ uint32_t M68k::exec_group_c(uint16_t op) {
     }
     d_[reg] = res;
     update_nz_flags(res, Size::Long);
+    if (is_020()) {
+      return (is_32bit() ? 24u : 27u) + ea.cycles;
+    }
     uint32_t mul_ops = 0;
     if (is_signed) {
       const uint32_t shifted = static_cast<uint32_t>(src) << 1;
@@ -2427,60 +2933,14 @@ uint32_t M68k::exec_group_e(uint16_t op) {
                              : (count_field == 0 ? 8u : count_field);
   const uint32_t res = exec_shift(type, left, d_[reg], count, size);
   d_[reg] = (d_[reg] & ~size_mask(size)) | res;
+  if (is_020()) {
+    // 68020/68030 barrel shifter executes in constant time regardless of shift count.
+    return is_32bit() ? ((size == Size::Long) ? 4u : 3u) : ((size == Size::Long) ? 6u : 4u);
+  }
   return ((size == Size::Long) ? 8u : 6u) + 2u * count;
 }
 
 namespace {
-
-double fpu_ext96_to_double(uint32_t hi, uint64_t mant) {
-  const bool neg = (hi & 0x80000000u) != 0;
-  const int exp = static_cast<int>((hi >> 16) & 0x7FFFu);
-  if (exp == 0 && mant == 0)
-    return neg ? -0.0 : 0.0;
-  if (exp == 0x7FFF) {
-    if ((mant & 0x7FFFFFFFFFFFFFFFull) == 0)
-      return neg ? -INFINITY : INFINITY;
-    return NAN;
-  }
-  const double val = std::ldexp(static_cast<double>(mant), exp - 16383 - 63);
-  return neg ? -val : val;
-}
-
-void fpu_double_to_ext96(double v, uint32_t &out_hi, uint64_t &out_mant) {
-  uint64_t bits = 0;
-  std::memcpy(&bits, &v, sizeof(bits));
-  const uint32_t sign = static_cast<uint32_t>((bits >> 63) & 1u) << 31;
-  if (std::isnan(v)) {
-    out_hi = sign | 0x7FFF0000u;
-    out_mant = 0xFFFFFFFFFFFFFFFFull;
-    return;
-  }
-  if (std::isinf(v)) {
-    out_hi = sign | 0x7FFF0000u;
-    out_mant = 0x8000000000000000ull;
-    return;
-  }
-  if (v == 0.0) {
-    out_hi = sign;
-    out_mant = 0;
-    return;
-  }
-  int exp2 = 0;
-  const double m = std::frexp(std::fabs(v), &exp2); // m in [0.5, 1.0)
-  const int ext_exp = exp2 + 16382;
-  if (ext_exp <= 0) {
-    out_hi = sign;
-    out_mant = 0;
-    return;
-  }
-  if (ext_exp >= 0x7FFF) {
-    out_hi = sign | 0x7FFF0000u;
-    out_mant = 0x8000000000000000ull;
-    return;
-  }
-  out_hi = sign | (static_cast<uint32_t>(ext_exp) << 16);
-  out_mant = static_cast<uint64_t>(std::ldexp(m, 64));
-}
 
 bool fpu_test_cc(uint8_t cc, uint32_t fpsr) {
   const bool n = (fpsr & (1u << 27)) != 0;
@@ -2624,16 +3084,16 @@ uint32_t M68k::exec_fpu(uint16_t op) {
   const uint8_t ea_mode = (op >> 3) & 0x7u;
   const uint8_t ea_reg = op & 0x7u;
 
-  auto update_fpcc = [&](double v) {
+  auto update_fpcc = [&](Float80 v) {
     fpsr_ &= ~0x0F000000u;
-    if (std::isnan(v)) {
+    if (v.is_nan()) {
       fpsr_ |= (1u << 24);
     } else {
-      if (std::signbit(v))
+      if (v.sign())
         fpsr_ |= (1u << 27);
-      if (v == 0.0)
+      if (v.is_zero())
         fpsr_ |= (1u << 26);
-      if (std::isinf(v))
+      if (v.is_inf())
         fpsr_ |= (1u << 25);
     }
   };
@@ -2700,7 +3160,7 @@ uint32_t M68k::exec_fpu(uint16_t op) {
     const uint32_t frame_bytes = (fmt >> 16) & 0xFFu;
     if ((fmt & 0xFF000000u) == 0) {
       fpu_initialized_ = false;
-      fp_.fill(0.0);
+      fp_.fill(Float80::zero());
       fpcr_ = 0;
       fpsr_ = 0;
       fpiar_ = 0;
@@ -2753,12 +3213,12 @@ uint32_t M68k::exec_fpu(uint16_t op) {
   const uint16_t cmd = fetch16();
   const uint8_t top = static_cast<uint8_t>((cmd >> 13) & 0x7u);
 
-  auto read_ext96_ea = [&](uint8_t mode, uint8_t reg) -> double {
+  auto read_ext96_ea = [&](uint8_t mode, uint8_t reg) -> Float80 {
     if (mode == 7 && reg == 4) {
       const uint32_t hi = fetch32();
       const uint64_t mant =
           (static_cast<uint64_t>(fetch32()) << 32) | fetch32();
-      return fpu_ext96_to_double(hi, mant);
+      return Float80::from_ext96(hi, mant);
     }
     uint32_t addr = 0;
     if (mode == 3) {
@@ -2774,10 +3234,10 @@ uint32_t M68k::exec_fpu(uint16_t op) {
     const uint64_t mant =
         (static_cast<uint64_t>(dcache_read(addr + 4u, Size::Long)) << 32) |
         dcache_read(addr + 8u, Size::Long);
-    return fpu_ext96_to_double(hi, mant);
+    return Float80::from_ext96(hi, mant);
   };
 
-  auto write_ext96_ea = [&](uint8_t mode, uint8_t reg, double val) {
+  auto write_ext96_ea = [&](uint8_t mode, uint8_t reg, Float80 val) {
     uint32_t addr = 0;
     if (mode == 3) {
       addr = a_[reg];
@@ -2790,24 +3250,24 @@ uint32_t M68k::exec_fpu(uint16_t op) {
     }
     uint32_t hi = 0;
     uint64_t mant = 0;
-    fpu_double_to_ext96(val, hi, mant);
+    val.to_ext96(hi, mant);
     dcache_write(addr, Size::Long, hi);
     dcache_write(addr + 4u, Size::Long, static_cast<uint32_t>(mant >> 32));
     dcache_write(addr + 8u, Size::Long, static_cast<uint32_t>(mant));
   };
 
-  auto read_src_fmt = [&](uint8_t fmt) -> double {
+  auto read_src_fmt = [&](uint8_t fmt) -> Float80 {
     switch (fmt) {
     case 0: { // Long
       const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Long);
-      return static_cast<double>(static_cast<int32_t>(read_ea(ea, Size::Long)));
+      return Float80::from_int32(static_cast<int32_t>(read_ea(ea, Size::Long)));
     }
     case 1: { // Single
       const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Long);
       const uint32_t bits = read_ea(ea, Size::Long);
       float f = 0.0f;
       std::memcpy(&f, &bits, sizeof(f));
-      return static_cast<double>(f);
+      return Float80::from_float(f);
     }
     case 2: // Extended (96-bit)
       return read_ext96_ea(ea_mode, ea_reg);
@@ -2833,10 +3293,8 @@ uint32_t M68k::exec_fpu(uint16_t op) {
       }
       if ((w0 & 0x7FFF0000u) == 0x7FFF0000u) {
         return (w1 != 0 || w2 != 0)
-                   ? std::numeric_limits<double>::quiet_NaN()
-                   : ((w0 & 0x80000000u)
-                          ? -std::numeric_limits<double>::infinity()
-                          : std::numeric_limits<double>::infinity());
+                   ? Float80::qnan()
+                   : Float80::inf((w0 & 0x80000000u) != 0u);
       }
       int exp = static_cast<int>((w0 >> 24) & 0xFu) * 100 +
                 static_cast<int>((w0 >> 20) & 0xFu) * 10 +
@@ -2853,12 +3311,12 @@ uint32_t M68k::exec_fpu(uint16_t op) {
         mant += static_cast<double>((w2 >> (i * 4)) & 0xFu) * scale;
         scale *= 0.1;
       }
-      double res = mant * std::pow(10.0, exp);
-      return ((w0 & 0x80000000u) != 0u) ? -res : res;
+      const double res = mant * std::pow(10.0, exp);
+      return Float80::from_double(((w0 & 0x80000000u) != 0u) ? -res : res);
     }
     case 4: { // Word
       const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Word);
-      return static_cast<double>(static_cast<int16_t>(read_ea(ea, Size::Word)));
+      return Float80::from_int32(static_cast<int16_t>(read_ea(ea, Size::Word)));
     }
     case 5: { // Double (64-bit)
       uint64_t bits = 0;
@@ -2879,14 +3337,14 @@ uint32_t M68k::exec_fpu(uint16_t op) {
       }
       double d = 0.0;
       std::memcpy(&d, &bits, sizeof(d));
-      return d;
+      return Float80::from_double(d);
     }
     case 6: { // Byte
       const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Byte);
-      return static_cast<double>(static_cast<int8_t>(read_ea(ea, Size::Byte)));
+      return Float80::from_int32(static_cast<int8_t>(read_ea(ea, Size::Byte)));
     }
     default:
-      return 0.0;
+      return Float80::zero();
     }
   };
 
@@ -2894,66 +3352,7 @@ uint32_t M68k::exec_fpu(uint16_t op) {
   if ((cmd & 0xFC00u) == 0x5C00u) {
     const uint8_t dst = (cmd >> 7) & 0x7u;
     const uint8_t rom_off = cmd & 0x7Fu;
-    double val = 0.0;
-    switch (rom_off) {
-    case 0x00:
-      val = 3.14159265358979323846;
-      break;
-    case 0x0B:
-      val = 0.30102999566398119521;
-      break; // log10(2)
-    case 0x0C:
-      val = 2.71828182845904523536;
-      break; // e
-    case 0x0D:
-      val = 1.44269504088896340736;
-      break; // log2(e)
-    case 0x0E:
-      val = 0.43429448190325182765;
-      break; // log10(e)
-    case 0x0F:
-      val = 0.0;
-      break;
-    case 0x30:
-      val = 0.69314718055994530942;
-      break; // ln(2)
-    case 0x31:
-      val = 2.30258509299404568402;
-      break; // ln(10)
-    case 0x32:
-      val = 1.0;
-      break;
-    case 0x33:
-      val = 10.0;
-      break;
-    case 0x34:
-      val = 100.0;
-      break;
-    case 0x35:
-      val = 1e4;
-      break;
-    case 0x36:
-      val = 1e8;
-      break;
-    case 0x37:
-      val = 1e16;
-      break;
-    case 0x38:
-      val = 1e32;
-      break;
-    case 0x39:
-      val = 1e64;
-      break;
-    case 0x3A:
-      val = 1e128;
-      break;
-    case 0x3B:
-      val = 1e256;
-      break;
-    default:
-      val = 0.0;
-      break;
-    }
+    const Float80 val = Float80::rom_constant(rom_off);
     fp_[dst] = val;
     update_fpcc(val);
     return 12;
@@ -2963,16 +3362,15 @@ uint32_t M68k::exec_fpu(uint16_t op) {
   if (top == 3) {
     const uint8_t src_fp = (cmd >> 7) & 0x7u;
     const uint8_t fmt = (cmd >> 10) & 0x7u;
-    const double val = fp_[src_fp];
+    const Float80 val = fp_[src_fp];
     switch (fmt) {
     case 0: { // Long
       const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Long);
-      write_ea(ea, Size::Long,
-               static_cast<uint32_t>(static_cast<int32_t>(std::llrint(val))));
+      write_ea(ea, Size::Long, static_cast<uint32_t>(val.to_int32(fpcr_)));
       break;
     }
     case 1: { // Single
-      const float f = static_cast<float>(val);
+      const float f = val.to_float(fpcr_);
       uint32_t bits = 0;
       std::memcpy(&bits, &f, sizeof(bits));
       const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Long);
@@ -2993,9 +3391,10 @@ uint32_t M68k::exec_fpu(uint16_t op) {
         addr = a_[ea_reg];
       } else
         addr = resolve_ea(ea_mode, ea_reg, Size::Long).addr;
-      uint32_t w0 = std::signbit(val) ? 0x80000000u : 0u;
+      const double dval = val.to_double(fpcr_);
+      uint32_t w0 = val.sign() ? 0x80000000u : 0u;
       uint32_t w1 = 0, w2 = 0;
-      const double av = std::fabs(val);
+      const double av = std::fabs(dval);
       if (std::isnan(av)) {
         w0 |= 0x7FFF0000u;
         w1 = 0xFFFFFFFFu;
@@ -3042,12 +3441,13 @@ uint32_t M68k::exec_fpu(uint16_t op) {
     case 4: { // Word
       const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Word);
       write_ea(ea, Size::Word,
-               static_cast<uint16_t>(static_cast<int16_t>(std::llrint(val))));
+               static_cast<uint16_t>(static_cast<int16_t>(val.to_int32(fpcr_))));
       break;
     }
     case 5: { // Double
+      const double d = val.to_double(fpcr_);
       uint64_t bits = 0;
-      std::memcpy(&bits, &val, sizeof(bits));
+      std::memcpy(&bits, &d, sizeof(bits));
       uint32_t addr = 0;
       if (ea_mode == 3) {
         addr = a_[ea_reg];
@@ -3064,7 +3464,7 @@ uint32_t M68k::exec_fpu(uint16_t op) {
     case 6: { // Byte
       const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Byte);
       write_ea(ea, Size::Byte,
-               static_cast<uint8_t>(static_cast<int8_t>(std::llrint(val))));
+               static_cast<uint8_t>(static_cast<int8_t>(val.to_int32(fpcr_))));
       break;
     }
     default:
@@ -3143,7 +3543,7 @@ uint32_t M68k::exec_fpu(uint16_t op) {
           if (to_mem) {
             uint32_t hi = 0;
             uint64_t mant = 0;
-            fpu_double_to_ext96(fp_[fp], hi, mant);
+            fp_[fp].to_ext96(hi, mant);
             dcache_write(addr, Size::Long, hi);
             dcache_write(addr + 4u, Size::Long,
                          static_cast<uint32_t>(mant >> 32));
@@ -3154,7 +3554,7 @@ uint32_t M68k::exec_fpu(uint16_t op) {
                 (static_cast<uint64_t>(dcache_read(addr + 4u, Size::Long))
                  << 32) |
                 dcache_read(addr + 8u, Size::Long);
-            fp_[fp] = fpu_ext96_to_double(hi, mant);
+            fp_[fp] = Float80::from_ext96(hi, mant);
           }
         }
       }
@@ -3165,7 +3565,7 @@ uint32_t M68k::exec_fpu(uint16_t op) {
           if (to_mem) {
             uint32_t hi = 0;
             uint64_t mant = 0;
-            fpu_double_to_ext96(fp_[fp], hi, mant);
+            fp_[fp].to_ext96(hi, mant);
             dcache_write(addr, Size::Long, hi);
             dcache_write(addr + 4u, Size::Long,
                          static_cast<uint32_t>(mant >> 32));
@@ -3176,7 +3576,7 @@ uint32_t M68k::exec_fpu(uint16_t op) {
                 (static_cast<uint64_t>(dcache_read(addr + 4u, Size::Long))
                  << 32) |
                 dcache_read(addr + 8u, Size::Long);
-            fp_[fp] = fpu_ext96_to_double(hi, mant);
+            fp_[fp] = Float80::from_ext96(hi, mant);
           }
           addr += 12u;
         }
@@ -3190,114 +3590,121 @@ uint32_t M68k::exec_fpu(uint16_t op) {
   const uint8_t src_field = (cmd >> 10) & 0x7u;
   const uint8_t dst_fp = (cmd >> 7) & 0x7u;
   const uint8_t opmode = cmd & 0x7Fu;
-  const double src = rm ? read_src_fmt(src_field) : fp_[src_field];
-  double res = fp_[dst_fp];
+  const Float80 src = rm ? read_src_fmt(src_field) : fp_[src_field];
+  Float80 res = fp_[dst_fp];
+
+  // Determine effective FPCR precision override for FS* (single) / FD* (double) opcodes
+  uint32_t op_fpcr = fpcr_;
+  if ((opmode & 0x40u) != 0u) {
+    const uint32_t forced_prec = ((opmode & 0x04u) != 0u) ? 2u : 1u;
+    op_fpcr = (fpcr_ & ~0xC0u) | (forced_prec << 6);
+  } else if (opmode == 0x24 || opmode == 0x27) { // FSGLDIV / FSGLMUL
+    op_fpcr = (fpcr_ & ~0xC0u) | (1u << 6);
+  }
 
   switch (opmode) {
   case 0x00:
   case 0x40:
   case 0x44:
-    res = src;
+    res = src.rounded(Float80::fpcr_prec(op_fpcr), Float80::fpcr_rnd(op_fpcr));
     break; // FMOVE / FSMOVE / FDMOVE
   case 0x01:
-    res = std::rint(src);
+    res = Float80::fint(src, Float80::fpcr_rnd(fpcr_));
     break; // FINT
   case 0x02:
-    res = std::sinh(src);
+    res = Float80::sinh(src, op_fpcr);
     break; // FSINH
   case 0x03:
-    res = std::trunc(src);
+    res = Float80::fint(src, 1);
     break; // FINTRZ
   case 0x04:
   case 0x41:
   case 0x45:
-    res = std::sqrt(src);
+    res = Float80::sqrt(src, op_fpcr);
     break; // FSQRT / FSSQRT / FDSQRT
   case 0x06:
-    res = std::log1p(src);
+    res = Float80::log1p(src, op_fpcr);
     break; // FLOGNP1
   case 0x08:
-    res = std::exp(src) - 1.0;
+    res = Float80::expm1(src, op_fpcr);
     break; // FETOXM1
   case 0x09:
-    res = std::tanh(src);
+    res = Float80::tanh(src, op_fpcr);
     break; // FTANH
   case 0x0A:
-    res = std::atan(src);
+    res = Float80::from_double(std::atan(src.to_double(fpcr_)));
     break; // FATAN
   case 0x0C:
-    res = std::asin(src);
+    res = Float80::from_double(std::asin(src.to_double(fpcr_)));
     break; // FASIN
   case 0x0D:
-    res = std::atanh(src);
+    res = Float80::atanh(src, op_fpcr);
     break; // FATANH
   case 0x0E:
-    res = std::sin(src);
+    res = Float80::sin(src, op_fpcr);
     break; // FSIN
   case 0x0F:
-    res = std::tan(src);
+    res = Float80::tan(src, op_fpcr);
     break; // FTAN
   case 0x10:
-    res = std::exp(src);
+    res = Float80::exp(src, op_fpcr);
     break; // FETOX
   case 0x11:
-    res = std::exp2(src);
+    res = Float80::exp2(src, op_fpcr);
     break; // FTWOTOX
   case 0x12:
-    res = std::pow(10.0, src);
+    res = Float80::exp10(src, op_fpcr);
     break; // FTENTOX
   case 0x14:
-    res = std::log(src);
+    res = Float80::log(src, op_fpcr);
     break; // FLOGN
   case 0x15:
-    res = std::log10(src);
+    res = Float80::log10(src, op_fpcr);
     break; // FLOG10
   case 0x16:
-    res = std::log2(src);
+    res = Float80::log2(src, op_fpcr);
     break; // FLOG2
   case 0x18:
   case 0x58:
   case 0x5C:
-    res = std::fabs(src);
+    res = Float80::fabs(src).rounded(Float80::fpcr_prec(op_fpcr), Float80::fpcr_rnd(op_fpcr));
     break; // FABS / FSABS / FDABS
   case 0x19:
-    res = std::cosh(src);
+    res = Float80::cosh(src, op_fpcr);
     break; // FCOSH
   case 0x1A:
   case 0x5A:
   case 0x5E:
-    res = -src;
+    res = Float80::fneg(src).rounded(Float80::fpcr_prec(op_fpcr), Float80::fpcr_rnd(op_fpcr));
     break; // FNEG / FSNEG / FDNEG
   case 0x1C:
-    res = std::acos(src);
+    res = Float80::from_double(std::acos(src.to_double(fpcr_)));
     break; // FACOS
   case 0x1D:
-    res = std::cos(src);
+    res = Float80::cos(src, op_fpcr);
     break; // FCOS
   case 0x1E: {
-    int e = 0;
-    (void)std::frexp(src, &e);
-    res = (src == 0.0) ? 0.0 : static_cast<double>(e - 1);
+    res = (src.is_zero() || !src.is_finite())
+              ? (src.is_zero() ? Float80::zero() : Float80::qnan())
+              : Float80::from_int32(static_cast<int32_t>(src.exp()) - Float80::kExpBias);
     break; // FGETEXP
   }
   case 0x1F: {
-    int e = 0;
-    res = std::frexp(src, &e) * 2.0;
+    res = (src.is_zero() || !src.is_finite())
+              ? (src.is_zero() ? src : Float80::qnan())
+              : Float80::make(src.sign(), Float80::kExpBias, src.mant);
     break; // FGETMAN
   }
   case 0x20:
   case 0x24:
   case 0x60:
   case 0x64:
-    res = fp_[dst_fp] / src;
+    res = Float80::div(fp_[dst_fp], src, op_fpcr);
     break;     // FDIV / FSGLDIV / FSDIV / FDDIV
   case 0x21: { // FMOD
-    res = std::fmod(fp_[dst_fp], src);
-    if (src != 0.0 && std::isfinite(fp_[dst_fp]) && std::isfinite(src)) {
-      const int64_t q = static_cast<int64_t>(std::trunc(fp_[dst_fp] / src));
-      const uint8_t qbyte =
-          static_cast<uint8_t>(((q < 0) ? 0x80u : 0u) |
-                               (static_cast<uint64_t>(std::llabs(q)) & 0x7Fu));
+    uint8_t qbyte = 0;
+    res = Float80::fmod_or_rem(fp_[dst_fp], src, false, qbyte, op_fpcr);
+    if (!src.is_zero() && fp_[dst_fp].is_finite() && src.is_finite()) {
       fpsr_ = (fpsr_ & ~0x00FF0000u) | (static_cast<uint32_t>(qbyte) << 16);
     }
     break;
@@ -3305,32 +3712,29 @@ uint32_t M68k::exec_fpu(uint16_t op) {
   case 0x22:
   case 0x62:
   case 0x66:
-    res = fp_[dst_fp] + src;
+    res = Float80::add(fp_[dst_fp], src, op_fpcr);
     break; // FADD / FSADD / FDADD
   case 0x23:
   case 0x27:
   case 0x63:
   case 0x67:
-    res = fp_[dst_fp] * src;
+    res = Float80::mul(fp_[dst_fp], src, op_fpcr);
     break;     // FMUL / FSGLMUL / FSMUL / FDMUL
   case 0x25: { // FREM
-    res = std::remainder(fp_[dst_fp], src);
-    if (src != 0.0 && std::isfinite(fp_[dst_fp]) && std::isfinite(src)) {
-      const int64_t q = static_cast<int64_t>(std::llrint(fp_[dst_fp] / src));
-      const uint8_t qbyte =
-          static_cast<uint8_t>(((q < 0) ? 0x80u : 0u) |
-                               (static_cast<uint64_t>(std::llabs(q)) & 0x7Fu));
+    uint8_t qbyte = 0;
+    res = Float80::fmod_or_rem(fp_[dst_fp], src, true, qbyte, op_fpcr);
+    if (!src.is_zero() && fp_[dst_fp].is_finite() && src.is_finite()) {
       fpsr_ = (fpsr_ & ~0x00FF0000u) | (static_cast<uint32_t>(qbyte) << 16);
     }
     break;
   }
   case 0x26:
-    res = std::ldexp(fp_[dst_fp], static_cast<int>(src));
+    res = Float80::fscale(fp_[dst_fp], src, op_fpcr);
     break; // FSCALE
   case 0x28:
   case 0x68:
   case 0x6C:
-    res = fp_[dst_fp] - src;
+    res = Float80::sub(fp_[dst_fp], src, op_fpcr);
     break; // FSUB / FSSUB / FDSUB
   case 0x30:
   case 0x31:
@@ -3339,12 +3743,15 @@ uint32_t M68k::exec_fpu(uint16_t op) {
   case 0x34:
   case 0x35:
   case 0x36:
-  case 0x37: // FSINCOS
-    fp_[opmode & 0x7u] = std::cos(src);
-    res = std::sin(src);
+  case 0x37: { // FSINCOS
+    Float80 s_val, c_val;
+    Float80::sincos(src, s_val, c_val, op_fpcr);
+    fp_[opmode & 0x7u] = c_val;
+    res = s_val;
     break;
+  }
   case 0x38: // FCMP
-    update_fpcc(fp_[dst_fp] - src);
+    update_fpcc(Float80::sub(fp_[dst_fp], src, 0));
     return 16;
   case 0x3A: // FTST
     update_fpcc(src);

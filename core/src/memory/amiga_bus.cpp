@@ -1,4 +1,5 @@
 #include "amiga/amiga_bus.hpp"
+#include "amiga/m68k.hpp"
 #include "amiga/shared_folder.hpp"
 
 #include <algorithm>
@@ -105,6 +106,15 @@ void AmigaBus::reset_peripherals() {
     }
     if (shared_folder_) {
         shared_folder_->reset();
+    }
+    if (whd_folder_) {
+        whd_folder_->reset();
+    }
+    if (cd_folder_) {
+        cd_folder_->reset();
+    }
+    if (rtg_) {
+        rtg_->reset();
     }
     fast_ram_base_ = 0;
     fast_ram_configured_ = false;
@@ -213,7 +223,14 @@ bool AmigaBus::is_data_cacheable(uint32_t addr) const {
     if (a < 0x00200000u) return false;
     if (a >= 0x00BF0000u && a < 0x00F00000u) return false;
     if (a >= 0xFF000000u && a < 0xFF010000u) return false;
+    if (rtg_ && rtg_->handles_read(a)) return false;
     return true;
+}
+
+void AmigaBus::invalidate_dcache() {
+    if (cpu_) {
+        cpu_->invalidate_dcache();
+    }
 }
 
 void AmigaBus::account_chip_wait(uint32_t a, bool is_32bit) {
@@ -283,6 +300,23 @@ uint8_t AmigaBus::read8(uint32_t addr) {
         return shared_folder_->read8(a);
     }
 
+    if (whd_folder_ && expansion_diag_supported() && whd_folder_->handles_read(a)) {
+        return whd_folder_->read8(a);
+    }
+
+    if (cd_folder_ && expansion_diag_supported() && cd_folder_->handles_read(a)) {
+        return cd_folder_->read8(a);
+    }
+
+    if (rtg_ && expansion_diag_supported() && rtg_->handles_autoconfig_read(a, model_ == AmigaModel::A4000)) {
+        const uint32_t base_cfg = (model_ == AmigaModel::A4000) ? 0xFF000000u : 0x00E80000u;
+        return rtg_->read_autoconfig8(a - base_cfg, model_ == AmigaModel::A4000);
+    }
+
+    if (rtg_ && rtg_->handles_read(a)) {
+        return rtg_->read8(a);
+    }
+
     if (a >= 0x00DC0000u && a < 0x00DD0000u) {
         return read_rtc8(a);
     }
@@ -349,6 +383,9 @@ uint16_t AmigaBus::read16(uint32_t addr) {
             return gayle_ide_->read16(a);
         }
     }
+    if (rtg_ && rtg_->handles_read(a)) {
+        return rtg_->read16(a);
+    }
     const bool prev = suppress_wait_;
     suppress_wait_ = true;
     const uint16_t hi = read8(a);
@@ -360,6 +397,9 @@ uint16_t AmigaBus::read16(uint32_t addr) {
 uint32_t AmigaBus::read32(uint32_t addr) {
     const uint32_t a = (model_ == AmigaModel::A4000) ? addr : (addr & 0x00FFFFFFu);
     account_chip_wait(a, true);
+    if (rtg_ && rtg_->handles_read(a)) {
+        return rtg_->read32(a);
+    }
     const bool prev = suppress_wait_;
     suppress_wait_ = true;
     const uint32_t hi = read16(addr);
@@ -441,6 +481,27 @@ void AmigaBus::write8(uint32_t addr, uint8_t val) {
         return;
     }
 
+    if (whd_folder_ && expansion_diag_supported() && whd_folder_->handles_write(a)) {
+        whd_folder_->write8(a, val, *this);
+        return;
+    }
+
+    if (cd_folder_ && expansion_diag_supported() && cd_folder_->handles_write(a)) {
+        cd_folder_->write8(a, val, *this);
+        return;
+    }
+
+    if (rtg_ && expansion_diag_supported() && rtg_->handles_autoconfig_write(a, model_ == AmigaModel::A4000)) {
+        const uint32_t base_cfg = (model_ == AmigaModel::A4000) ? 0xFF000000u : 0x00E80000u;
+        rtg_->write_autoconfig8(a - base_cfg, val, model_ == AmigaModel::A4000);
+        return;
+    }
+
+    if (rtg_ && rtg_->handles_write(a)) {
+        rtg_->write8(a, val, *this);
+        return;
+    }
+
     if (a >= 0x00DC0000u && a < 0x00DD0000u) {
         write_rtc8(a, val);
         return;
@@ -505,6 +566,16 @@ void AmigaBus::write16(uint32_t addr, uint16_t val) {
         fast_ram_configured_ = true;
         return;
     }
+    if (rtg_ && expansion_diag_supported() && rtg_->handles_autoconfig_write(a, model_ == AmigaModel::A4000) &&
+        model_ == AmigaModel::A4000 && a == 0xFF000044u) {
+        rtg_->write_autoconfig8(0x44u, static_cast<uint8_t>(val >> 8), true);
+        rtg_->write_autoconfig8(0x45u, static_cast<uint8_t>(val & 0xFFu), true);
+        return;
+    }
+    if (rtg_ && rtg_->handles_write(a)) {
+        rtg_->write16(a, val, *this);
+        return;
+    }
     const bool prev = suppress_wait_;
     suppress_wait_ = true;
     write8(a, static_cast<uint8_t>(val >> 8));
@@ -522,6 +593,21 @@ void AmigaBus::write32(uint32_t addr, uint32_t val) {
 
     if (shared_folder_ && shared_folder_->handles_write(a)) {
         shared_folder_->write32(a, val, *this);
+        return;
+    }
+
+    if (whd_folder_ && whd_folder_->handles_write(a)) {
+        whd_folder_->write32(a, val, *this);
+        return;
+    }
+
+    if (cd_folder_ && cd_folder_->handles_write(a)) {
+        cd_folder_->write32(a, val, *this);
+        return;
+    }
+
+    if (rtg_ && rtg_->handles_write(a)) {
+        rtg_->write32(a, val, *this);
         return;
     }
     const bool prev = suppress_wait_;

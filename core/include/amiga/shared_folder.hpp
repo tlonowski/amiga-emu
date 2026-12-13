@@ -18,6 +18,11 @@ class Bus;
 class SharedFolderDevice {
 public:
     void reset();
+    void set_identity(uint8_t product_id, const std::string& dos_name, bool read_only = false) {
+        product_id_ = product_id;
+        dos_name_ = dos_name.empty() ? "MAC0" : dos_name;
+        read_only_ = read_only;
+    }
     void set_shared_folder(const std::string& path, const std::string& volume_name = "Mac", bool bootable = false);
     bool bootable() const { return bootable_; }
     const std::string& shared_folder_path() const { return root_path_str_; }
@@ -68,6 +73,9 @@ private:
     std::string root_path_str_;
     std::filesystem::path root_canonical_;
     std::string volume_name_ = "Mac";
+    std::string dos_name_ = "MAC0";
+    uint8_t product_id_ = 2;
+    bool read_only_ = false;
 
     std::vector<uint8_t> rom_;
     std::array<uint8_t, 0x8000u> board_ram_{};

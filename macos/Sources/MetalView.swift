@@ -9,8 +9,8 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
     private var screenTexture: MTLTexture!
 
     private let machine: OpaquePointer
-    private let fbWidth = Int(amiga_fb_width())
-    private let fbHeight = Int(amiga_fb_height())
+    private var fbWidth = Int(amiga_fb_width())
+    private var fbHeight = Int(amiga_fb_height())
     private var lastFrameTime: CFTimeInterval = 0
     private var frameAcc: Double = 0
     private var didPrebuffer: Bool = false
@@ -574,6 +574,21 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
             amiga_step_frame(machine)
         }
 
+        let activeW = max(1, Int(amiga_active_fb_width(machine)))
+        let activeH = max(1, Int(amiga_active_fb_height(machine)))
+        if activeW != fbWidth || activeH != fbHeight, let dev = device {
+            fbWidth = activeW
+            fbHeight = activeH
+            let texDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm,
+                width: fbWidth,
+                height: fbHeight,
+                mipmapped: false
+            )
+            texDesc.usage = [.shaderRead]
+            screenTexture = dev.makeTexture(descriptor: texDesc)
+        }
+
         if let fb = amiga_framebuffer(machine) {
             let region = MTLRegionMake2D(0, 0, fbWidth, fbHeight)
             screenTexture.replace(
@@ -591,13 +606,14 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
             return
         }
 
+        let rtgActive = amiga_is_rtg_active(machine) != 0
         let dw = Double(drawableSize.width)
         let dh = Double(drawableSize.height)
         if dw > 0 && dh > 0 {
             if stretchWidescreen {
                 encoder.setViewport(MTLViewport(originX: 0.0, originY: 0.0, width: dw, height: dh, znear: 0.0, zfar: 1.0))
             } else {
-                let targetAspect = 4.0 / 3.0
+                let targetAspect = rtgActive ? (Double(fbWidth) / Double(fbHeight)) : (4.0 / 3.0)
                 let currentAspect = dw / dh
                 var vpW = dw
                 var vpH = dh
@@ -616,7 +632,7 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
 
         encoder.setRenderPipelineState(pipelineState)
         encoder.setFragmentTexture(screenTexture, index: 0)
-        var crtFlag: Float = crtScanlines ? 1.0 : 0.0
+        var crtFlag: Float = (crtScanlines && !rtgActive) ? 1.0 : 0.0
         encoder.setFragmentBytes(&crtFlag, length: MemoryLayout<Float>.size, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()

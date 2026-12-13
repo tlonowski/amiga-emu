@@ -1,9 +1,8 @@
 #include "amiga/shared_folder.hpp"
-#include "amiga/amiga_bus.hpp"
+#include "amiga/bus.hpp"
 
 #include <algorithm>
 #include <cctype>
-#include <chrono>
 #include <cstring>
 
 namespace amiga {
@@ -161,10 +160,10 @@ void SharedFolderDevice::reset() {
 }
 
 uint8_t SharedFolderDevice::read_autoconfig_byte(uint32_t offset) const {
-    auto reg_byte = [](uint8_t idx) -> uint8_t {
+    auto reg_byte = [this](uint8_t idx) -> uint8_t {
         switch (idx) {
             case 0x00: return 0xD1u;  // Zorro II + ROM/DiagArea + 64 KB
-            case 0x02: return 0x02u;  // Product = 2
+            case 0x02: return product_id_;  // Product ID (2 = MAC0, 3 = WHD0)
             case 0x04: return 0x00u;  // Flags
             case 0x08: return 0x07u;  // Manufacturer high
             case 0x0A: return 0xDBu;  // Manufacturer low ($07DB)
@@ -296,7 +295,7 @@ void SharedFolderDevice::build_rom() {
     const size_t off_mac0 = 0x0400;
     {
         CodeEmitter e(rom_, off_mac0);
-        e.str("MAC0");
+        e.str(dos_name_.c_str());
     }
     const size_t off_exp_name = 0x0410;
     {
@@ -450,20 +449,13 @@ void SharedFolderDevice::build_rom() {
 
         e.w16(0x2F0E);                 // MOVE.L A6, -(A7)
         e.w16(0x2C4B);                 // MOVEA.L A3, A6
-        if (bootable_) {
-            // AddBootNode(D0 = 10, D1 = 0, A0 = devNode, A1 = configDev)
-            e.w16(0x700A);                 // MOVEQ #10, D0 (bootPri = 10)
-            e.w16(0x7200);                 // MOVEQ #0, D1
-            e.w16(0x204A);                 // MOVEA.L A2, A0
-            e.w16(0x2247);                 // MOVEA.L D7, A1 (configDev)
-            e.w16(0x4EAE); e.w16(0xFFDC);  // JSR -$24(A6) (AddBootNode)
-        } else {
-            // AddDosNode(D0 = -128, D1 = ADNF_STARTPROC (1), A0 = devNode)
-            e.w16(0x7080);                 // MOVEQ #-128, D0 (bootPri = -128, non-bootable)
-            e.w16(0x7201);                 // MOVEQ #1, D1 (ADNF_STARTPROC: start handler at DOS boot)
-            e.w16(0x204A);                 // MOVEA.L A2, A0
-            e.w16(0x4EAE); e.w16(0xFF6A);  // JSR -$96(A6) (AddDosNode)
-        }
+        // AddBootNode(D0 = bootPri, D1 = 0, A0 = devNode, A1 = configDev)
+        // bootPri = 10 when bootable, -10 when non-bootable (mounts in Workbench below DH0: pri 0)
+        e.w16(bootable_ ? 0x700Au : 0x70F6u);  // MOVEQ #10 or #-10, D0
+        e.w16(0x7200);                         // MOVEQ #0, D1
+        e.w16(0x204A);                         // MOVEA.L A2, A0
+        e.w16(0x2247);                         // MOVEA.L D7, A1 (configDev)
+        e.w16(0x4EAE); e.w16(0xFFDC);          // JSR -$24(A6) (AddBootNode)
         e.w16(0x2C5F);                 // MOVEA.L (A7)+, A6
 
         const size_t skip_add_target = e.pos();
@@ -637,7 +629,7 @@ void SharedFolderDevice::fill_info_data(uint32_t info_addr, Bus& bus) const {
     const uint32_t vol_bptr = (base_addr_ + kVolumeNodeOffset) >> 2;
     write_be32_bus(bus, info_addr + 0x00u, 0u);          // id_NumSoftErrors
     write_be32_bus(bus, info_addr + 0x04u, 0u);          // id_UnitNumber
-    write_be32_bus(bus, info_addr + 0x08u, 82u);         // id_DiskState = ID_VALIDATED
+    write_be32_bus(bus, info_addr + 0x08u, read_only_ ? 80u : 82u); // ID_WRITE_PROTECTED / ID_VALIDATED
     write_be32_bus(bus, info_addr + 0x0Cu, 2097152u);    // id_NumBlocks (~1 GB)
     write_be32_bus(bus, info_addr + 0x10u, 524288u);     // id_NumBlocksUsed
     write_be32_bus(bus, info_addr + 0x14u, 512u);        // id_BytesPerBlock
@@ -867,6 +859,10 @@ void SharedFolderDevice::handle_packet(uint32_t pkt_addr, Bus& bus) {
                 set_res(kDosFalse, kErrObjectNotFound);
                 break;
             }
+            if (type != kActionFindInput && read_only_) {
+                set_res(kDosFalse, 214); // ERROR_DISK_WRITE_PROTECTED
+                break;
+            }
             auto of = std::make_unique<OpenFile>();
             of->host_path = target;
             if (type == kActionFindInput) {
@@ -964,6 +960,7 @@ void SharedFolderDevice::handle_packet(uint32_t pkt_addr, Bus& bus) {
 
     write_be32_bus(bus, pkt_addr + 0x0Cu, static_cast<uint32_t>(res1));
     write_be32_bus(bus, pkt_addr + 0x10u, static_cast<uint32_t>(res2));
+    bus.invalidate_dcache();
 }
 
 }  // namespace amiga

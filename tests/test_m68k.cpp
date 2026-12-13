@@ -42,6 +42,14 @@ public:
         write16(addr + 2, static_cast<uint16_t>(val & 0xFFFFu));
     }
 
+    void on_bus_access(uint32_t cycles) override {
+        bus_access_events++;
+        bus_access_cycles += cycles;
+    }
+
+    uint32_t bus_access_events = 0;
+    uint32_t bus_access_cycles = 0;
+
     void load_program(uint32_t addr, std::initializer_list<uint16_t> words) {
         uint32_t p = addr;
         for (uint16_t w : words) {
@@ -590,6 +598,411 @@ void test_68000_prefetch_and_cycles() {
     EXPECT_EQ(cpu.step(), 8u);
 }
 
+void test_clean_box_edge_cases() {
+    TestBus bus;
+    amiga::M68k cpu(bus);
+    cpu.set_cpu_model(amiga::M68k::CpuModel::M68000);
+
+    // 1. NEGX.B preserves Z flag when result is 0 and X=1 with 0xFF input.
+    bus.write16(0x1000, 0x4000);  // NEGX.B D0
+    cpu.set_d(0, 0x000000FFu);
+    cpu.set_sr(0x2000u | amiga::M68k::FLAG_X | amiga::M68k::FLAG_Z);
+    cpu.set_pc(0x1000);
+    cpu.step();
+    EXPECT_EQ(cpu.d(0) & 0xFFu, 0u);
+    EXPECT_EQ((cpu.sr() & amiga::M68k::FLAG_Z) != 0, true);
+
+    // 2. TRAPV triggers vector 7 only when V=1.
+    bus.write32(7u * 4u, 0x00004000u);
+    bus.write16(0x1002, 0x4E76);  // TRAPV
+    bus.write16(0x1004, 0x4E76);  // TRAPV
+    cpu.set_ssp(0x0000F000u);
+    cpu.set_sr(0x2000u);  // V=0
+    cpu.set_pc(0x1002);
+    EXPECT_EQ(cpu.step(), 4u);
+    EXPECT_EQ(cpu.pc(), 0x1004u);
+
+    cpu.set_sr(0x2000u | amiga::M68k::FLAG_V);  // V=1
+    EXPECT_EQ(cpu.step(), 34u);
+    EXPECT_EQ(cpu.pc(), 0x4000u);
+
+    // 3. DIVU.W overflow sets V=1, N=1, Z=0.
+    bus.write16(0x2000, 0x80FC);  // DIVU.W #2, D0
+    bus.write16(0x2002, 0x0002);
+    cpu.set_d(0, 0x00040000u);
+    cpu.set_sr(0x2000u | amiga::M68k::FLAG_Z);
+    cpu.set_pc(0x2000);
+    cpu.step();
+    EXPECT_EQ((cpu.sr() & amiga::M68k::FLAG_V) != 0, true);
+    EXPECT_EQ((cpu.sr() & amiga::M68k::FLAG_N) != 0, true);
+    EXPECT_EQ((cpu.sr() & amiga::M68k::FLAG_Z) == 0, true);
+}
+
+void test_hardware_exceptions_and_msp() {
+    // 1. 68000 Address Error on odd Word data read -> 7-word stack frame at vector 3.
+    {
+        TestBus bus;
+        amiga::M68k cpu(bus);
+        cpu.set_cpu_model(amiga::M68k::CpuModel::M68000);
+        bus.write32(3u * 4u, 0x00005000u);  // Address Error vector
+        bus.write16(0x1000, 0x3010);        // MOVE.W (A0), D0
+        cpu.set_ssp(0x00008000u);
+        cpu.set_a(0, 0x00003001u);          // odd address
+        cpu.set_sr(0x2000u);
+        cpu.set_pc(0x1000);
+        EXPECT_EQ(cpu.step(), 50u);
+        EXPECT_EQ(cpu.pc(), 0x5000u);
+        EXPECT_EQ(cpu.ssp(), 0x8000u - 14u);  // 7 words = 14 bytes
+        EXPECT_EQ(bus.read16(0x8000u - 10u), 0x3001u);  // fault_addr low
+        EXPECT_EQ(bus.read16(0x8000u - 14u), static_cast<uint16_t>((0x3010u & 0xFFE0u) | 0x001Du));
+        EXPECT_EQ(bus.read16(0x8000u - 8u), 0x3010u);        // IR
+    }
+
+    // 2. 68020 allows odd Word data read, but raises Address Error on odd PC.
+    {
+        TestBus bus;
+        amiga::M68k cpu(bus);
+        cpu.set_cpu_model(amiga::M68k::CpuModel::M68EC020);
+        bus.write32(3u * 4u, 0x00005200u);
+        bus.write16(0x1000, 0x3010);  // MOVE.W (A0), D0
+        bus.write16(0x3001, 0x1234);
+        cpu.set_ssp(0x00008000u);
+        cpu.set_a(0, 0x00003001u);
+        cpu.set_sr(0x2000u);
+        cpu.set_pc(0x1000);
+        cpu.step();
+        EXPECT_EQ(cpu.d(0) & 0xFFFFu, 0x1234u);
+        EXPECT_EQ(cpu.pc(), 0x1002u);
+
+        // Odd PC raises Address Error on 68020 too.
+        bus.write16(0x1002, 0x4ED0);  // JMP (A0) -> odd 0x3001
+        cpu.step();                   // JMP sets PC=0x3001
+        EXPECT_EQ(cpu.step(), 50u);   // next fetch hits Address Error
+        EXPECT_EQ(cpu.pc(), 0x5200u);
+    }
+
+    // 3. 68020/030 MSP/ISP stack separation + throwaway $1 frame on interrupt + RTE.
+    {
+        TestBus bus;
+        amiga::M68k cpu(bus);
+        cpu.set_cpu_model(amiga::M68k::CpuModel::M68030);
+        bus.write32(25u * 4u, 0x00006000u);  // Level 1 interrupt vector
+        bus.write16(0x6000, 0x4E73);         // RTE
+        bus.write16(0x2000, 0x4E71);         // NOP
+        cpu.set_isp(0x00009000u);
+        cpu.set_msp(0x0000A000u);
+        cpu.set_sr(0x3000u);  // S=1, M=1, IPL=0
+        EXPECT_EQ(cpu.a(7), 0x0000A000u);
+        cpu.set_pc(0x2000);
+
+        cpu.set_ipl(1);
+        EXPECT_EQ(cpu.step(), 44u);  // takes IPL1: format $0 on MSP, throwaway $1 on ISP
+        cpu.set_ipl(0);
+        EXPECT_EQ(cpu.pc(), 0x6000u);
+        EXPECT_EQ((cpu.sr() & amiga::M68k::FLAG_M) == 0, true);
+        EXPECT_EQ(cpu.a(7), 0x00009000u - 8u);   // ISP has throwaway $1 frame
+        EXPECT_EQ(cpu.msp(), 0x0000A000u - 8u);  // MSP has format $0 frame
+
+        EXPECT_EQ(cpu.step(), 18u);  // RTE pops $1 from ISP, switches to MSP, pops $0 (68030: 18 cyc)
+        EXPECT_EQ(cpu.pc(), 0x2000u);
+        EXPECT_EQ((cpu.sr() & amiga::M68k::FLAG_M) != 0, true);
+        EXPECT_EQ(cpu.a(7), 0x0000A000u);
+        EXPECT_EQ(cpu.isp(), 0x00009000u);
+    }
+
+    // 4. Bus Error format $A on 68020/030 + RTE unwinds 16 words.
+    {
+        TestBus bus;
+        amiga::M68k cpu(bus);
+        cpu.set_cpu_model(amiga::M68k::CpuModel::M68030);
+        bus.write32(2u * 4u, 0x00007000u);
+        bus.write16(0x7000, 0x4E73);  // RTE
+        cpu.set_ssp(0x0000B000u);
+        cpu.set_sr(0x2000u);
+        cpu.set_pc(0x2000);
+        cpu.raise_bus_error(0x12345678u, true, false);
+        EXPECT_EQ(cpu.pc(), 0x7000u);
+        EXPECT_EQ(cpu.ssp(), 0x0000B000u - 32u);  // 16 words = 32 bytes
+        cpu.step();  // RTE
+        EXPECT_EQ(cpu.ssp(), 0x0000B000u);
+    }
+
+    // 5. 68000 bus access sequence + exact JMP / LEA / DIVU early-overflow cycles.
+    {
+        TestBus bus;
+        amiga::M68k cpu(bus);
+        cpu.set_cpu_model(amiga::M68k::CpuModel::M68000);
+        bus.write16(0x1000, 0x22D0);  // MOVE.L (A0), (A1) -> 20 cycles, multiple bus accesses
+        bus.write16(0x1002, 0x4ED2);  // JMP (A2) -> 8 cycles
+        bus.write32(0x3000, 0x11223344u);
+        cpu.set_a(0, 0x3000u);
+        cpu.set_a(1, 0x4000u);
+        cpu.set_a(2, 0x1002u);
+        cpu.set_pc(0x1000u);
+
+        bus.bus_access_events = 0;
+        bus.bus_access_cycles = 0;
+        EXPECT_EQ(cpu.step(), 20u);
+        EXPECT_EQ(bus.read32(0x4000u), 0x11223344u);
+        EXPECT_EQ(bus.bus_access_events >= 3u, true);  // read (A0), write (A1), prefetch
+        EXPECT_EQ(cpu.step(), 8u);                     // JMP (A2)
+    }
+}
+
+void test_68020_030_missing_instructions() {
+    // 1. CMP2.W / CHK2.W
+    {
+        TestBus bus;
+        amiga::M68k cpu(bus);
+        cpu.set_cpu_model(amiga::M68k::CpuModel::M68030);
+        bus.write32(6u * 4u, 0x00007000u);  // CHK/CHK2 vector
+        bus.write16(0x3000, 10u);           // lower bound
+        bus.write16(0x3002, 20u);           // upper bound
+        bus.write16(0x1000, 0x02D0);        // CMP2.W (A0), D0 (ext: 0x0000)
+        bus.write16(0x1002, 0x0000);
+        bus.write16(0x1004, 0x02D0);        // CHK2.W (A0), D0 (ext: 0x0800)
+        bus.write16(0x1006, 0x0800);
+
+        cpu.set_ssp(0x00009000u);
+        cpu.set_sr(0x2000u);
+        cpu.set_a(0, 0x3000u);
+        cpu.set_d(0, 10u);                  // on lower bound -> Z=1, C=0
+        cpu.set_pc(0x1000u);
+        cpu.step();
+        EXPECT_EQ((cpu.sr() & amiga::M68k::FLAG_Z) != 0, true);
+        EXPECT_EQ((cpu.sr() & amiga::M68k::FLAG_C) == 0, true);
+
+        cpu.set_d(0, 25u);                  // out of bounds -> CHK2 traps vector 6
+        cpu.step();
+        EXPECT_EQ(cpu.pc(), 0x7000u);
+        EXPECT_EQ((cpu.sr() & amiga::M68k::FLAG_C) != 0, true);
+    }
+
+    // 2. CAS.L & CAS2.L
+    {
+        TestBus bus;
+        amiga::M68k cpu(bus);
+        cpu.set_cpu_model(amiga::M68k::CpuModel::M68030);
+        bus.write32(0x4000, 0x11112222u);
+        bus.write32(0x4004, 0x33334444u);
+        bus.write16(0x1000, 0x0ED0);        // CAS.L D0, D1, (A0) -> ext: Du=D1 (1<<6), Dc=D0 (0)
+        bus.write16(0x1002, 0x0040);
+        bus.write16(0x1004, 0x0EFC);        // CAS2.L D0:D2, D1:D3, (A0):(A1)
+        bus.write16(0x1006, 0x8000u | (1u << 6) | 0u);  // A0, Du1=D1, Dc1=D0
+        bus.write16(0x1008, 0x9000u | (3u << 6) | 2u);  // A1, Du2=D3, Dc2=D2
+
+        cpu.set_a(0, 0x4000u);
+        cpu.set_a(1, 0x4004u);
+        cpu.set_d(0, 0x11112222u);
+        cpu.set_d(1, 0xAAAABBBBu);
+        cpu.set_pc(0x1000u);
+        cpu.step();  // CAS.L succeeds -> [0x4000] = 0xAAAABBBB, Z=1
+        EXPECT_EQ(bus.read32(0x4000), 0xAAAABBBBu);
+        EXPECT_EQ((cpu.sr() & amiga::M68k::FLAG_Z) != 0, true);
+
+        cpu.set_d(0, 0xAAAABBBBu);
+        cpu.set_d(1, 0x55556666u);
+        cpu.set_d(2, 0x33334444u);
+        cpu.set_d(3, 0x77778888u);
+        cpu.step();  // CAS2.L succeeds -> updates both locations
+        EXPECT_EQ(bus.read32(0x4000), 0x55556666u);
+        EXPECT_EQ(bus.read32(0x4004), 0x77778888u);
+    }
+
+    // 3. PACK & UNPK + BKPT
+    {
+        TestBus bus;
+        amiga::M68k cpu(bus);
+        cpu.set_cpu_model(amiga::M68k::CpuModel::M68030);
+        bus.write32(4u * 4u, 0x00007200u);  // Illegal Instruction vector
+        bus.write16(0x1000, 0x8340);        // PACK D0, D1, #0
+        bus.write16(0x1002, 0x0000);
+        bus.write16(0x1004, 0x8581);        // UNPK D1, D2, #$3030
+        bus.write16(0x1006, 0x3030);
+        bus.write16(0x1008, 0x4848);        // BKPT #0
+
+        cpu.set_ssp(0x00009000u);
+        cpu.set_sr(0x2000u);
+        cpu.set_d(0, 0x3437u);              // ASCII "47"
+        cpu.set_pc(0x1000u);
+        cpu.step();  // PACK -> 0x47
+        EXPECT_EQ(cpu.d(1) & 0xFFu, 0x47u);
+        cpu.step();  // UNPK + $3030 -> 0x3437
+        EXPECT_EQ(cpu.d(2) & 0xFFFFu, 0x3437u);
+        cpu.step();  // BKPT #0 -> Illegal Instruction vector 4
+        EXPECT_EQ(cpu.pc(), 0x7200u);
+    }
+
+    // 4. CALLM & RTM (68020 only; illegal on 68030)
+    {
+        TestBus bus;
+        amiga::M68k cpu(bus);
+        cpu.set_cpu_model(amiga::M68k::CpuModel::M68EC020);
+        bus.write32(0x5000, 0x00000000u);   // module descriptor opt (type 0)
+        bus.write32(0x5004, 0x00006000u);   // entry point
+        bus.write32(0x5008, 0xCAFE0000u);   // module data ptr
+        bus.write16(0x1000, 0x06D0);        // CALLM #4, (A0)
+        bus.write16(0x1002, 0x0004);
+        bus.write16(0x6000, 0x06C8);        // RTM A0
+
+        cpu.set_ssp(0x00009000u);
+        cpu.set_sr(0x2000u);
+        cpu.set_a(0, 0x5000u);
+        cpu.set_pc(0x1000u);
+        cpu.step();  // CALLM jumps to 0x6000
+        EXPECT_EQ(cpu.pc(), 0x6000u);
+        cpu.step();  // RTM returns to 0x1004 and cleans 4 arg bytes
+        EXPECT_EQ(cpu.pc(), 0x1004u);
+        EXPECT_EQ(cpu.ssp(), 0x00009004u);
+
+        // Verify RTM raises Illegal Instruction on 68030
+        cpu.set_cpu_model(amiga::M68k::CpuModel::M68030);
+        bus.write32(4u * 4u, 0x00007400u);
+        cpu.set_pc(0x6000u);
+        cpu.step();
+        EXPECT_EQ(cpu.pc(), 0x7400u);
+    }
+}
+
+void test_fpu_68882_80bit_precision() {
+    TestBus bus;
+    amiga::M68k cpu(bus);
+    cpu.set_cpu_model(amiga::M68k::CpuModel::M68030);
+    bus.write32(0x000000, 0x00008000);
+    bus.write32(0x000004, 0x00001000);
+    cpu.reset();
+
+    // 1. 80-bit extended precision: (1.0 + 2^-63) - 1.0 == 2^-63 (would underflow to 0 in 64-bit double)
+    // $2000: 1.0 + 2^-63 -> hi=0x3FFF0000, mant=0x80000000_00000001
+    bus.write32(0x2000, 0x3FFF0000u);
+    bus.write32(0x2004, 0x80000000u);
+    bus.write32(0x2008, 0x00000001u);
+    // $2010: 1.0 -> hi=0x3FFF0000, mant=0x80000000_00000000
+    bus.write32(0x2010, 0x3FFF0000u);
+    bus.write32(0x2014, 0x80000000u);
+    bus.write32(0x2018, 0x00000000u);
+    // $2020: 2.0 -> hi=0x40000000, mant=0x80000000_00000000
+    bus.write32(0x2020, 0x40000000u);
+    bus.write32(0x2024, 0x80000000u);
+    bus.write32(0x2028, 0x00000000u);
+    // $2030: 1.5 -> hi=0x3FFF0000, mant=0xC0000000_00000000
+    bus.write32(0x2030, 0x3FFF0000u);
+    bus.write32(0x2034, 0xC0000000u);
+    bus.write32(0x2038, 0x00000000u);
+
+    uint32_t pc = 0x1000;
+    auto emit16 = [&](uint16_t w) { bus.write16(pc, w); pc += 2; };
+    emit16(0xF238); emit16(0x4800); emit16(0x2000);  // FMOVE.X ($2000).W, FP0
+    emit16(0xF238); emit16(0x4880); emit16(0x2010);  // FMOVE.X ($2010).W, FP1
+    emit16(0xF200); emit16(0x0428);                  // FSUB.X FP1, FP0
+    emit16(0xF238); emit16(0x6800); emit16(0x2200);  // FMOVE.X FP0, ($2200).W
+
+    // 2. FSQRT.X of 2.0 -> 64-bit significand 0xB504F333F9DE6484 (beyond 53-bit double)
+    emit16(0xF238); emit16(0x4800); emit16(0x2020);  // FMOVE.X ($2020).W, FP0
+    emit16(0xF200); emit16(0x0104);                  // FSQRT.X FP0, FP2
+    emit16(0xF238); emit16(0x6900); emit16(0x2210);  // FMOVE.X FP2, ($2210).W
+
+    // 3. FMOVECR #pi, FP0 -> exact 80-bit pi
+    emit16(0xF200); emit16(0x5C00);                  // FMOVECR #$00, FP0
+    emit16(0xF238); emit16(0x6800); emit16(0x2220);  // FMOVE.X FP0, ($2220).W
+
+    // 4. FPCR rounding modes: 1.5 with RZ (0x10) -> 1, with RP (0x30) -> 2
+    emit16(0xF238); emit16(0x4800); emit16(0x2030);  // FMOVE.X ($2030).W, FP0
+    emit16(0xF200); emit16(0x9000);                  // FMOVE.L D0, FPCR
+    emit16(0xF200); emit16(0x6000);                  // FMOVE.L FP0, D0
+
+    for (int i = 0; i < 10; ++i) cpu.step();
+
+    EXPECT_EQ(bus.read32(0x2200), 0x3FC00000u);
+    EXPECT_EQ(bus.read32(0x2204), 0x80000000u);
+    EXPECT_EQ(bus.read32(0x2208), 0x00000000u);
+
+    EXPECT_EQ(bus.read32(0x2210), 0x3FFF0000u);
+    EXPECT_EQ(bus.read32(0x2214), 0xB504F333u);
+    EXPECT_EQ(bus.read32(0x2218), 0xF9DE6484u);
+
+    EXPECT_EQ(bus.read32(0x2220), 0x40000000u);
+    EXPECT_EQ(bus.read32(0x2224), 0xC90FDAA2u);
+    EXPECT_EQ(bus.read32(0x2228), 0x2168C235u);
+
+    const uint32_t save_pc = cpu.pc();
+    cpu.set_d(0, 0x00000010u);  // RZ
+    cpu.step();
+    cpu.step();
+    EXPECT_EQ(cpu.d(0), 1u);
+
+    cpu.set_pc(save_pc);
+    cpu.set_d(0, 0x00000030u);  // RP
+    cpu.step();
+    cpu.step();
+    EXPECT_EQ(cpu.d(0), 2u);
+}
+
+void test_mmu_030_movec_and_bus_error() {
+    TestBus bus;
+    amiga::M68k cpu(bus);
+    cpu.set_cpu_model(amiga::M68k::CpuModel::M68030);
+    bus.write32(0x000000, 0x00008000);
+    bus.write32(0x000004, 0x00001000);
+    bus.write32(0x000008, 0x00007000);  // Vector 2: Bus Error handler
+    cpu.reset();
+
+    // 1. Test MOVEC for 68030/040 MMU control registers 0x003..0x007 and 0x805..0x807
+    const uint16_t ctrls[] = {0x003, 0x004, 0x005, 0x006, 0x007, 0x805, 0x806, 0x807};
+    for (size_t i = 0; i < sizeof(ctrls) / sizeof(ctrls[0]); ++i) {
+        const uint16_t c = ctrls[i];
+        const uint32_t val = (c == 0x805) ? 0x0000A51Cu : (0x12340000u + c);
+        cpu.set_pc(0x1000);
+        cpu.set_d(0, val);
+        cpu.set_d(1, 0);
+        bus.write16(0x1000, 0x4E7Bu); bus.write16(0x1002, c);
+        bus.write16(0x1004, 0x4E7Au); bus.write16(0x1006, static_cast<uint16_t>(0x1000u | c));
+        cpu.step();
+        cpu.step();
+        EXPECT_EQ(cpu.d(1), val);
+    }
+
+    // 2. Setup 1-level 68030 page table at $3000 (IS=12, TIA=8, 4 KB pages)
+    // Entry 5 ($5xxx): valid writable -> $9xxx
+    // Entry 6 ($6xxx): valid write-protected -> $6xxx (WP=0x04)
+    // Entry 7 ($7xxx): invalid descriptor (DT=0)
+    for (uint32_t i = 0; i < 16; ++i) {
+        bus.write32(0x3000 + i * 4u, (i << 12) | 0x01u);
+    }
+    bus.write32(0x3000 + 5u * 4u, 0x00009001u);
+    bus.write32(0x3000 + 6u * 4u, 0x00006005u);
+    bus.write32(0x3000 + 7u * 4u, 0x00000000u);
+
+    bus.write32(0x2100, 0x80000002u);
+    bus.write32(0x2104, 0x00003000u);
+    bus.write32(0x2108, 0x80CC8000u);  // TC: E=1, PS=12, IS=12, TIA=8
+
+    cpu.set_pc(0x1200);
+    bus.write16(0x1200, 0xF038); bus.write16(0x1202, 0x4C00); bus.write16(0x1204, 0x2100);  // PMOVE CRP
+    bus.write16(0x1206, 0xF038); bus.write16(0x1208, 0x4000); bus.write16(0x120A, 0x2108);  // PMOVE TC
+    cpu.step();
+    cpu.step();
+
+    // 2a. Valid write to $5120 -> translates to $9120 and sets U|M bits (0x18) in descriptor 5
+    cpu.set_d(0, 0x11223344u);
+    bus.write16(0x120C, 0x21C0); bus.write16(0x120E, 0x5120);  // MOVE.L D0, ($5120).W
+    cpu.step();
+    EXPECT_EQ(bus.read32(0x9120), 0x11223344u);
+    EXPECT_EQ((bus.read32(0x3000 + 5u * 4u) & 0x18u), 0x18u);
+
+    // 2b. Write to write-protected page $6020 -> raises Bus Error (vector 2 -> PC=$7000)
+    bus.write16(0x1210, 0x21C0); bus.write16(0x1212, 0x6020);  // MOVE.L D0, ($6020).W
+    cpu.step();
+    EXPECT_EQ(cpu.pc(), 0x7000u);
+
+    // 2c. Read from invalid page $7020 -> raises Bus Error (vector 2 -> PC=$7000)
+    cpu.set_sr(0x2700u);
+    cpu.set_pc(0x1220);
+    bus.write16(0x1220, 0x2238); bus.write16(0x1222, 0x7020);  // MOVE.L ($7020).W, D1
+    cpu.step();
+    EXPECT_EQ(cpu.pc(), 0x7000u);
+}
+
 }  // namespace
 
 int main() {
@@ -605,7 +1018,12 @@ int main() {
     test_dcache_030();
     test_mmu_030();
     test_fpu_68882();
+    test_fpu_68882_80bit_precision();
+    test_mmu_030_movec_and_bus_error();
     test_68000_prefetch_and_cycles();
+    test_clean_box_edge_cases();
+    test_hardware_exceptions_and_msp();
+    test_68020_030_missing_instructions();
 
     if (g_failures == 0) {
         std::printf("All m68k tests passed.\n");

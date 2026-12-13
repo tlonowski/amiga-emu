@@ -395,19 +395,25 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
         icon.contentTintColor = tintColor
         icon.translatesAutoresizingMaskIntoConstraints = false
 
+        let lowerName = node.name.lowercased()
+        let isWhdSystemPkg = node.isWHDLoad && (
+            lowerName.hasPrefix("whdload_usr") ||
+            lowerName.hasPrefix("skick") ||
+            lowerName.hasPrefix("installer")
+        )
         let labelText: String
         if let autoDisks = autoDisks {
             labelText = "\(node.name) (\(autoDisks.count) ADF)"
         } else if node.isSnapshot {
             labelText = "\(node.name).arf"
         } else if node.isWHDLoad {
-            labelText = "\(node.name).lha"
+            labelText = isWhdSystemPkg ? "\(node.name).lha [sys]" : "\(node.name).lha"
         } else {
             labelText = node.name
         }
         let title = NSTextField(labelWithString: labelText)
         title.font = .systemFont(ofSize: 12, weight: node.isFolder ? .medium : .regular)
-        title.textColor = node.isFolder ? MonokaiTheme.text : MonokaiTheme.text
+        title.textColor = isWhdSystemPkg ? MonokaiTheme.text.withAlphaComponent(0.55) : MonokaiTheme.text
         title.lineBreakMode = .byTruncatingTail
         title.translatesAutoresizingMaskIntoConstraints = false
 

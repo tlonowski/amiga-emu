@@ -1,11 +1,19 @@
 # Ami the Emu — TODO
 
 ## Do zrobienia (priorytetowo)
+- [x] **Testy wektorowe CPU (*clean box* / *SingleStepTests* 68000):** podpięcie zewnętrznego zestawu testów referencyjnych weryfikującego wszystkie instrukcje, flagi `CCR`/`SR`, pamięć i dokładną liczbę cykli względem sprzętowego krzemu.
+- [x] **Wyjątki sprzętowe CPU (`Address Error` wektor 3 i `Bus Error` wektor 2):** obsługa nieparzystych dostępów `Word`/`Long` na 68000 i nieparzystego `PC` (68000–68030), pełne ramki błędów szyny (7-słowna dla 68000 oraz formaty `$A`/`$B` dla 68020/030 w `RTE`), a także rozdzielenie stosów `MSP`/`ISP` (bit `M` w `SR`).
+- [x] **Sekwencja cykli szyny CPU i dokładne czasy instrukcji (68000):** rozbicie wykonania instrukcji z atomowego kroku na sekwencję 4-taktowych dostępów szyny oraz precyzyjne taktowanie zależne od danych (`MULU`/`MULS`, `DIVU`/`DIVS`, długie przesunięcia `LSL`/`ASR`, `MOVEM`).
+- [x] **Brakujące instrukcje `68020` / `68030`:** implementacja `CHK2` / `CMP2`, `CAS` / `CAS2`, `PACK` / `UNPK`, `BKPT` oraz `CALLM` / `RTM` (68020).
+- [x] **Pełna precyzja FPU `68882` (80-bit) i stany `68030 MMU`:** przejście z 64-bitowego `double` na natywny format *80-bit extended precision*, uzupełnienie rejestrów kontrolnych `MOVEC` (`0x003`–`0x007`, `0x805`–`0x807`) oraz generowanie sprzętowego `Bus Error` przy błędach translacji MMU.
 - [ ] **Sieć z pudełka (`bsdsocket.library`):** wbudowana emulacja `bsdsocket.library` przekierowująca wywołania TCP/IP Amigi bezpośrednio na stos sieciowy macOS/iOS (Aminet, FTP, BBS-y, przeglądarki bez ręcznej konfiguracji Miami/Roadshow).
 - [ ] **Automatyczne profile i konfiguracja per gra (macOS):** zapamiętywanie modelu (A500/A600/A1200/A4000), konfiguracji RAM i trybu wejścia pod konkretną grę/dyskietkę (na wzór `GameProfilesManager` z iOS) oraz opcjonalne auto-rozpoznawanie wymagań.
-- [ ] **Obsługa paczek WHDLoad (`.lha`):** bezpośrednie uruchamianie gier z archiwów `.lha` bez ręcznego konfigurowania Workbencha i żonglowania dyskietkami, z zachowaniem zapisów stanu/high-score'ów.
+- [x] **Obsługa paczek WHDLoad (`.lha`):** bezpośrednie uruchamianie gier z archiwów `.lha` bez ręcznego konfigurowania Workbencha i żonglowania dyskietkami, z zachowaniem zapisów stanu/high-score'ów.
 - [ ] **Płynne przechwytywanie myszy (*Seamless Mouse* / *Mouse Grab*):** automatyczne lub jednoprzyciskowe przechodzenie kursora w Workbenchu oraz pewne przechwytywanie ruchu relatywnego w grach na macOS (również na wielu monitorach i w trybie pełnoekranowym).
 - [ ] **A4000 (`68030`) zapis na `.hdf` (`C:Copy`) i pełna zgodność z `KS 3.X`:** zdiagnozować przerywanie zapisu większych plików przez `C:Copy` na A4000 (podczas gdy na A1200 działa poprawnie) oraz dopracować obsługę systemów opartych o `KS 3.X`.
+- [x] **Karta RTG (`UAEGFX` / `Picasso96` Zorro III/II z akceleracją 2D):** wirtualna karta graficzna Zorro III dla A4000 (8 MB VRAM) i Zorro II dla A1200 (1,5 MB VRAM) ze sprzętową akceleracją 2D (`FillRect`, `BlitRect`, `InvertRect`, `BlitTemplate`, `BlitPattern`, `DrawLine`), kursorem sprzętowym i dynamicznym skalowaniem w `MetalView`.
+- [ ] **Sprzętowa emulacja karty `Picasso II` / `Picasso IV` (`Cirrus Logic GD542x` / `GD5446`):** emulacja fizycznych rejestrów VGA/Cirrus na magistrali Zorro II/III, dzięki czemu AmigaOS/Picasso96 będzie korzystać z fabrycznych sterowników `PicassoII.card` / `PicassoIV.card` z pudełka (oraz dokończenie pełnej kompatybilności `AmiRTG` z `Picasso96Mode`/`ScreenMode` na później).
+- [ ] **Obsługa trapów `UAEgfx` (`$00F0FF60`) dla paczek typu AmiKit / AmigaOS 3.9:** implementacja interfejsu trapów UAE RTG w `RtgDevice`, aby oryginalny `uaegfx.card` (oraz gotowe obrazy `.hdf` jak `AmiKit`) działały z pudełka bez własnego `.card`.
 
 ## Zgodność sprzętowa A500 / OCS
 - [x] **Emulacja *cycle-exact* magistrali i DMA:** podział wykonania instrukcji na cykle szyny oraz spowalnianie 68000 przez kradzież cykli DMA (bitplany, Copper, Blitter, Audio, Disk) — kluczowe dla wymagających dem scenowych i trików z wiązką w połowie linii.
