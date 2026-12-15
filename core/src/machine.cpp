@@ -24,7 +24,15 @@ Amiga500::Amiga500()
     bus_.set_cd_folder(&cd_folder_);
     bus_.set_gayle_ide(&gayle_ide_);
     bus_.set_pcmcia_nic(&pcmcia_nic_);
+    bus_.set_a2065(&a2065_);
     bus_.set_cpu(&cpu_);
+    bus_.set_bus_access_callback([this](uint32_t access_cpu_cycles) {
+        if (!step_in_progress_) return;
+        step_interleaved_cpu_cycles_ += access_cpu_cycles;
+        const uint32_t wait = bus_.take_wait_cycles();
+        const uint32_t scaled = scale_cpu_cycles(access_cpu_cycles);
+        step_total_bus_cycles_ += advance_chipset_cycles(scaled + wait);
+    });
     sync_rtg_routing();
 }
 
@@ -80,6 +88,7 @@ void Amiga500::set_model(AmigaModel model) {
     bus_.set_model(model);
     custom_.set_ecs(model == AmigaModel::A600 || model == AmigaModel::A1200 || model == AmigaModel::A4000);
     custom_.set_aga(model == AmigaModel::A1200 || model == AmigaModel::A4000);
+    custom_.set_floppy_sound_right_side(model != AmigaModel::A4000);
     if (model == AmigaModel::A4000) {
         cpu_.set_cpu_model(M68k::CpuModel::M68030);
         rtg_enabled_ = true;
@@ -131,15 +140,47 @@ void Amiga500::set_floppy_enabled(size_t unit, bool enabled) {
     }
 }
 
+void Amiga500::set_native_ide_enabled(bool enabled) {
+    if (native_ide_enabled_ == enabled) return;
+    native_ide_enabled_ = enabled;
+    const auto saved_paths = hdf_paths_;
+    clear_hdfs();
+    for (const auto& p : saved_paths) {
+        add_hdf(p);
+    }
+}
+
 void Amiga500::clear_hdfs() {
     hd_.clear_units();
+    gayle_ide_.detach();
+    hdf_paths_.clear();
 }
 
 size_t Amiga500::add_hdf(const std::string& path) {
-    return hd_.add_hdf(path);
+    const bool use_ide = native_ide_enabled_ &&
+        (model_ == AmigaModel::A600 || model_ == AmigaModel::A1200 || model_ == AmigaModel::A4000);
+    if (use_ide && !gayle_ide_.attached()) {
+        if (gayle_ide_.attach_hdf(path)) {
+            hdf_paths_.push_back(path);
+            return 0u;
+        }
+        return static_cast<size_t>(-1);
+    }
+    const size_t idx = hd_.add_hdf(path);
+    if (idx != static_cast<size_t>(-1)) {
+        hdf_paths_.push_back(path);
+    }
+    return idx;
 }
 
 void Amiga500::remove_hdf(size_t index) {
+    if (index < hdf_paths_.size()) {
+        hdf_paths_.erase(hdf_paths_.begin() + static_cast<std::ptrdiff_t>(index));
+    }
+    if (native_ide_enabled_ && index == 0u && gayle_ide_.attached()) {
+        gayle_ide_.detach();
+        return;
+    }
     hd_.remove_hdf(index);
 }
 
@@ -377,35 +418,23 @@ void Amiga500::set_mouse_buttons(bool left, bool right) {
     custom_.set_mouse_right(right || (mouse_right_hold_ > 0));
 }
 
-uint32_t Amiga500::step_instruction() {
-    uint8_t button_bits = 0xC1u;
-    if (mouse_left_ || joy0_fire_) button_bits &= static_cast<uint8_t>(~0x40u);  // /FIR0
-    if (joy_fire_) button_bits &= static_cast<uint8_t>(~0x80u);                  // /FIR1
-    auto update_floppies = [&]() {
-        const uint8_t prb = cia_b_.port_b();
-        uint8_t status = 0x3Cu;
-        for (auto& f : floppies_) {
-            f.write_cia_b_prb(prb);
-            status &= f.cia_a_status_bits();
-        }
-        cia_a_.set_pra_input_mask(static_cast<uint8_t>(button_bits | status));
-    };
-
-    update_floppies();
-    const uint32_t cpu_cycles = cpu_.step();
-    uint32_t cycles = cpu_cycles;
+uint32_t Amiga500::scale_cpu_cycles(uint32_t cpu_cycles) {
+    if (cpu_cycles == 0u) return 0u;
     if (model_ == AmigaModel::A1200) {
         const uint32_t tot = cpu_cycles + cpu_cycle_rem_;
-        cycles = tot / 2u;
         cpu_cycle_rem_ = tot % 2u;
-        if (cycles == 0u) cycles = 1u;
-    } else if (model_ == AmigaModel::A4000) {
-        const uint32_t tot = cpu_cycles + cpu_cycle_rem_;
-        cycles = tot / 3u;
-        cpu_cycle_rem_ = tot % 3u;
-        if (cycles == 0u) cycles = 1u;
+        return tot / 2u;
     }
-    update_floppies();
+    if (model_ == AmigaModel::A4000) {
+        const uint32_t tot = cpu_cycles + cpu_cycle_rem_;
+        cpu_cycle_rem_ = tot % 3u;
+        return tot / 3u;
+    }
+    return cpu_cycles;
+}
+
+uint32_t Amiga500::advance_chipset_cycles(uint32_t cycles) {
+    if (cycles == 0u) return 0u;
 
     if (key_cooldown_cycles_ > cycles) {
         key_cooldown_cycles_ -= cycles;
@@ -423,16 +452,20 @@ uint32_t Amiga500::step_instruction() {
     e_clock_rem_ += cycles;
     const uint32_t e_clocks = e_clock_rem_ / 10u;
     e_clock_rem_ %= 10u;
+    bus_.set_e_clock_phase(e_clock_rem_);
     if (e_clocks > 0) {
         cia_a_.tick_e_clocks(e_clocks);
         cia_b_.tick_e_clocks(e_clocks);
+    }
+    for (auto& f : floppies_) {
+        f.tick_cycles(cycles);
     }
 
     const uint16_t prev_vpos = custom_.vpos();
     custom_.set_led_filter((cia_a_.port_a() & 0x02u) == 0);
     bool disk_index = false;
     const bool frame_done = custom_.tick_cpu_cycles(
-        cycles, cia_a_.irq_active() || bus_.gayle_irq_active() || picasso_.irq_active(),
+        cycles, cia_a_.irq_active() || bus_.gayle_irq_active() || picasso_.irq_active() || a2065_.irq_pending(),
         cia_b_.irq_active(), disk_index);
     if (frame_done) {
         picasso_.on_vblank();
@@ -449,6 +482,7 @@ uint32_t Amiga500::step_instruction() {
         shared_folder_.tick_frame();
         whd_folder_.tick_frame();
         cd_folder_.tick_frame();
+        a2065_.poll();
         if (mouse_left_hold_ > 0) {
             --mouse_left_hold_;
             if (mouse_left_hold_ == 0 && !mouse_left_physical_) {
@@ -462,9 +496,44 @@ uint32_t Amiga500::step_instruction() {
             }
         }
     }
+    return cycles;
+}
+
+uint32_t Amiga500::step_instruction() {
+    uint8_t button_bits = 0xC1u;
+    if (mouse_left_ || joy0_fire_) button_bits &= static_cast<uint8_t>(~0x40u);  // /FIR0
+    if (joy_fire_) button_bits &= static_cast<uint8_t>(~0x80u);                  // /FIR1
+    auto update_floppies = [&]() {
+        const uint8_t prb = cia_b_.port_b();
+        uint8_t status = 0x3Cu;
+        for (auto& f : floppies_) {
+            f.write_cia_b_prb(prb);
+            status &= f.cia_a_status_bits();
+        }
+        cia_a_.set_pra_input_mask(static_cast<uint8_t>(button_bits | status));
+    };
+
+    update_floppies();
+    (void)bus_.take_wait_cycles();
+    step_interleaved_cpu_cycles_ = 0;
+    step_total_bus_cycles_ = 0;
+    step_in_progress_ = true;
+    const uint32_t cpu_cycles = cpu_.step();
+    step_in_progress_ = false;
+    update_floppies();
+
+    const uint32_t rem_cpu = (cpu_cycles > step_interleaved_cpu_cycles_)
+                                 ? (cpu_cycles - step_interleaved_cpu_cycles_)
+                                 : 0u;
+    const uint32_t wait = bus_.take_wait_cycles();
+    uint32_t tail_bus = scale_cpu_cycles(rem_cpu) + wait;
+    if (step_total_bus_cycles_ + tail_bus == 0u) {
+        tail_bus = 1u;
+    }
+    step_total_bus_cycles_ += advance_chipset_cycles(tail_bus);
 
     cpu_.set_ipl(custom_.current_ipl());
-    return cycles;
+    return step_total_bus_cycles_;
 }
 
 void Amiga500::step_frame() {

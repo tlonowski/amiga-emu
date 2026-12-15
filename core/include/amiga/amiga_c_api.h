@@ -30,6 +30,8 @@ void amiga_clear_hdfs(AmigaMachine* machine);
 int amiga_add_hdf_path(AmigaMachine* machine, const char* path);
 int amiga_attach_gayle_ide_path(AmigaMachine* machine, const char* path);
 void amiga_detach_gayle_ide(AmigaMachine* machine);
+void amiga_set_native_ide_enabled(AmigaMachine* machine, int enabled);
+int amiga_native_ide_enabled(const AmigaMachine* machine);
 void amiga_set_shared_folder_path(AmigaMachine* machine, const char* path, const char* volume_name);
 void amiga_set_shared_folder_bootable(AmigaMachine* machine, const char* path, const char* volume_name, int bootable);
 const char* amiga_get_shared_folder_path(const AmigaMachine* machine);
@@ -106,6 +108,8 @@ int amiga_identify_kickstart_path(const char* path, AmigaKickstartInfo* out_info
 int amiga_export_plain_kickstart(const char* src_path, const char* dst_path);
 void amiga_set_pcmcia_nic_inserted(AmigaMachine* machine, int inserted);
 int amiga_get_pcmcia_nic_inserted(const AmigaMachine* machine);
+void amiga_set_a2065_inserted(AmigaMachine* machine, int inserted);
+int amiga_get_a2065_inserted(const AmigaMachine* machine);
 
 #ifdef __cplusplus
 }

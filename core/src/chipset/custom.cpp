@@ -30,6 +30,9 @@ void CustomChips::reset() {
   intena_ = 0x0000;
   intreq_ = 0x0000;
   adkcon_ = 0x0000;
+  clxdat_ = 0x0000;
+  clxcon_ = 0x0000;
+  clxcon2_ = 0x0000;
   vpos_ = 0;
   hpos_ = 0;
   line_cycle_acc_ = 0;
@@ -242,6 +245,11 @@ uint16_t CustomChips::read16(uint16_t reg_offset) {
                                  mouse_x_); // JOY0DAT
   case 0x00C:
     return joy1dat_; // JOY1DAT
+  case 0x00E: {
+    const uint16_t res = clxdat_;
+    clxdat_ = 0x0000u; // CLXDAT clears on read
+    return res;
+  }
   case 0x010:
     return adkcon_; // ADKCONR
   case 0x016: {
@@ -596,6 +604,9 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
   case 0x096:
     dmacon_ = apply_set_clr(dmacon_, val);
     break;
+  case 0x098:
+    clxcon_ = val;
+    break;
   case 0x09A:
     intena_ = apply_set_clr(intena_, val);
     break;
@@ -607,6 +618,9 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
     break;
   case 0x09E:
     adkcon_ = apply_set_clr(adkcon_, val);
+    break;
+  case 0x10E:
+    clxcon2_ = val;
     break;
   case 0x100:
     bplcon0_ = val;
@@ -928,11 +942,14 @@ void CustomChips::tick_blitter(uint32_t cpu_cycles) {
     return;
   }
 
+  const uint32_t step_cost = ((dmacon_ & 0x0400u) != 0u)
+                                 ? std::max<uint32_t>(2u, blt_cycles_per_step_ / 2u)
+                                 : blt_cycles_per_step_;
   blt_cycle_acc_ += cpu_cycles;
-  while (blt_active_ && blt_cycle_acc_ >= blt_cycles_per_step_) {
-    blt_cycle_acc_ -= blt_cycles_per_step_;
-    if (blt_busy_cycles_ > blt_cycles_per_step_) {
-      blt_busy_cycles_ -= blt_cycles_per_step_;
+  while (blt_active_ && blt_cycle_acc_ >= step_cost) {
+    blt_cycle_acc_ -= step_cost;
+    if (blt_busy_cycles_ > step_cost) {
+      blt_busy_cycles_ -= step_cost;
     } else {
       blt_busy_cycles_ = 1u;
     }
@@ -1650,11 +1667,15 @@ void CustomChips::render_scanline(uint16_t line) {
       return pf2p <= p;
     };
 
-    auto draw_spr_px = [&](int32_t p35, uint32_t px, int pair) {
+    std::array<uint8_t, FB_WIDTH> spr_pair_mask{};
+    auto draw_spr_px = [&](int32_t p35, uint32_t px, int pair, bool col_en) {
       if (!dst)
         return;
       for (int32_t s35 = p35; s35 < p35 + spr_unit35; ++s35) {
         const int32_t px_x = s35 >> 1;
+        if (col_en && px_x >= clip_x0 && px_x < clip_x1) {
+          spr_pair_mask[static_cast<size_t>(px_x)] |= static_cast<uint8_t>(1u << pair);
+        }
         if ((s35 & 1) == 0 && (s35 + 1) < (p35 + spr_unit35)) {
           if (px_x >= clip_x0 && px_x < clip_x1 &&
               !pf_covers_sprite(px_x, pair)) {
@@ -1692,13 +1713,14 @@ void CustomChips::render_scanline(uint16_t line) {
             continue;
           const uint32_t px = spr_color_px(s0, c, true);
           const int32_t p35 = base35 + (spr_width - 1 - bit) * spr_unit35;
-          draw_spr_px(p35, px, pair);
+          draw_spr_px(p35, px, pair, true);
         }
       } else {
         for (int k = 1; k >= 0; --k) {
           const unsigned s = s0 + static_cast<unsigned>(k);
           if (!spr_vis[s])
             continue;
+          const bool col_en = ((s & 1u) == 0u) || ((clxcon_ & (1u << (12u + pair))) != 0u);
           const int32_t base35 = (static_cast<int32_t>(sprites_[s].hstart) -
                                   static_cast<int32_t>(VISIBLE_HSTART)) *
                                      4 +
@@ -1712,8 +1734,40 @@ void CustomChips::render_scanline(uint16_t line) {
               continue;
             const uint32_t px = spr_color_px(s, c, false);
             const int32_t p35 = base35 + (spr_width - 1 - bit) * spr_unit35;
-            draw_spr_px(p35, px, pair);
+            draw_spr_px(p35, px, pair, col_en);
           }
+        }
+      }
+    }
+
+    // Hardware pixel-by-pixel collision detection (CLXDAT / CLXCON / CLXCON2)
+    const uint8_t en_bp = static_cast<uint8_t>(((clxcon_ >> 6) & 0x3Fu) | (aga_enabled_ ? (clxcon2_ & 0xC0u) : 0u));
+    const uint8_t mv_bp = static_cast<uint8_t>((clxcon_ & 0x3Fu) | (aga_enabled_ ? ((clxcon2_ & 0x03u) << 6) : 0u));
+    const uint8_t en_pf1 = static_cast<uint8_t>(en_bp & 0x55u);
+    const uint8_t en_pf2 = static_cast<uint8_t>(en_bp & 0xAAu);
+    if (en_bp != 0u || spr_vis[0] || spr_vis[1] || spr_vis[2] || spr_vis[3] ||
+        spr_vis[4] || spr_vis[5] || spr_vis[6] || spr_vis[7]) {
+      for (int32_t x = clip_x0; x < clip_x1; ++x) {
+        const uint8_t raw = line_idx[static_cast<size_t>(x)];
+        const bool pf1_hit = (en_pf1 != 0u) && ((raw & en_pf1) == (mv_bp & en_pf1));
+        const bool pf2_hit = (en_pf2 != 0u) && ((raw & en_pf2) == (mv_bp & en_pf2));
+        if (pf1_hit && pf2_hit) {
+          clxdat_ |= 0x0001u;
+        }
+        const uint8_t spm = spr_pair_mask[static_cast<size_t>(x)];
+        if (spm != 0u) {
+          for (int p = 0; p < 4; ++p) {
+            if ((spm & (1u << p)) != 0u) {
+              if (pf1_hit) clxdat_ |= static_cast<uint16_t>(1u << (1 + p));
+              if (pf2_hit) clxdat_ |= static_cast<uint16_t>(1u << (5 + p));
+            }
+          }
+          if ((spm & 0x03u) == 0x03u) clxdat_ |= (1u << 9);
+          if ((spm & 0x05u) == 0x05u) clxdat_ |= (1u << 10);
+          if ((spm & 0x09u) == 0x09u) clxdat_ |= (1u << 11);
+          if ((spm & 0x06u) == 0x06u) clxdat_ |= (1u << 12);
+          if ((spm & 0x0Au) == 0x0Au) clxdat_ |= (1u << 13);
+          if ((spm & 0x0Cu) == 0x0Cu) clxdat_ |= (1u << 14);
         }
       }
     }
@@ -1769,18 +1823,41 @@ void CustomChips::tick_audio(uint32_t cpu_cycles) {
         continue;
       }
 
+      auto apply_adk_modulation = [&](unsigned idx) {
+        if (idx >= 3u) return;
+        const bool mod_vol = (adkcon_ & (1u << idx)) != 0u;
+        const bool mod_per = (adkcon_ & (1u << (idx + 4u))) != 0u;
+        if (!mod_vol && !mod_per) return;
+        auto &mod_ch = audio_[idx];
+        auto &dst_ch = audio_[idx + 1u];
+        if (mod_vol && mod_per) {
+          if (!mod_ch.mod_phase) {
+            dst_ch.vol = std::min<uint16_t>(mod_ch.sample_pair & 0x7Fu, 64u);
+          } else {
+            dst_ch.per = mod_ch.sample_pair;
+          }
+          mod_ch.mod_phase = !mod_ch.mod_phase;
+        } else if (mod_vol) {
+          dst_ch.vol = std::min<uint16_t>(mod_ch.sample_pair & 0x7Fu, 64u);
+        } else {
+          dst_ch.per = mod_ch.sample_pair;
+        }
+      };
+
       if (!ch.dma_running) {
         ch.startup_cck -= static_cast<int32_t>(cck);
         if (ch.startup_cck > 0) {
           continue;
         }
         ch.dma_running = true;
+        ch.mod_phase = false;
         ch.pt = ch.lc;
         ch.words_left = ch.len ? static_cast<uint32_t>(ch.len) : 0x10000u;
         ch.sample_pair = read_chip16(ch.pt);
         ch.pt += 2u;
         if (ch.words_left > 0)
           --ch.words_left;
+        apply_adk_modulation(i);
         ch.byte_idx = 0;
         ch.current_sample = static_cast<int8_t>(ch.sample_pair >> 8);
         ch.per_counter = static_cast<int32_t>(ch.per ? ch.per : 65536u) + ch.startup_cck;
@@ -1790,8 +1867,7 @@ void CustomChips::tick_audio(uint32_t cpu_cycles) {
         ch.per_counter -= static_cast<int32_t>(cck);
       }
 
-      const int32_t period = static_cast<int32_t>(
-          std::max<uint16_t>(ch.per ? ch.per : 65535u, 60u));
+      const int32_t period = std::max<int32_t>(ch.per ? static_cast<int32_t>(ch.per) : 65536, 60);
       while (ch.per_counter <= 0) {
         ch.per_counter += period;
         ch.byte_idx ^= 1u;
@@ -1807,6 +1883,7 @@ void CustomChips::tick_audio(uint32_t cpu_cycles) {
           ch.pt += 2u;
           if (ch.words_left > 0)
             --ch.words_left;
+          apply_adk_modulation(i);
           ch.current_sample = static_cast<int8_t>(ch.sample_pair >> 8);
         }
       }
@@ -1824,6 +1901,8 @@ void CustomChips::tick_audio(uint32_t cpu_cycles) {
       const auto &c = audio_[idx];
       if (!c.dma_running)
         return 0.0f;
+      if (idx < 3u && (adkcon_ & ((1u << idx) | (1u << (idx + 4u)))) != 0u)
+        return 0.0f;
       return static_cast<float>(static_cast<int32_t>(c.current_sample) *
                                 static_cast<int32_t>(c.vol)) /
              8192.0f;
@@ -1833,6 +1912,9 @@ void CustomChips::tick_audio(uint32_t cpu_cycles) {
     const float c1 = ch_out(1);
     const float c2 = ch_out(2);
     const float c3 = ch_out(3);
+    if (audio_stem_cb_) {
+      audio_stem_cb_(c0, c1, c2, c3);
+    }
     const float raw_l = (c0 + c3) * 0.5f;
     const float raw_r = (c1 + c2) * 0.5f;
     float mix_l = 0.0f;
@@ -2039,8 +2121,10 @@ void CustomChips::tick_audio(uint32_t cpu_cycles) {
       }
     }
 
-    const float out_l = std::clamp(filter_l_ + floppy_sample, -1.0f, 1.0f);
-    const float out_r = std::clamp(filter_r_ + floppy_sample, -1.0f, 1.0f);
+    const float floppy_l = floppy_sample * (floppy_right_side_ ? 0.05f : 1.0f);
+    const float floppy_r = floppy_sample * (floppy_right_side_ ? 1.45f : 1.0f);
+    const float out_l = std::clamp(filter_l_ + floppy_l, -1.0f, 1.0f);
+    const float out_r = std::clamp(filter_r_ + floppy_r, -1.0f, 1.0f);
 
     const size_t wpos = audio_write_pos_.load(std::memory_order_relaxed);
     const size_t next_w = (wpos + 1u) % AUDIO_RING_FRAMES;

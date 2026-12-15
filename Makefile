@@ -11,6 +11,8 @@ CORE_SRCS := \
 	core/src/chipset/gayle_ide.cpp \
 	core/src/chipset/hard_drive.cpp \
 	core/src/chipset/pcmcia_ne2000.cpp \
+	core/src/chipset/slirp_net.cpp \
+	core/src/chipset/a2065.cpp \
 	core/src/chipset/shared_folder.cpp \
 	core/src/chipset/picasso.cpp \
 	core/src/memory/amiga_bus.cpp \

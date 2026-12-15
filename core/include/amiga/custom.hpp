@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace amiga {
@@ -28,6 +29,8 @@ public:
     }
     void set_floppy_sound_enabled(bool enabled) { floppy_sound_enabled_ = enabled; }
     bool floppy_sound_enabled() const { return floppy_sound_enabled_; }
+    void set_floppy_sound_right_side(bool right_side) { floppy_right_side_ = right_side; }
+    bool floppy_sound_right_side() const { return floppy_right_side_; }
     void set_smart_stereo_enabled(bool enabled) {
         if (smart_stereo_enabled_ != enabled) {
             smart_stereo_enabled_ = enabled;
@@ -110,6 +113,11 @@ public:
     /// Reads up to `max_frames` interleaved stereo float samples (48 kHz) from the audio ring buffer.
     size_t read_audio(float* out_stereo, size_t max_frames);
 
+    /// Optional per-sample callback (48 kHz) receiving raw CH0..CH3 Paula channel outputs for stem capture.
+    void set_audio_stem_callback(std::function<void(float, float, float, float)> cb) {
+        audio_stem_cb_ = std::move(cb);
+    }
+
     void set_led_filter(bool enabled) { led_filter_ = enabled; }
     void set_ecs(bool enabled) { ecs_enabled_ = enabled; }
     bool is_ecs() const { return ecs_enabled_; }
@@ -133,6 +141,7 @@ public:
         uint8_t byte_idx = 0;
         bool dma_running = false;
         bool dma_armed = false;
+        bool mod_phase = false;
     };
 
     struct SpriteState {
@@ -211,6 +220,9 @@ public:
         uint16_t bplcon2 = 0;
         uint16_t bplcon3 = 0x0C00;
         uint16_t bplcon4 = 0x0011;
+        uint16_t clxdat = 0;
+        uint16_t clxcon = 0;
+        uint16_t clxcon2 = 0;
         uint16_t fmode = 0;
         uint8_t ecs_enabled = 0;
         uint8_t aga_enabled = 0;
@@ -310,6 +322,9 @@ public:
         s.bplcon2 = bplcon2_;
         s.bplcon3 = bplcon3_;
         s.bplcon4 = bplcon4_;
+        s.clxdat = clxdat_;
+        s.clxcon = clxcon_;
+        s.clxcon2 = clxcon2_;
         s.fmode = fmode_;
         s.ecs_enabled = ecs_enabled_ ? 1 : 0;
         s.aga_enabled = aga_enabled_ ? 1 : 0;
@@ -409,6 +424,9 @@ public:
         bplcon2_ = s.bplcon2;
         bplcon3_ = s.bplcon3;
         bplcon4_ = s.bplcon4;
+        clxdat_ = s.clxdat;
+        clxcon_ = s.clxcon;
+        clxcon2_ = s.clxcon2;
         fmode_ = s.fmode;
         ecs_enabled_ = s.ecs_enabled != 0;
         aga_enabled_ = s.aga_enabled != 0;
@@ -529,6 +547,9 @@ private:
     bool blt_line_sign_ = false;
     uint32_t blt_cycles_per_step_ = 4;
     uint32_t blt_cycle_acc_ = 0;
+    uint16_t clxdat_ = 0;
+    uint16_t clxcon_ = 0;
+    uint16_t clxcon2_ = 0;
 
     // Copper state
     uint32_t cop1lc_ = 0;
@@ -610,6 +631,7 @@ private:
     };
     std::vector<DeferredBplptWrite> deferred_bplpt_;
     bool copper_writing_ = false;
+    std::function<void(float, float, float, float)> audio_stem_cb_;
     bool color_events_overflow_ = false;
     int32_t copper_write_x_ = 0;
     int32_t copper_write_hpos_ = 0;
@@ -635,6 +657,7 @@ private:
     float floppy_motor_phase_ = 0.0f;
     uint32_t floppy_noise_rng_ = 0x12345678u;
     bool floppy_sound_enabled_ = true;
+    bool floppy_right_side_ = true;
     bool smart_stereo_enabled_ = false;
     static constexpr size_t kLookaheadSize = 720;   // 15.0 ms @ 48 kHz (< 1 PAL frame)
     static constexpr size_t kRoomDelaySize = 528;   // ~11.0 ms @ 48 kHz

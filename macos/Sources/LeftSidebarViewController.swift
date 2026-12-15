@@ -441,19 +441,19 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
             slomoRow.isSlomoOn = slomo
         }
         guard isViewLoaded else { return }
-        let hasPcmcia = (selectedModel == .a600 || selectedModel == .a1200)
+        let hasNic = (selectedModel == .a600 || selectedModel == .a1200 || selectedModel == .a4000)
         warpToolBtn?.state = warp ? .on : .off
         joyToolBtn?.state = joystick ? .on : .off
         smartStereoToolBtn?.state = currentSmartStereoState ? .on : .off
         floppySoundToolBtn?.state = currentFloppySoundState ? .on : .off
-        pcmciaNetToolBtn?.state = (hasPcmcia && currentPcmciaNetState) ? .on : .off
-        pcmciaNetToolBtn?.isEnabled = hasPcmcia
+        pcmciaNetToolBtn?.state = (hasNic && currentPcmciaNetState) ? .on : .off
+        pcmciaNetToolBtn?.isEnabled = hasNic
         fullToolBtn?.state = fullScreen ? .on : .off
         applyToolButtonStyle(warpToolBtn, active: warp, activeColor: MonokaiTheme.orange)
         applyToolButtonStyle(joyToolBtn, active: joystick, activeColor: MonokaiTheme.green)
         applyToolButtonStyle(smartStereoToolBtn, active: currentSmartStereoState, activeColor: MonokaiTheme.cyan)
         applyToolButtonStyle(floppySoundToolBtn, active: currentFloppySoundState, activeColor: MonokaiTheme.yellow)
-        applyToolButtonStyle(pcmciaNetToolBtn, active: hasPcmcia && currentPcmciaNetState, activeColor: MonokaiTheme.green)
+        applyToolButtonStyle(pcmciaNetToolBtn, active: hasNic && currentPcmciaNetState, activeColor: MonokaiTheme.green)
         applyToolButtonStyle(fullToolBtn, active: fullScreen, activeColor: MonokaiTheme.cyan)
         updateFastRamSegments()
     }
@@ -670,7 +670,7 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
         joyToolBtn = makeToolButton("gamecontroller", L10n.t("Joystick na strzałkach + Shift (Ctrl+J)", "Arrow keys + Shift Joystick (Ctrl+J)"), .joystick, toggle: true)
         smartStereoToolBtn = makeToolButton("waveform", L10n.t("Procesor dźwięku: muzyczne stereo + efekty", "Audio Processor: Musical Stereo + SFX"), .smartStereo, toggle: true)
         floppySoundToolBtn = makeToolButton("externaldrive", L10n.t("Dźwięk stacji dyskietek (Ctrl+Shift+D)", "Floppy Drive Sound (Ctrl+Shift+D)"), .floppySound, toggle: true)
-        pcmciaNetToolBtn = makeToolButton("network", L10n.t("Karta sieciowa PCMCIA NE2000 (A600 / A1200)", "PCMCIA NE2000 Network Card (A600 / A1200)"), .pcmciaNet, toggle: true)
+        pcmciaNetToolBtn = makeToolButton("network", L10n.t("Karta sieciowa (PCMCIA NE2000: A600/A1200 | A2065 Zorro II: A4000)", "Network Card (PCMCIA NE2000: A600/A1200 | A2065 Zorro II: A4000)"), .pcmciaNet, toggle: true)
         printToolBtn = makeToolButton("printer", L10n.t("Drukuj wydruk z Amigi (Ctrl+P)", "Print Amiga output (Ctrl+P)"), .print, toggle: false)
         fullToolBtn = makeToolButton("arrow.up.left.and.arrow.down.right", L10n.t("Pełen ekran (Ctrl+F)", "Full Screen (Ctrl+F)"), .fullScreen, toggle: false)
         toolsRow.orientation = .horizontal

@@ -59,11 +59,24 @@ private:
 };
 
 uint32_t read_be32_bus(Bus& bus, uint32_t addr) {
-    return bus.read32(addr);
+    if ((addr & 0xFFFu) <= 0xFFCu) {
+        return bus.read32(bus.translate_dma_addr(addr, false));
+    }
+    return (static_cast<uint32_t>(bus.read8(bus.translate_dma_addr(addr, false))) << 24) |
+           (static_cast<uint32_t>(bus.read8(bus.translate_dma_addr(addr + 1u, false))) << 16) |
+           (static_cast<uint32_t>(bus.read8(bus.translate_dma_addr(addr + 2u, false))) << 8) |
+           static_cast<uint32_t>(bus.read8(bus.translate_dma_addr(addr + 3u, false)));
 }
 
 void write_be32_bus(Bus& bus, uint32_t addr, uint32_t val) {
-    bus.write32(addr, val);
+    if ((addr & 0xFFFu) <= 0xFFCu) {
+        bus.write32(bus.translate_dma_addr(addr, true), val);
+        return;
+    }
+    bus.write8(bus.translate_dma_addr(addr, true), static_cast<uint8_t>((val >> 24) & 0xFFu));
+    bus.write8(bus.translate_dma_addr(addr + 1u, true), static_cast<uint8_t>((val >> 16) & 0xFFu));
+    bus.write8(bus.translate_dma_addr(addr + 2u, true), static_cast<uint8_t>((val >> 8) & 0xFFu));
+    bus.write8(bus.translate_dma_addr(addr + 3u, true), static_cast<uint8_t>(val & 0xFFu));
 }
 
 uint32_t compute_hunk_alloc_size(const std::vector<uint8_t>& bin) {
@@ -287,6 +300,10 @@ size_t HardDriveController::add_hdf(const std::string& path) {
                 u->num_buffers = be32(pb + 128 + 11 * 4);
                 u->max_transfer = be32(pb + 128 + 13 * 4);
                 u->mask = be32(pb + 128 + 14 * 4);
+                // amigahd.device is 32-bit DMA capable; widen 24-bit RDB masks so A4000 Fast RAM buffers work cleanly.
+                if ((u->mask & 0x00FFFFFEu) == 0x00FFFFFEu && (u->mask & 0x7F000000u) == 0u) {
+                    u->mask |= 0x7F000000u;
+                }
                 u->boot_pri = static_cast<int32_t>(be32(pb + 128 + 15 * 4));
                 u->dostype = be32(pb + 128 + 16 * 4);
             }
@@ -804,13 +821,13 @@ void HardDriveController::write32(uint32_t addr24, uint32_t val, Bus& bus) {
 
 void HardDriveController::handle_begin_io(uint32_t io_addr, Bus& bus) {
     const uint32_t unit_idx = read_be32_bus(bus, io_addr + 0x18u);
-    const uint16_t cmd = bus.read16(io_addr + 0x1Cu);
+    const uint16_t cmd = bus.read16(bus.translate_dma_addr(io_addr + 0x1Cu, false));
     const uint32_t length = read_be32_bus(bus, io_addr + 0x24u);
     const uint32_t data_ptr = read_be32_bus(bus, io_addr + 0x28u);
     const uint32_t offset32 = read_be32_bus(bus, io_addr + 0x2Cu);
 
     if (unit_idx >= units_.size()) {
-        bus.write8(io_addr + 0x1Fu, 32);  // TDERR_BadUnitNum
+        bus.write8(bus.translate_dma_addr(io_addr + 0x1Fu, true), 32);  // TDERR_BadUnitNum
         write_be32_bus(bus, io_addr + 0x20u, 0);
         return;
     }
@@ -832,8 +849,13 @@ void HardDriveController::handle_begin_io(uint32_t io_addr, Bus& bus) {
             if (off64 + length <= u.size_bytes) {
                 std::vector<uint8_t> buf(length);
                 if (read_virtual(u, off64, buf.data(), length)) {
+                    uint32_t phys_page = 0;
                     for (uint32_t i = 0; i < length; ++i) {
-                        bus.write8(data_ptr + i, buf[i]);
+                        const uint32_t la = data_ptr + i;
+                        if (i == 0u || (la & 0xFFFu) == 0u) {
+                            phys_page = bus.translate_dma_addr(la & ~0xFFFu, true);
+                        }
+                        bus.write8(phys_page | (la & 0xFFFu), buf[i]);
                     }
                     actual = length;
                     activity_frames_ = 8;
@@ -859,8 +881,13 @@ void HardDriveController::handle_begin_io(uint32_t io_addr, Bus& bus) {
             }
             if (off64 + length <= u.size_bytes) {
                 std::vector<uint8_t> buf(length);
+                uint32_t phys_page = 0;
                 for (uint32_t i = 0; i < length; ++i) {
-                    buf[i] = bus.read8(data_ptr + i);
+                    const uint32_t la = data_ptr + i;
+                    if (i == 0u || (la & 0xFFFu) == 0u) {
+                        phys_page = bus.translate_dma_addr(la & ~0xFFFu, false);
+                    }
+                    buf[i] = bus.read8(phys_page | (la & 0xFFFu));
                 }
                 if (write_virtual(u, off64, buf.data(), length)) {
                     actual = length;
@@ -884,7 +911,10 @@ void HardDriveController::handle_begin_io(uint32_t io_addr, Bus& bus) {
             actual = 0;
             break;
         case 20:  // TD_ADDCHANGEINT (keep pending; do not ReplyMsg)
-            bus.write8(io_addr + 0x1Eu, bus.read8(io_addr + 0x1Eu) | 0x01u);
+            {
+                const uint32_t flags_pa = bus.translate_dma_addr(io_addr + 0x1Eu, true);
+                bus.write8(flags_pa, bus.read8(flags_pa) | 0x01u);
+            }
             actual = 0;
             break;
         case 21:  // TD_REMCHANGEINT
@@ -902,8 +932,8 @@ void HardDriveController::handle_begin_io(uint32_t io_addr, Bus& bus) {
                 write_be32_bus(bus, data_ptr + 16, u.surfaces * u.blocks_per_track);
                 write_be32_bus(bus, data_ptr + 20, u.blocks_per_track);
                 write_be32_bus(bus, data_ptr + 24, 0);
-                bus.write8(data_ptr + 28, 0);
-                bus.write8(data_ptr + 29, 0);
+                bus.write8(bus.translate_dma_addr(data_ptr + 28, true), 0);
+                bus.write8(bus.translate_dma_addr(data_ptr + 29, true), 0);
                 actual = 30;
             }
             break;
@@ -911,8 +941,8 @@ void HardDriveController::handle_begin_io(uint32_t io_addr, Bus& bus) {
             if (length >= 16 && data_ptr != 0) {
                 write_be32_bus(bus, data_ptr + 0, 0);
                 write_be32_bus(bus, data_ptr + 4, 16);
-                bus.write16(data_ptr + 8, 5);   // NSDEVTYPE_TRACKDISK
-                bus.write16(data_ptr + 10, 0);
+                bus.write16(bus.translate_dma_addr(data_ptr + 8, true), 5);   // NSDEVTYPE_TRACKDISK
+                bus.write16(bus.translate_dma_addr(data_ptr + 10, true), 0);
                 write_be32_bus(bus, data_ptr + 12, base_addr_ + 0x0540u);
                 actual = 16;
             }
@@ -922,7 +952,7 @@ void HardDriveController::handle_begin_io(uint32_t io_addr, Bus& bus) {
             break;
     }
 
-    bus.write8(io_addr + 0x1Fu, err);
+    bus.write8(bus.translate_dma_addr(io_addr + 0x1Fu, true), err);
     write_be32_bus(bus, io_addr + 0x20u, actual);
     bus.invalidate_dcache();
 }

@@ -178,24 +178,43 @@ void Cia8520::tick_e_clocks(uint32_t e_clocks) {
         }
     }
 
-    auto step_timer = [](uint16_t& counter, uint16_t latch, uint8_t& cr, uint32_t ticks) -> bool {
-        if ((cr & 0x01u) == 0) return false;
-        if (ticks < counter) {
-            counter = static_cast<uint16_t>(counter - ticks);
-            return false;
+    auto step_timer = [](uint16_t& counter, uint16_t latch, uint8_t& cr, uint32_t ticks) -> uint32_t {
+        if ((cr & 0x01u) == 0 || ticks == 0u) return 0u;
+        const uint32_t period = (latch == 0u) ? 65536u : static_cast<uint32_t>(latch);
+        uint32_t cur = (counter == 0u) ? 65536u : static_cast<uint32_t>(counter);
+        if (ticks < cur) {
+            counter = static_cast<uint16_t>(cur - ticks);
+            return 0u;
         }
-        counter = latch;
-        if ((cr & 0x08u) != 0) {  // One-shot mode
+        if ((cr & 0x08u) != 0u) {  // One-shot mode: stops on first underflow and reloads latch
+            counter = latch;
             cr = static_cast<uint8_t>(cr & ~0x01u);
+            return 1u;
         }
-        return true;
+        uint32_t rem = ticks - cur;
+        const uint32_t underflows = 1u + (rem / period);
+        rem %= period;
+        counter = static_cast<uint16_t>((rem == 0u) ? latch : (period - rem));
+        return underflows;
     };
 
-    if ((cra_ & 0x20u) == 0 && step_timer(ta_counter_, ta_latch_, cra_, e_clocks)) {
-        raise_icr(0x01u);
+    uint32_t ta_underflows = 0u;
+    if ((cra_ & 0x20u) == 0u) {
+        ta_underflows = step_timer(ta_counter_, ta_latch_, cra_, e_clocks);
+        if (ta_underflows > 0u) {
+            raise_icr(0x01u);
+        }
     }
-    if ((crb_ & 0x60u) == 0 && step_timer(tb_counter_, tb_latch_, crb_, e_clocks)) {
-        raise_icr(0x02u);
+    const uint8_t tb_mode = static_cast<uint8_t>(crb_ & 0x60u);
+    if (tb_mode == 0x00u) {
+        if (step_timer(tb_counter_, tb_latch_, crb_, e_clocks) > 0u) {
+            raise_icr(0x02u);
+        }
+    } else if (tb_mode == 0x40u && ta_underflows > 0u) {
+        // Cascade mode: Timer B counts Timer A underflows.
+        if (step_timer(tb_counter_, tb_latch_, crb_, ta_underflows) > 0u) {
+            raise_icr(0x02u);
+        }
     }
 }
 

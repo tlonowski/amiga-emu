@@ -62,7 +62,7 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
         let root = MonokaiTheme.makePanelView()
         self.view = root
 
-        headerLabel = NSTextField(labelWithString: L10n.t("OBRAZY DYSKÓW (.ADF)", "DISK IMAGES (.ADF)"))
+        headerLabel = NSTextField(labelWithString: L10n.t("OBRAZY DYSKÓW", "DISK IMAGES"))
         let header = headerLabel!
         header.font = .systemFont(ofSize: 11, weight: .semibold)
         header.textColor = MonokaiTheme.yellow
@@ -189,7 +189,7 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
 
     func refreshLocalization() {
         guard isViewLoaded else { return }
-        headerLabel?.stringValue = L10n.t("OBRAZY DYSKÓW (.ADF)", "DISK IMAGES (.ADF)")
+        headerLabel?.stringValue = L10n.t("OBRAZY DYSKÓW", "DISK IMAGES")
         blankBtn?.title = L10n.t("+ Pusty", "+ Blank")
         blankBtn?.toolTip = L10n.t("Utwórz nowy pusty dysk .adf (880 KB OFS)", "Create a new blank .adf disk (880 KB OFS)")
         searchField.placeholderString = L10n.t("Szukaj obrazu...", "Search disk image...")

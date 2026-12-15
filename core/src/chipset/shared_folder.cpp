@@ -16,27 +16,27 @@ std::string to_lower_ascii(std::string s) {
 }
 
 uint32_t read_be32_bus(Bus& bus, uint32_t addr) {
-    return (static_cast<uint32_t>(bus.read8(addr)) << 24) |
-           (static_cast<uint32_t>(bus.read8(addr + 1u)) << 16) |
-           (static_cast<uint32_t>(bus.read8(addr + 2u)) << 8) |
-           static_cast<uint32_t>(bus.read8(addr + 3u));
+    return (static_cast<uint32_t>(bus.read8(bus.translate_dma_addr(addr, false))) << 24) |
+           (static_cast<uint32_t>(bus.read8(bus.translate_dma_addr(addr + 1u, false))) << 16) |
+           (static_cast<uint32_t>(bus.read8(bus.translate_dma_addr(addr + 2u, false))) << 8) |
+           static_cast<uint32_t>(bus.read8(bus.translate_dma_addr(addr + 3u, false)));
 }
 
 void write_be32_bus(Bus& bus, uint32_t addr, uint32_t val) {
-    bus.write8(addr, static_cast<uint8_t>((val >> 24) & 0xFFu));
-    bus.write8(addr + 1u, static_cast<uint8_t>((val >> 16) & 0xFFu));
-    bus.write8(addr + 2u, static_cast<uint8_t>((val >> 8) & 0xFFu));
-    bus.write8(addr + 3u, static_cast<uint8_t>(val & 0xFFu));
+    bus.write8(bus.translate_dma_addr(addr, true), static_cast<uint8_t>((val >> 24) & 0xFFu));
+    bus.write8(bus.translate_dma_addr(addr + 1u, true), static_cast<uint8_t>((val >> 16) & 0xFFu));
+    bus.write8(bus.translate_dma_addr(addr + 2u, true), static_cast<uint8_t>((val >> 8) & 0xFFu));
+    bus.write8(bus.translate_dma_addr(addr + 3u, true), static_cast<uint8_t>(val & 0xFFu));
 }
 
 std::string read_bstr_bus(Bus& bus, uint32_t bptr) {
     if (bptr == 0u) return {};
     const uint32_t addr = bptr << 2;
-    const uint8_t len = bus.read8(addr);
+    const uint8_t len = bus.read8(bus.translate_dma_addr(addr, false));
     std::string out;
     out.reserve(len);
     for (uint8_t i = 0; i < len; ++i) {
-        out.push_back(static_cast<char>(bus.read8(addr + 1u + i)));
+        out.push_back(static_cast<char>(bus.read8(bus.translate_dma_addr(addr + 1u + i, false))));
     }
     return out;
 }
@@ -52,11 +52,11 @@ void write_bstr_ram(uint8_t* dst, size_t max_bytes, const std::string& s) {
 
 void write_bstr_bus(Bus& bus, uint32_t addr, size_t max_bytes, const std::string& s) {
     const size_t n = std::min(s.size(), max_bytes > 2u ? max_bytes - 2u : 0u);
-    bus.write8(addr, static_cast<uint8_t>(n));
+    bus.write8(bus.translate_dma_addr(addr, true), static_cast<uint8_t>(n));
     for (size_t i = 0; i < n; ++i) {
-        bus.write8(addr + 1u + static_cast<uint32_t>(i), static_cast<uint8_t>(s[i]));
+        bus.write8(bus.translate_dma_addr(addr + 1u + static_cast<uint32_t>(i), true), static_cast<uint8_t>(s[i]));
     }
-    bus.write8(addr + 1u + static_cast<uint32_t>(n), 0u);
+    bus.write8(bus.translate_dma_addr(addr + 1u + static_cast<uint32_t>(n), true), 0u);
 }
 
 struct CodeEmitter {
@@ -904,8 +904,13 @@ void SharedFolderDevice::handle_packet(uint32_t pkt_addr, Bus& bus) {
             it->second->stream.clear();
             it->second->stream.read(reinterpret_cast<char*>(tmp.data()), static_cast<std::streamsize>(len));
             const auto got = static_cast<uint32_t>(it->second->stream.gcount());
+            uint32_t phys_page = 0;
             for (uint32_t i = 0; i < got; ++i) {
-                bus.write8(arg2 + i, tmp[i]);
+                const uint32_t la = arg2 + i;
+                if (i == 0u || (la & 0xFFFu) == 0u) {
+                    phys_page = bus.translate_dma_addr(la & ~0xFFFu, true);
+                }
+                bus.write8(phys_page | (la & 0xFFFu), tmp[i]);
             }
             set_res(static_cast<int32_t>(got), 0);
             break;
@@ -918,8 +923,13 @@ void SharedFolderDevice::handle_packet(uint32_t pkt_addr, Bus& bus) {
             }
             const uint32_t len = arg3;
             std::vector<uint8_t> tmp(len);
+            uint32_t phys_page = 0;
             for (uint32_t i = 0; i < len; ++i) {
-                tmp[i] = bus.read8(arg2 + i);
+                const uint32_t la = arg2 + i;
+                if (i == 0u || (la & 0xFFFu) == 0u) {
+                    phys_page = bus.translate_dma_addr(la & ~0xFFFu, false);
+                }
+                tmp[i] = bus.read8(phys_page | (la & 0xFFFu));
             }
             it->second->stream.clear();
             it->second->stream.write(reinterpret_cast<const char*>(tmp.data()), static_cast<std::streamsize>(len));

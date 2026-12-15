@@ -1,6 +1,7 @@
 #pragma once
 
 #include "amiga/amiga_bus.hpp"
+#include "amiga/a2065.hpp"
 #include "amiga/cia.hpp"
 #include "amiga/custom.hpp"
 #include "amiga/floppy.hpp"
@@ -41,6 +42,8 @@ public:
     void clear_hdfs();
     size_t add_hdf(const std::string& path);
     void remove_hdf(size_t index);
+    void set_native_ide_enabled(bool enabled);
+    bool native_ide_enabled() const { return native_ide_enabled_; }
     void set_shared_folder(const std::string& path, const std::string& volume_name = "Mac", bool bootable = false);
     const std::string& shared_folder_path() const { return shared_folder_.shared_folder_path(); }
     void set_whd_folder(const std::string& path, const std::string& volume_name = "WHD", bool bootable = false);
@@ -60,6 +63,10 @@ public:
     bool pcmcia_nic_inserted() const { return pcmcia_nic_.inserted(); }
     PcmciaNe2000& pcmcia_nic() { return pcmcia_nic_; }
     const PcmciaNe2000& pcmcia_nic() const { return pcmcia_nic_; }
+    void set_a2065_inserted(bool inserted) { a2065_.set_inserted(inserted); }
+    bool a2065_inserted() const { return a2065_.inserted(); }
+    A2065Ethernet& a2065() { return a2065_; }
+    const A2065Ethernet& a2065() const { return a2065_; }
     void reset();
     void key_event(uint8_t rawkey, bool pressed);
     void type_text(const std::string& text);
@@ -89,6 +96,7 @@ public:
     const FloppyDrive& floppy(size_t unit) const { return floppies_[unit < 4 ? unit : 0]; }
     GayleIde& gayle_ide() { return gayle_ide_; }
     const GayleIde& gayle_ide() const { return gayle_ide_; }
+    const HardDriveController& hd() const { return hd_; }
     PicassoDevice& picasso() { return picasso_; }
     const PicassoDevice& picasso() const { return picasso_; }
     uint32_t led_state() const;
@@ -97,6 +105,8 @@ public:
 
 private:
     void sync_rtg_routing();
+    uint32_t scale_cpu_cycles(uint32_t cpu_cycles);
+    uint32_t advance_chipset_cycles(uint32_t cycles);
 
     AmigaModel model_ = AmigaModel::A500;
     Cia8520 cia_a_;
@@ -109,13 +119,19 @@ private:
     SharedFolderDevice cd_folder_;
     GayleIde gayle_ide_;
     PcmciaNe2000 pcmcia_nic_;
+    A2065Ethernet a2065_;
     bool rtg_enabled_ = false;
+    bool native_ide_enabled_ = false;
+    std::vector<std::string> hdf_paths_;
     PicassoDevice::Model rtg_card_type_ = PicassoDevice::Model::PicassoII;
     PicassoDevice picasso_;
     AmigaBus bus_;
     M68k cpu_;
     uint32_t e_clock_rem_ = 0;
     uint32_t cpu_cycle_rem_ = 0;
+    uint32_t step_interleaved_cpu_cycles_ = 0;
+    uint32_t step_total_bus_cycles_ = 0;
+    bool step_in_progress_ = false;
     std::deque<uint8_t> key_queue_;
     uint32_t key_cooldown_cycles_ = 0;
     bool joy0_fire_ = false;

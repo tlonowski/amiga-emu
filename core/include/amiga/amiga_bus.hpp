@@ -1,6 +1,7 @@
 #pragma once
 
 #include "amiga/bus.hpp"
+#include "amiga/a2065.hpp"
 #include "amiga/cia.hpp"
 #include "amiga/custom.hpp"
 #include "amiga/gayle_ide.hpp"
@@ -13,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace amiga {
@@ -42,8 +44,12 @@ public:
     void reset();
     void reset_peripherals() override;
     uint32_t take_wait_cycles() override;
+    void on_bus_access(uint32_t cycles) override;
+    void set_bus_access_callback(std::function<void(uint32_t)> cb) { bus_access_cb_ = std::move(cb); }
+    void set_e_clock_phase(uint32_t phase) { e_clock_phase_ = phase % 10u; }
     bool is_data_cacheable(uint32_t addr) const override;
     void invalidate_dcache() override;
+    uint32_t translate_dma_addr(uint32_t addr, bool is_write) const override;
     bool load_rom(const uint8_t* data, size_t size);
     bool load_ext_rom(const uint8_t* data, size_t size);
     void clear_ext_rom();
@@ -64,6 +70,7 @@ public:
     void set_cd_folder(SharedFolderDevice* cf) { cd_folder_ = cf; }
     void set_gayle_ide(GayleIde* ide) { gayle_ide_ = ide; }
     void set_pcmcia_nic(PcmciaNe2000* nic) { pcmcia_nic_ = nic; }
+    void set_a2065(A2065Ethernet* nic) { a2065_ = nic; }
     bool gayle_irq_active() const;
     void set_picasso(PicassoDevice* picasso) { picasso_ = picasso; }
     void set_cpu(M68k* cpu) { cpu_ = cpu; }
@@ -170,6 +177,8 @@ private:
     void write_rtc8(uint32_t addr, uint8_t val);
     void reset_rtc();
     void account_chip_wait(uint32_t normalized_addr, bool is_32bit);
+    void account_cia_wait(uint32_t normalized_addr);
+    void maybe_trigger_gary_bus_error(uint32_t normalized_addr, bool is_write) const;
 
     Cia8520& cia_a_;
     Cia8520& cia_b_;
@@ -183,8 +192,11 @@ private:
     bool expansion_diag_supported() const { return rom_version_ == 0 || rom_version_ >= 34; }
     GayleIde* gayle_ide_ = nullptr;
     PcmciaNe2000* pcmcia_nic_ = nullptr;
+    A2065Ethernet* a2065_ = nullptr;
     PicassoDevice* picasso_ = nullptr;
     M68k* cpu_ = nullptr;
+    std::function<void(uint32_t)> bus_access_cb_;
+    uint32_t e_clock_phase_ = 0;
 
     std::vector<uint8_t> chip_ram_;
     std::vector<uint8_t> slow_ram_;
@@ -212,6 +224,8 @@ private:
     uint8_t rtc_ctrl_e_ = 0x00u;
     uint8_t rtc_ctrl_f_ = 0x04u;
     bool rtc_24h_ = true;
+    bool rtc_hold_active_ = false;
+    std::time_t rtc_hold_time_ = 0;
     std::array<uint8_t, 16> rtc_bank1_{};
     std::array<std::array<uint8_t, 16>, 2> rtc_nvram_{};
     uint32_t pending_wait_cycles_ = 0;

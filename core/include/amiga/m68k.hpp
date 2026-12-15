@@ -207,6 +207,11 @@ public:
     }
 
     void invalidate_dcache();
+    uint32_t translate_dma_addr(uint32_t logical_addr, bool is_write) const;
+    bool is_in_step() const { return in_step_; }
+    [[noreturn]] void signal_bus_error(uint32_t fault_addr, bool is_write, bool is_instruction = false) {
+        throw HardwareFault{2u, fault_addr, is_write, is_instruction};
+    }
 
 private:
     struct ResolvedEA {

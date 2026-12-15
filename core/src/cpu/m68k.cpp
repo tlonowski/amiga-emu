@@ -422,6 +422,16 @@ uint32_t M68k::translate_mmu_addr(uint32_t logical_addr, bool is_write,
   return logical_addr;
 }
 
+uint32_t M68k::translate_dma_addr(uint32_t logical_addr, bool is_write) const {
+  if (!is_32bit() || ((mmu_tc_ & 0x80000000u) == 0u &&
+                      ((mmu_tt0_ | mmu_tt1_) & 0x8000u) == 0u)) {
+    return logical_addr;
+  }
+  bool dummy_ci = false;
+  uint16_t dummy_mmusr = 0;
+  return translate_mmu_addr(logical_addr, is_write, dummy_ci, &dummy_mmusr);
+}
+
 uint32_t M68k::dcache_read(uint32_t logical_addr, Size s) {
   if (in_step_ && !is_020() && s != Size::Byte && (logical_addr & 1u) != 0u) {
     throw HardwareFault{3u, logical_addr, false, false};
@@ -609,7 +619,9 @@ void M68k::raise_exception(uint8_t vector) {
   push16(old_sr);
   pc_ = bus_.read32(vbr_ + static_cast<uint32_t>(vector) * 4u);
   flush_prefetch();
-  total_cycles_ += 34;
+  if (!in_step_) {
+    total_cycles_ += 34;
+  }
 }
 
 void M68k::raise_bus_error(uint32_t fault_addr, bool is_write, bool is_instruction) {
@@ -641,7 +653,7 @@ void M68k::raise_hardware_fault(const HardwareFault& fault) {
     const uint16_t fc = static_cast<uint16_t>(((old_sr & FLAG_S) != 0 ? 4u : 0u) |
                                               (fault.is_instruction ? 2u : 1u));
     const uint16_t rw_bit = fault.is_write ? 0x0000u : 0x0010u;
-    const uint16_t in_bit = fault.is_instruction ? 0x0000u : 0x0008u;
+    const uint16_t in_bit = 0x0000u;  // 68000 I/N bit: 0 during normal instruction execution, 1 only during exception processing.
     const uint16_t status_word =
         static_cast<uint16_t>((current_ir_ & 0xFFE0u) | rw_bit | in_bit | fc);
     push32(pc_);
@@ -1042,15 +1054,16 @@ uint32_t M68k::step() {
         prefetch_q0_ = icache_read16(pc_);
         prefetch_q1_ = icache_read16(pc_ + 2u);
         prefetch_count_ = 2;
-      } else if (prefetch_count_ == 1) {
-        prefetch_q1_ = icache_read16(pc_ + 2u);
-        prefetch_count_ = 2;
       }
       op = prefetch_q0_;
       pc_ += 2u;
       prefetch_pc_ = pc_;
-      prefetch_q0_ = prefetch_q1_;
-      prefetch_count_ = 1;
+      if (prefetch_count_ == 2) {
+        prefetch_q0_ = prefetch_q1_;
+        prefetch_count_ = 1;
+      } else {
+        prefetch_count_ = 0;
+      }
     } else {
       op = fetch16();
     }
@@ -1058,11 +1071,15 @@ uint32_t M68k::step() {
     current_ir_ = op;
     cycles = execute_opcode(op);
     if (!is_020() && !halted_ && !exception_taken_) {
-      if (prefetch_count_ == 1 && prefetch_pc_ == pc_) {
+      if (prefetch_pc_ != pc_) {
+        flush_prefetch();
+      } else if (prefetch_count_ == 0) {
+        prefetch_q0_ = icache_read16(pc_);
         prefetch_q1_ = icache_read16(pc_ + 2u);
         prefetch_count_ = 2;
-      } else if (prefetch_pc_ != pc_) {
-        flush_prefetch();
+      } else if (prefetch_count_ == 1) {
+        prefetch_q1_ = icache_read16(pc_ + 2u);
+        prefetch_count_ = 2;
       }
     }
     in_step_ = false;
@@ -1096,11 +1113,6 @@ uint32_t M68k::step() {
   if (total_cache_hits > 0 && cycles > 2u) {
     const uint32_t saved = std::min(cycles - 2u, total_cache_hits * 2u);
     cycles -= saved;
-  }
-  const uint32_t bus_wait = bus_.take_wait_cycles();
-  if (bus_wait > 0u) {
-    const uint32_t mult = is_32bit() ? 3u : (is_020() ? 2u : 1u);
-    cycles += bus_wait * mult;
   }
   total_cycles_ += cycles;
   if (trace && !exception_taken_ && !halted_) {
@@ -1556,11 +1568,13 @@ uint32_t M68k::exec_group4(uint16_t op) {
   }
   if (op == 0x4E75u) { // RTS
     pc_ = pop32();
+    flush_prefetch();
     return 16;
   }
   if (op == 0x4E77u) { // RTR
     set_ccr(static_cast<uint8_t>(pop16()));
     pc_ = pop32();
+    flush_prefetch();
     return 20;
   }
   if (op == 0x4E73u) { // RTE
@@ -1574,6 +1588,7 @@ uint32_t M68k::exec_group4(uint16_t op) {
       if (!is_020()) {
         set_sr(new_sr);
         pc_ = new_pc;
+        flush_prefetch();
         return 20;
       }
       const uint16_t fmt_word = pop16();
@@ -2082,6 +2097,7 @@ uint32_t M68k::exec_group4(uint16_t op) {
       push32(pc_);
     }
     pc_ = ea.addr;
+    flush_prefetch();
     uint32_t jmp_cycles = 8u;
     if (ea_mode == 2) jmp_cycles = 8u;
     else if (ea_mode == 5 || (ea_mode == 7 && (ea_reg == 0 || ea_reg == 2))) jmp_cycles = 10u;
@@ -2257,8 +2273,7 @@ uint32_t M68k::exec_bcd_add(uint8_t dst, uint8_t src) {
   if (res > 9u) {
     corf += 6u;
   }
-  const uint32_t uncorf = ss + corf;
-  const bool c_out = (uncorf > 0x99u);
+  const bool c_out = (ss > 0x99u);
   if (c_out) {
     corf += 0x60u;
   }

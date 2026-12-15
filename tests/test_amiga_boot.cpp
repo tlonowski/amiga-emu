@@ -138,6 +138,9 @@ void test_a4000_zorro3_fast_ram() {
     a4000.set_model(amiga::AmigaModel::A4000);
     a4000.set_fast_ram_mb(64);
     a4000.reset();
+    // Clear OVL bit (CIA-A DDRA bit 0 = output, PRA bit 0 = 0) so low Chip RAM ($00000..$7FFFF) is writable.
+    a4000.bus().write8(0x00BFE201u, 0x03u);
+    a4000.bus().write8(0x00BFE001u, 0x00u);
 
     // AutoConfig er_Type for 64 MB Zorro III MEMLIST = 0xA2 (0x80 Z3 | 0x20 MEMLIST | size 2).
     EXPECT_EQ(a4000.bus().read8(0xFF000000u), 0xA0u);
@@ -418,6 +421,9 @@ void test_rtc_clock_dc0000() {
     amiga::Amiga500 a4000;
     a4000.set_model(amiga::AmigaModel::A4000);
     a4000.reset();
+    // Clear OVL bit (CIA-A DDRA bit 0 = output, PRA bit 0 = 0) so low Chip RAM ($00000..$7FFFF) is writable.
+    a4000.bus().write8(0x00BFE201u, 0x03u);
+    a4000.bus().write8(0x00BFE001u, 0x00u);
 
     // Bank 0 month (regs 9 & 10: $DC0027 and $DC002B) must match valid 1..12
     const uint8_t rm1 = a4000.bus().read8(0x00DC0027u) & 0x0Fu;
@@ -431,6 +437,19 @@ void test_rtc_clock_dc0000() {
     a4000.bus().write8(0x00DC000Bu, 0x0Cu);
     EXPECT_EQ(a4000.bus().read8(0x00DC0007u) & 0x0Fu, 0x05u);
     EXPECT_EQ(a4000.bus().read8(0x00DC000Bu) & 0x0Fu, 0x0Cu);
+
+    // 3. MSM6242B HOLD latch + A600 & A1200 host RTC sync
+    a500.bus().write8(0x00DC0037u, 0x01u);  // HOLD=1
+    EXPECT_EQ(a500.bus().read8(0x00DC0037u) & 0x01u, 0x01u);
+    a500.bus().write8(0x00DC0037u, 0x00u);  // HOLD=0
+    for (auto model : {amiga::AmigaModel::A600, amiga::AmigaModel::A1200}) {
+        amiga::Amiga500 m;
+        m.set_model(model);
+        m.reset();
+        const uint8_t mm1 = m.bus().read8(0x00DC0023u) & 0x0Fu;
+        const uint8_t mm10 = m.bus().read8(0x00DC0027u) & 0x0Fu;
+        EXPECT_EQ(static_cast<uint8_t>(mm10 * 10u + mm1), month);
+    }
 }
 
 void test_serial_and_parallel_ports() {
@@ -519,6 +538,9 @@ void test_a4000_native_ide_controller() {
     amiga::Amiga500 a4000;
     a4000.set_model(amiga::AmigaModel::A4000);
     a4000.reset();
+    // Clear OVL bit (CIA-A DDRA bit 0 = output, PRA bit 0 = 0) so low Chip RAM ($00000..$7FFFF) is writable.
+    a4000.bus().write8(0x00BFE201u, 0x03u);
+    a4000.bus().write8(0x00BFE001u, 0x00u);
     EXPECT_EQ(a4000.gayle_ide().attach_hdf(tmp_hdf), true);
 
     // 1. Issue ATA IDENTIFY DEVICE ($EC) at A4000 command register $00DD203C
@@ -565,6 +587,9 @@ void test_a4000_motherboard_registers() {
     amiga::Amiga500 a4000;
     a4000.set_model(amiga::AmigaModel::A4000);
     a4000.reset();
+    // Clear OVL bit (CIA-A DDRA bit 0 = output, PRA bit 0 = 0) so low Chip RAM ($00000..$7FFFF) is writable.
+    a4000.bus().write8(0x00BFE201u, 0x03u);
+    a4000.bus().write8(0x00BFE001u, 0x00u);
 
     // Fat Gary ($DE0000 coldstart = $80, $DE0001 timeout enable = $80, $DE0002 timeout flag = $00)
     EXPECT_EQ(a4000.bus().read8(0x00DE0000u), 0x80u);
@@ -1125,6 +1150,9 @@ void test_a4000_dcache_dma_coherency() {
 
     a4000.load_rom(rom.data(), rom.size());
     a4000.reset();
+    // Clear OVL bit (CIA-A DDRA bit 0 = output, PRA bit 0 = 0) so low Chip RAM ($00000..$7FFFF) is writable.
+    a4000.bus().write8(0x00BFE201u, 0x03u);
+    a4000.bus().write8(0x00BFE001u, 0x00u);
     a4000.bus().write32(0x07001000u, 0x11223344u);
 
     a4000.step_instruction();  // MOVE.L #$1100, D0
@@ -1392,6 +1420,9 @@ void test_picasso_ii_and_iv_hardware() {
         rom[0] = 0x11; rom[1] = 0x14;
         a4000.load_rom(rom.data(), rom.size());
         a4000.reset();
+    // Clear OVL bit (CIA-A DDRA bit 0 = output, PRA bit 0 = 0) so low Chip RAM ($00000..$7FFFF) is writable.
+    a4000.bus().write8(0x00BFE201u, 0x03u);
+    a4000.bus().write8(0x00BFE001u, 0x00u);
 
         // Check Z3 Autoconfig: Manufacturer $0877, Product $18, er_Type=0x81, er_Flags=0x20 (32 MB)
         const uint8_t type_hi = a4000.bus().read8(0xFF000000u);
@@ -1446,6 +1477,887 @@ void test_picasso_ii_and_iv_hardware() {
     }
 }
 
+void test_a4000_hdf_mmu_copy_and_ks3x() {
+    std::printf("Running test_a4000_hdf_mmu_copy_and_ks3x...\n");
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() / "amiga_emu_test_a4000_hdf";
+    fs::remove_all(tmp_dir);
+    fs::create_directories(tmp_dir);
+    const fs::path hdf_path = tmp_dir / "a4000_rdb.hdf";
+    const fs::path sf_dir = tmp_dir / "shared";
+    fs::create_directories(sf_dir);
+
+    // 1. Create a 256 KB HDF with an RDB + PART block having a 24-bit Mask (0x00FFFFFE).
+    {
+        std::vector<uint8_t> img(256u * 1024u, 0u);
+        auto be32 = [&](size_t off, uint32_t v) {
+            img[off + 0u] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+            img[off + 1u] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+            img[off + 2u] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            img[off + 3u] = static_cast<uint8_t>(v & 0xFFu);
+        };
+        // Sector 0: RDSK
+        std::memcpy(img.data(), "RDSK", 4);
+        be32(4, 64);
+        be32(28, 1);           // PartitionList -> sector 1
+        be32(32, 0xFFFFFFFFu); // FileSysHeaderList -> none
+        be32(64, 16);          // Cylinders
+        // Sector 1: PART
+        size_t p = 512u;
+        std::memcpy(img.data() + p, "PART", 4);
+        be32(p + 4, 64);
+        be32(p + 16, 0xFFFFFFFFu);
+        img[p + 36] = 3;
+        std::memcpy(img.data() + p + 37, "DH0", 3);
+        be32(p + 128 + 3 * 4, 1);            // Surfaces
+        be32(p + 128 + 4 * 4, 1);            // SectorsPerBlock
+        be32(p + 128 + 5 * 4, 32);           // BlocksPerTrack
+        be32(p + 128 + 6 * 4, 2);            // Reserved
+        be32(p + 128 + 9 * 4, 1);            // LowCyl
+        be32(p + 128 + 10 * 4, 15);          // HighCyl
+        be32(p + 128 + 11 * 4, 30);          // NumBuffers
+        be32(p + 128 + 13 * 4, 0x00100000u); // MaxTransfer
+        be32(p + 128 + 14 * 4, 0x00FFFFFEu); // 24-bit Mask in RDB
+        be32(p + 128 + 15 * 4, 0);           // BootPri
+        be32(p + 128 + 16 * 4, 0x444F5303u); // DOS\3
+
+        std::ofstream f(hdf_path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(img.data()), static_cast<std::streamsize>(img.size()));
+    }
+
+    amiga::Amiga500 a4000;
+    a4000.set_model(amiga::AmigaModel::A4000);
+    a4000.set_fast_ram_mb(16);
+
+    // 2. Load a 1 MB KS 3.X ROM (v45.66): first 512 KB at $E00000, second 512 KB at $F80000.
+    std::vector<uint8_t> rom1m(1024u * 1024u, 0xFFu);
+    auto rw16 = [&](size_t off, uint16_t v) {
+        rom1m[off] = static_cast<uint8_t>(v >> 8);
+        rom1m[off + 1u] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto rw32 = [&](size_t off, uint32_t v) {
+        rw16(off, static_cast<uint16_t>(v >> 16));
+        rw16(off + 2u, static_cast<uint16_t>(v & 0xFFFFu));
+    };
+    rom1m[0] = 0xAA; rom1m[1] = 0xBB; // marker in $E00000 ext ROM
+    const size_t kBase = 512u * 1024u;
+    rw16(kBase + 0u, 0x1114u);
+    rw16(kBase + 2u, 0x4EF9u);
+    rw32(kBase + 4u, 0x00F800D2u);
+    rw16(kBase + 12u, 45u);           // KS 3.X version 45
+    rw16(kBase + 14u, 66u);           // revision 66
+    rw32(kBase + 0x100u, 0x00080000u);
+    rw32(kBase + 0x104u, 0x00F80200u);
+
+    // Program at $F80200: configure MMU (CRP, TC, TT0) and enable D-Cache ($3111)
+    rw16(kBase + 0x200u, 0x203Cu); rw32(kBase + 0x202u, 0x00003111u);  // MOVE.L #$3111, D0
+    rw16(kBase + 0x206u, 0x4E7Bu); rw16(kBase + 0x208u, 0x0002u);      // MOVEC D0, CACR
+    rw16(kBase + 0x20Au, 0xF038u); rw16(kBase + 0x20Cu, 0x4C00u); rw16(kBase + 0x20Eu, 0x2100u); // PMOVE CRP, ($2100).W
+    rw16(kBase + 0x210u, 0xF038u); rw16(kBase + 0x212u, 0x0800u); rw16(kBase + 0x214u, 0x2108u); // PMOVE TT0, ($2108).W
+    rw16(kBase + 0x216u, 0xF038u); rw16(kBase + 0x218u, 0x4000u); rw16(kBase + 0x21Au, 0x210Cu); // PMOVE TC, ($210C).W
+    rw16(kBase + 0x21Cu, 0x4E71u);                                     // NOP
+
+    EXPECT_EQ(a4000.load_rom(rom1m.data(), rom1m.size()), true);
+    EXPECT_EQ(a4000.add_hdf(hdf_path.string()), 0u);
+    a4000.set_shared_folder(sf_dir.string(), "Mac", false);
+    a4000.reset();
+    // Clear OVL bit (CIA-A DDRA bit 0 = output, PRA bit 0 = 0) so low Chip RAM ($00000..$7FFFF) is writable.
+    a4000.bus().write8(0x00BFE201u, 0x03u);
+    a4000.bus().write8(0x00BFE001u, 0x00u);
+
+    // Verify 1 MB ROM mapping and empty A4000 IDE status (0xFF floating bus so scsi.device skips fast)
+    EXPECT_EQ(a4000.bus().read8(0x00E00000u), 0xAAu);
+    EXPECT_EQ(a4000.bus().read16(0x00F8000Cu), 45u);
+    EXPECT_EQ(a4000.bus().read8(0x00DD201Cu), 0xFFu);
+    EXPECT_EQ(a4000.bus().read8(0x00DD2038u), 0xFFu);
+    EXPECT_EQ(a4000.bus().read8(0x00DD203Au), 0x00u);
+
+    // Verify HardDriveController widened 24-bit RDB Mask -> 32-bit for A4000 Fast RAM buffers
+    a4000.bus().write8(0xE80048u, 0xE9u);  // Autoconfig HD at $E90000
+    a4000.bus().write32(0xE9F008u, 0u);    // Select unit 0
+    a4000.bus().write32(0xE9F01Cu, 0x00010000u);  // fill_parmpkt at $10000
+    EXPECT_EQ(a4000.bus().read32(0x00010000u + 72u), 0x7FFFFFFEu);
+
+    // Set up 68030 MMU tables:
+    //   CRP = $80000002_00003000 (short descriptors at $3000)
+    //   TT0 = $00008500 ($00xxxxxx transparent, cache-inhibit=0)
+    //   TC  = $80C08C00 (E=1, PS=12 (4KB), IS=0, TIA=8, TIB=12)
+    a4000.bus().write32(0x2100u, 0x80000002u);
+    a4000.bus().write32(0x2104u, 0x00003000u);
+    a4000.bus().write32(0x2108u, 0x00008500u);
+    a4000.bus().write32(0x210Cu, 0x80C08C00u);
+
+    // Level A entry 0x10 ($10xxxxxx) -> Level B table at $4000
+    a4000.bus().write32(0x3000u + 0x10u * 4u, 0x00004002u);
+    // Level B non-contiguous 4 KB physical pages in A4000 MB Fast RAM ($07xxxxxx):
+    //   $10000000 -> $07020000 (write buf page 0)
+    //   $10001000 -> $07050000 (write buf page 1)
+    //   $10002000 -> $07060000 (read buf page 0)
+    //   $10003000 -> $07080000 (read buf page 1)
+    //   $10004000 -> $07090000 (IOStdReq)
+    a4000.bus().write32(0x4000u + 0u * 4u, 0x07020001u);
+    a4000.bus().write32(0x4000u + 1u * 4u, 0x07050001u);
+    a4000.bus().write32(0x4000u + 2u * 4u, 0x07060001u);
+    a4000.bus().write32(0x4000u + 3u * 4u, 0x07080001u);
+    a4000.bus().write32(0x4000u + 4u * 4u, 0x07090001u);
+
+    a4000.cpu().set_pc(0x00F80200u);
+    for (int i = 0; i < 6; ++i) a4000.step_instruction();
+
+    // Populate 8 KB logical write buffer ($10000000..$10001FFF -> phys $07020000 & $07050000)
+    for (uint32_t i = 0; i < 4096u; ++i) {
+        a4000.bus().write8(0x07020000u + i, static_cast<uint8_t>((i * 3u + 0x11u) & 0xFFu));
+        a4000.bus().write8(0x07050000u + i, static_cast<uint8_t>((i * 7u + 0xA5u) & 0xFFu));
+    }
+
+    // Build IOStdReq at logical $10004000 (phys $07090000) for CMD_WRITE (8192 bytes at offset 64 KB)
+    const uint32_t io_phys = 0x07090000u;
+    a4000.bus().write32(io_phys + 0x18u, 0u);           // io_Unit = 0
+    a4000.bus().write16(io_phys + 0x1Cu, 3u);           // CMD_WRITE
+    a4000.bus().write32(io_phys + 0x24u, 8192u);        // io_Length = 8 KB
+    a4000.bus().write32(io_phys + 0x28u, 0x10000000u);  // io_Data (logical!)
+    a4000.bus().write32(io_phys + 0x2Cu, 65536u);       // io_Offset
+    a4000.bus().write32(0xE9F004u, 0x10004000u);        // Trigger BeginIO with logical io_addr!
+
+    EXPECT_EQ(a4000.bus().read8(io_phys + 0x1Fu), 0u);     // io_Error == 0
+    EXPECT_EQ(a4000.bus().read32(io_phys + 0x20u), 8192u); // io_Actual == 8192
+
+    // Read back 8 KB into logical $10002000..$10003FFF (phys $07060000 & $07080000) via CMD_READ
+    a4000.bus().write16(io_phys + 0x1Cu, 2u);           // CMD_READ
+    a4000.bus().write32(io_phys + 0x20u, 0u);
+    a4000.bus().write32(io_phys + 0x24u, 8192u);
+    a4000.bus().write32(io_phys + 0x28u, 0x10002000u);  // io_Data (logical!)
+    a4000.bus().write32(io_phys + 0x2Cu, 65536u);
+    a4000.bus().write32(0xE9F004u, 0x10004000u);
+
+    EXPECT_EQ(a4000.bus().read8(io_phys + 0x1Fu), 0u);
+    EXPECT_EQ(a4000.bus().read32(io_phys + 0x20u), 8192u);
+    for (uint32_t i = 0; i < 4096u; ++i) {
+        EXPECT_EQ(a4000.bus().read8(0x07060000u + i), static_cast<uint8_t>((i * 3u + 0x11u) & 0xFFu));
+        EXPECT_EQ(a4000.bus().read8(0x07080000u + i), static_cast<uint8_t>((i * 7u + 0xA5u) & 0xFFu));
+    }
+
+    fs::remove_all(tmp_dir);
+}
+
+void test_cpu_chipset_bus_interleaving_and_dma_wait() {
+    std::printf("Running test_cpu_chipset_bus_interleaving_and_dma_wait...\n");
+    amiga::Amiga500 a500;
+    a500.set_model(amiga::AmigaModel::A500);
+    std::vector<uint8_t> rom(512u * 1024u, 0xFFu);
+    auto rw16 = [&](uint32_t off, uint16_t v) {
+        rom[off] = static_cast<uint8_t>(v >> 8);
+        rom[off + 1u] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto rw32 = [&](uint32_t off, uint32_t v) {
+        rw16(off, static_cast<uint16_t>(v >> 16));
+        rw16(off + 2u, static_cast<uint16_t>(v & 0xFFFFu));
+    };
+    rw32(0x00u, 0x00080000u);
+    rw32(0x04u, 0x00F80100u);
+    // $F80100: MOVE.L ($00DFF004).L, D0  (VHPOSR read mid/end-instruction)
+    rw16(0x100u, 0x2039u); rw32(0x102u, 0x00DFF004u);
+    // $F80106: NOP
+    rw16(0x106u, 0x4E71u);
+    // $F80108: MOVE.L D1, ($00010000).L (Chip RAM write affected by DMA contention)
+    rw16(0x108u, 0x23C1u); rw32(0x10Au, 0x00010000u);
+
+    a500.load_rom(rom.data(), rom.size());
+    a500.reset();
+    // Clear OVL so Chip RAM ($010000) is active
+    a500.bus().write8(0x00BFE201u, 0x03u);
+    a500.bus().write8(0x00BFE001u, 0x00u);
+
+    // 1. Mid-instruction bus interleaving: VHPOSR read during MOVE.L ($DFF004).L, D0
+    //    must reflect horizontal clock advancement from the instruction's own bus fetches.
+    const uint32_t vhpos_before = a500.bus().read32(0x00DFF004u) & 0x0000FFFFu;
+    a500.step_instruction();
+    const uint32_t vhpos_read_by_cpu = a500.cpu().d(0) & 0x0000FFFFu;
+    EXPECT_EQ(vhpos_read_by_cpu != vhpos_before, true);
+
+    a500.step_instruction();  // NOP (aligns prefetch)
+
+    // 2. DMA contention (take_wait_cycles): heavy 6-plane lores DMA inside visible line
+    //    must add real wait cycles to Chip RAM access compared to DMA-off.
+    const uint32_t cyc_no_dma = a500.step_instruction();  // MOVE.L D1, ($00010000).L with DMA off
+
+    // Advance to visible line >= 50 and enable 6 bitplanes (heavy DMA contention across DDFSTRT..DDFSTOP)
+    a500.bus().write16(0x00DFF096u, 0x8300u);  // DMACON: DMAEN | BPLEN
+    a500.bus().write16(0x00DFF100u, 0x6200u);  // BPLCON0: 6 bitplanes lores
+    a500.bus().write16(0x00DFF092u, 0x0038u);  // DDFSTRT
+    a500.bus().write16(0x00DFF094u, 0x00D0u);  // DDFSTOP
+    // Step until inside visible line (vpos >= 60) and active display window (hpos inside DDFSTRT..DDFSTOP)
+    while (a500.custom().vpos() < 60u) {
+        a500.cpu().set_pc(0x00F80106u);  // NOP
+        a500.step_instruction();
+    }
+    // Position hpos near DDFSTRT ($38 CCK -> ~112 cycles into line)
+    while (((a500.bus().read16(0x00DFF006u) & 0x00FFu) < 0x3Au) ||
+           ((a500.bus().read16(0x00DFF006u) & 0x00FFu) > 0xB0u)) {
+        a500.cpu().set_pc(0x00F80106u);
+        a500.step_instruction();
+    }
+    a500.cpu().set_pc(0x00F80108u);  // MOVE.L D1, ($00010000).L
+    const uint32_t cyc_with_dma = a500.step_instruction();
+    EXPECT_EQ(cyc_with_dma > cyc_no_dma, true);
+}
+
+void test_cia_e_clock_sync_and_cascade() {
+    std::printf("Running test_cia_e_clock_sync_and_cascade...\n");
+    amiga::Amiga500 a500;
+    a500.set_model(amiga::AmigaModel::A500);
+    std::vector<uint8_t> rom(512u * 1024u, 0xFFu);
+    auto rw16 = [&](uint32_t off, uint16_t v) {
+        rom[off] = static_cast<uint8_t>(v >> 8);
+        rom[off + 1u] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto rw32 = [&](uint32_t off, uint32_t v) {
+        rw16(off, static_cast<uint16_t>(v >> 16));
+        rw16(off + 2u, static_cast<uint16_t>(v & 0xFFFFu));
+    };
+    rw32(0x00u, 0x00080000u);
+    rw32(0x04u, 0x00F80100u);
+    // $F80100: NOP (prime prefetch)
+    rw16(0x100u, 0x4E71u);
+    // $F80102: MOVE.B ($00F80000).L, D0  (ROM read: 16 cycles, 0 wait states)
+    rw16(0x102u, 0x1039u); rw32(0x104u, 0x00F80000u);
+    // $F80108: MOVE.B ($00BFE001).L, D0  (CIA-A read: 16 cycles + VPA/VMA E-clock wait states 6..15)
+    rw16(0x108u, 0x1039u); rw32(0x10Au, 0x00BFE001u);
+
+    a500.load_rom(rom.data(), rom.size());
+    a500.reset();
+    a500.bus().write8(0x00BFE201u, 0x03u);
+    a500.bus().write8(0x00BFE001u, 0x00u);
+
+    a500.step_instruction();  // NOP
+    const uint32_t cyc_ram = a500.step_instruction();
+    const uint32_t cyc_cia = a500.step_instruction();
+    EXPECT_EQ(cyc_cia >= cyc_ram + 6u, true);
+    EXPECT_EQ(cyc_cia <= cyc_ram + 15u, true);
+
+    // 2. CIA Timer A remainder preservation + Timer B cascade mode (CRB bits 6:5 = 10 -> 0x40)
+    amiga::Cia8520 cia;
+    cia.write(0x4u, 3u);     // TALO = 3
+    cia.write(0x5u, 0u);     // TAHI = 0
+    cia.write(0x6u, 2u);     // TBLO = 2
+    cia.write(0x7u, 0u);     // TBHI = 0
+    cia.write(0xDu, 0x83u);  // Enable TA + TB IRQ mask
+    cia.write(0xEu, 0x11u);  // CRA: force load + start continuous
+    cia.write(0xFu, 0x51u);  // CRB: force load + cascade TA underflows (0x40) + start
+
+    cia.tick_e_clocks(7u);   // TA underflows twice (at 3 and 6), 1 tick remaining -> TA=2; TB underflows once!
+    EXPECT_EQ(cia.read(0x4u), 2u);
+    const uint8_t icr = cia.read(0xDu);
+    EXPECT_EQ((icr & 0x83u), 0x83u);  // IRQ + TA + TB all set
+}
+
+void test_fast_vs_chip_ram_timing_a1200_a4000() {
+    std::printf("Running test_fast_vs_chip_ram_timing_a1200_a4000...\n");
+    auto setup_rom = [](std::vector<uint8_t>& rom, uint32_t fast_addr) {
+        auto rw16 = [&](uint32_t off, uint16_t v) {
+            rom[off] = static_cast<uint8_t>(v >> 8);
+            rom[off + 1u] = static_cast<uint8_t>(v & 0xFFu);
+        };
+        auto rw32 = [&](uint32_t off, uint32_t v) {
+            rw16(off, static_cast<uint16_t>(v >> 16));
+            rw16(off + 2u, static_cast<uint16_t>(v & 0xFFFFu));
+        };
+        rw32(0x00u, 0x00080000u);
+        rw32(0x04u, 0x00F80100u);
+        // $F80100: NOP; NOP (4 bytes, aligns next instruction to 4-byte I-Cache line)
+        rw16(0x100u, 0x4E71u);
+        rw16(0x102u, 0x4E71u);
+        // $F80104: MOVE.W ($00010000).L, D0  (Chip RAM read, 6 bytes)
+        rw16(0x104u, 0x3039u); rw32(0x106u, 0x00010000u);
+        // $F8010A: NOP (2 bytes, aligns next instruction to 4-byte I-Cache line)
+        rw16(0x10Au, 0x4E71u);
+        // $F8010C: MOVE.W (fast_addr).L, D0   (Fast RAM read, 6 bytes)
+        rw16(0x10Cu, 0x3039u); rw32(0x10Eu, fast_addr);
+    };
+
+    // 1. A1200 (68EC020 14 MHz): Chip RAM read slower than Zorro II Fast RAM ($200000)
+    {
+        auto a1200_ptr = std::make_unique<amiga::Amiga500>();
+        auto& a1200 = *a1200_ptr;
+        a1200.set_model(amiga::AmigaModel::A1200);
+        a1200.set_fast_ram_mb(4);
+        std::vector<uint8_t> rom(512u * 1024u, 0xFFu);
+        setup_rom(rom, 0x00200000u);
+        a1200.load_rom(rom.data(), rom.size());
+        a1200.reset();
+        a1200.bus().write8(0x00BFE201u, 0x03u);
+        a1200.bus().write8(0x00BFE001u, 0x00u);
+        a1200.bus().write8(0x00E80048u, 0x20u);  // Autoconfig 4 MB Fast RAM at $200000
+
+        const uint32_t n1 = a1200.step_instruction();  // NOP
+        const uint32_t n2 = a1200.step_instruction();  // NOP
+        (void)n1; (void)n2;
+        const uint32_t chip_cyc = a1200.step_instruction();
+        a1200.step_instruction();  // NOP
+        const uint32_t fast_cyc = a1200.step_instruction();
+        EXPECT_EQ(chip_cyc > fast_cyc, true);
+    }
+
+    // 2. A4000 (68030 25 MHz): Chip RAM read slower than MB Fast RAM ($07000000)
+    {
+        auto a4000_ptr = std::make_unique<amiga::Amiga500>();
+        auto& a4000 = *a4000_ptr;
+        a4000.set_model(amiga::AmigaModel::A4000);
+        std::vector<uint8_t> rom(512u * 1024u, 0xFFu);
+        setup_rom(rom, 0x07000000u);
+        a4000.load_rom(rom.data(), rom.size());
+        a4000.reset();
+        a4000.bus().write8(0x00BFE201u, 0x03u);
+        a4000.bus().write8(0x00BFE001u, 0x00u);
+
+        a4000.step_instruction();  // NOP
+        a4000.step_instruction();  // NOP
+        const uint32_t chip_cyc = a4000.step_instruction();
+        a4000.step_instruction();  // NOP
+        const uint32_t fast_cyc = a4000.step_instruction();
+        EXPECT_EQ(chip_cyc > fast_cyc, true);
+    }
+}
+
+void test_paula_adkcon_clxdat_and_bltpri() {
+    std::printf("Running test_paula_adkcon_clxdat_and_bltpri...\n");
+    amiga::Amiga500 a500;
+    a500.set_model(amiga::AmigaModel::A500);
+    a500.reset();
+    a500.bus().write8(0x00BFE201u, 0x03u);
+    a500.bus().write8(0x00BFE001u, 0x00u);
+
+    auto& custom = a500.custom();
+    auto& bus = a500.bus();
+
+    // 1. Paula ADKCON AM/FM modulation: CH0 modulates CH1 volume (USE0V1 = bit 0),
+    //    CH1 modulates CH2 period (USE1P2 = bit 5).
+    bus.write16(0x00010000u, 0x002Au);  // vol = 42
+    bus.write16(0x00010002u, 0x0015u);  // vol = 21
+    bus.write16(0x00010100u, 0x0190u);  // per = 400
+    bus.write16(0x00010102u, 0x0190u);
+    bus.write16(0x00010200u, 0x7F00u);
+
+    custom.write16(0x0A0u, 0x0001u); custom.write16(0x0A2u, 0x0000u);  // AUD0LC = $010000
+    custom.write16(0x0A4u, 2u);       custom.write16(0x0A6u, 100u);     // AUD0LEN=2, AUD0PER=100
+    custom.write16(0x0B0u, 0x0001u); custom.write16(0x0B2u, 0x0100u);  // AUD1LC = $010100
+    custom.write16(0x0B4u, 2u);       custom.write16(0x0B6u, 100u);
+    custom.write16(0x0C0u, 0x0001u); custom.write16(0x0C2u, 0x0200u);  // AUD2LC = $010200
+    custom.write16(0x0C4u, 1u);       custom.write16(0x0C6u, 200u);
+
+    custom.write16(0x09Eu, 0x8021u);  // ADKCON: SET | USE0V1 | USE1P2
+    custom.write16(0x096u, 0x8207u);  // DMACON: SET | DMAEN | AUD0EN | AUD1EN | AUD2EN
+
+    bool dummy_idx = false;
+    // Tick past startup (~227 CCK = 454 CPU cycles) -> CH0 sets CH1.vol=42, CH1 sets CH2.per=400
+    custom.tick_cpu_cycles(500u, false, false, dummy_idx);
+    // Verify via capture_state()
+    const auto st1 = custom.capture_state();
+    EXPECT_EQ(st1.audio[1].vol, 42u);
+    EXPECT_EQ(st1.audio[2].per, 400u);
+
+    // 2. Denise pixel-accurate CLXDAT ($DFF00E): PF1 vs PF2 vs SPR0 vs SPR2
+    custom.write16(0x096u, 0x0007u);  // Disable audio DMA
+    custom.write16(0x096u, 0x8320u);  // DMACON: DMAEN | BPLEN | SPREN
+    custom.write16(0x100u, 0x2600u);  // BPLCON0: 2 bitplanes + Dual Playfield (DPF=1)
+    custom.write16(0x092u, 0x0038u);  // DDFSTRT
+    custom.write16(0x094u, 0x00D0u);  // DDFSTOP
+    custom.write16(0x08Eu, 0x2C81u);  // DIWSTRT
+    custom.write16(0x090u, 0xF4C1u);  // DIWSTOP
+
+    // Bitplane 1 (PF1) & Bitplane 2 (PF2) both have 0xFFFF at word 0 of line 60
+    for (uint32_t i = 0; i < 40u * 80u; i += 2u) {
+        bus.write16(0x00020000u + i, 0xFFFFu);
+        bus.write16(0x00024000u + i, 0xFFFFu);
+    }
+    custom.write16(0x0E0u, 0x0002u); custom.write16(0x0E2u, 0x0000u);
+    custom.write16(0x0E4u, 0x0002u); custom.write16(0x0E6u, 0x4000u);
+
+    // Sprite 0 and Sprite 2 overlapping at HSTART=$40 (pixel x=0 inside display) on lines 50..70
+    bus.write16(0x00028000u, 0x3240u);  // VSTART=50, HSTART=$80
+    bus.write16(0x00028002u, 0x4600u);  // VSTOP=70
+    bus.write16(0x00028004u, 0xFFFFu);  // Sprite data A
+    bus.write16(0x00028006u, 0x0000u);  // Sprite data B
+    bus.write16(0x00028008u, 0x0000u); bus.write16(0x0002800Au, 0x0000u);
+
+    bus.write16(0x00029000u, 0x3240u);
+    bus.write16(0x00029002u, 0x4600u);
+    bus.write16(0x00029004u, 0xFFFFu);
+    bus.write16(0x00029006u, 0x0000u);
+    bus.write16(0x00029008u, 0x0000u); bus.write16(0x0002900Au, 0x0000u);
+
+    custom.write16(0x120u, 0x0002u); custom.write16(0x122u, 0x8000u);  // SPR0PT
+    custom.write16(0x128u, 0x0002u); custom.write16(0x12Au, 0x9000u);  // SPR2PT
+    custom.write16(0x098u, 0x00C3u);  // CLXCON: ENBP1|ENBP2 (bits 6,7) + MVBP1|MVBP2 (bits 0,1)
+
+    // Advance a full frame so lines 50..70 are rendered
+    for (int f = 0; f < 312; ++f) {
+        custom.tick_cpu_cycles(454u, false, false, dummy_idx);
+    }
+    const uint16_t clx1 = custom.read16(0x00Eu);
+    const uint16_t clx2 = custom.read16(0x00Eu);
+    // Expect PF1vsPF2 (bit 0), PF1vsSPR0/1 (bit 1), PF1vsSPR2/3 (bit 2),
+    // PF2vsSPR0/1 (bit 5), PF2vsSPR2/3 (bit 6), SPR0/1vsSPR2/3 (bit 9)
+    EXPECT_EQ((clx1 & 0x0267u), 0x0267u);
+    EXPECT_EQ(clx2, 0x0000u);
+
+    // 3. BLTPRI (DMACON bit 10) accelerates Blitter compared to shared mode
+    auto run_blit = [&](bool nasty) -> uint32_t {
+        custom.write16(0x096u, 0x7FFFu);  // Clear all DMACON
+        custom.write16(0x096u, nasty ? 0x8640u : 0x8240u);  // DMAEN | BLTEN | (BLTPRI)
+        custom.write16(0x040u, 0x09F0u);  // A->D copy
+        custom.write16(0x042u, 0x0000u);
+        custom.write16(0x050u, 0x0003u); custom.write16(0x052u, 0x0000u);  // BLTAPT = $030000
+        custom.write16(0x054u, 0x0004u); custom.write16(0x056u, 0x0000u);  // BLTDPT = $040000
+        custom.write16(0x064u, 0x0000u); custom.write16(0x066u, 0x0000u);
+        custom.write16(0x058u, static_cast<uint16_t>((32u << 6) | 16u));   // 16x32 = 512 words
+        uint32_t cyc = 0;
+        while ((custom.read16(0x002u) & 0x4000u) != 0u && cyc < 50000u) {
+            custom.tick_cpu_cycles(4u, false, false, dummy_idx);
+            cyc += 4u;
+        }
+        return cyc;
+    };
+    const uint32_t cyc_shared = run_blit(false);
+    const uint32_t cyc_nasty = run_blit(true);
+    EXPECT_EQ(cyc_nasty < cyc_shared, true);
+
+    // 4. Floppy drive sound panning: right-side for A500/A600/A1200, centered for A4000
+    {
+        auto measure_lr = [&](amiga::AmigaModel model) -> std::pair<float, float> {
+            amiga::Amiga500 m;
+            m.set_model(model);
+            m.reset();
+            // Trigger step click on DF0 (select DF0 + pulse STEP)
+            m.floppy(0).write_cia_b_prb(0xF7u);  // /SEL0 = 0, /STEP = 1
+            m.floppy(0).write_cia_b_prb(0xF6u);  // /STEP = 0 (falling edge -> step!)
+            m.floppy(0).write_cia_b_prb(0xF7u);
+            bool idx = false;
+            m.custom().tick_cpu_cycles(4000u, false, false, idx);
+            std::vector<float> buf(512u * 2u, 0.0f);
+            const size_t got = m.custom().read_audio(buf.data(), 512u);
+            float max_l = 0.0f, max_r = 0.0f;
+            for (size_t i = 0; i < got; ++i) {
+                max_l = std::max(max_l, std::abs(buf[i * 2u]));
+                max_r = std::max(max_r, std::abs(buf[i * 2u + 1u]));
+            }
+            return {max_l, max_r};
+        };
+        auto [a500_l, a500_r] = measure_lr(amiga::AmigaModel::A500);
+        auto [a1200_l, a1200_r] = measure_lr(amiga::AmigaModel::A1200);
+        auto [a4000_l, a4000_r] = measure_lr(amiga::AmigaModel::A4000);
+        EXPECT_EQ(a500_r > a500_l * 10.0f, true);
+        EXPECT_EQ(a1200_r > a1200_l * 10.0f, true);
+        EXPECT_EQ(std::abs(a4000_r - a4000_l) < 0.0001f && a4000_r > 0.001f, true);
+    }
+}
+
+void test_fat_gary_bus_error_and_native_ide() {
+    // 1. Fat Gary TOENB ($00DE0001 bit 7) Bus Error on A4000 (68030)
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A4000);
+        m.reset();
+        // Disable OVL so $00000000.. is Chip RAM
+        m.bus().write8(0x00BFE201u, 0x03u);
+        m.bus().write8(0x00BFE001u, 0x00u);
+        m.bus().write32(0x000000u, 0x00010000u);  // Initial SSP
+        m.bus().write32(0x000004u, 0x00001000u);  // Initial PC
+        m.bus().write32(0x000008u, 0x00002000u);  // Vector 2 (Bus Error) handler
+        m.bus().write16(0x002000u, 0x4E71u);      // NOP at handler
+
+        uint32_t pc = 0x001000u;
+        auto emit16 = [&](uint16_t w) {
+            m.bus().write16(pc, w);
+            pc += 2u;
+        };
+        // MOVE.B #$00, $00DE0001.L (disable Fat Gary TOENB)
+        emit16(0x13FCu); emit16(0x0000u); emit16(0x00DEu); emit16(0x0001u);
+        // MOVE.B $10000000.L, D0 (TOENB=0 -> no Bus Error, returns 0xFF)
+        emit16(0x1039u); emit16(0x1000u); emit16(0x0000u);
+        // MOVE.B #$80, $00DE0001.L (enable Fat Gary TOENB)
+        emit16(0x13FCu); emit16(0x0080u); emit16(0x00DEu); emit16(0x0001u);
+        // MOVE.B $00E80000.L, D1 (AutoConfig space must NOT fault even with TOENB=1)
+        emit16(0x1239u); emit16(0x00E8u); emit16(0x0000u);
+        // MOVE.B $10000000.L, D2 (unmapped read with TOENB=1 -> Bus Error!)
+        emit16(0x1439u); emit16(0x1000u); emit16(0x0000u);
+
+        m.cpu().reset();
+        EXPECT_EQ(m.bus().read8(0x00DE0001u), 0x80u);
+
+        m.cpu().step();  // MOVE.B #$00, $00DE0001.L
+        EXPECT_EQ(m.bus().read8(0x00DE0001u), 0x00u);
+
+        m.cpu().step();  // MOVE.B $10000000.L, D0
+        EXPECT_EQ(m.cpu().pc(), 0x00100Eu);
+        EXPECT_EQ(m.cpu().d(0) & 0xFFu, 0xFFu);
+
+        m.cpu().step();  // MOVE.B #$80, $00DE0001.L
+        EXPECT_EQ(m.bus().read8(0x00DE0001u), 0x80u);
+
+        m.cpu().step();  // MOVE.B $00E80000.L, D1 (must not fault)
+        EXPECT_EQ(m.cpu().pc(), 0x00101Cu);
+
+        m.cpu().step();  // MOVE.B $10000000.L, D2 -> vector 2 Bus Error
+        EXPECT_EQ(m.cpu().pc(), 0x002000u);
+        const uint32_t sp = m.cpu().a(7);
+        const uint16_t fmt_vec = m.bus().read16(sp + 6u);
+        EXPECT_EQ((fmt_vec >> 12) & 0xFu, 0xAu);     // 68030 Format $A short bus fault frame
+        EXPECT_EQ(fmt_vec & 0x0FFFu, 0x0008u);       // Vector 2 offset ($08)
+
+        // Also verify unmapped write faults when TOENB=1
+        m.bus().write32(0x000004u, 0x00001100u);
+        m.bus().write16(0x001100u, 0x13FCu);         // MOVE.B #$55, $10000000.L
+        m.bus().write16(0x001102u, 0x0055u);
+        m.bus().write16(0x001104u, 0x1000u);
+        m.bus().write16(0x001106u, 0x0000u);
+        m.cpu().reset();
+        m.bus().write8(0x00DE0001u, 0x80u);
+        m.cpu().step();
+        EXPECT_EQ(m.cpu().pc(), 0x002000u);
+    }
+
+    // 2. Optional .hdf routing via native Gayle IDE ($DD2000 / $DA2000)
+    {
+        const std::string tmp_hdf = "/tmp/amiga_emu_test_ide.hdf";
+        {
+            std::vector<uint8_t> img(64u * 1024u, 0u);
+            const char sig[] = "IDE_TEST";
+            std::memcpy(img.data(), sig, 8u);
+            std::ofstream ofs(tmp_hdf, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(img.data()), static_cast<std::streamsize>(img.size()));
+        }
+
+        // A4000 with native IDE enabled -> routes unit 0 to gayle_ide_ ($DD2000)
+        amiga::Amiga500 a4000;
+        a4000.set_model(amiga::AmigaModel::A4000);
+        a4000.set_native_ide_enabled(true);
+        EXPECT_EQ(a4000.native_ide_enabled(), true);
+        EXPECT_EQ(a4000.add_hdf(tmp_hdf), size_t{0});
+        EXPECT_EQ(a4000.gayle_ide().attached(), true);
+        EXPECT_EQ(a4000.hd().unit_count(), size_t{0});
+
+        // Read sector 0 via A4000 IDE registers ($00DD2000)
+        a4000.bus().write8(0x00DD2018u, 0xE0u);  // Drive/Head: LBA, drive 0
+        a4000.bus().write8(0x00DD2008u, 0x01u);  // Sector count = 1
+        a4000.bus().write8(0x00DD200Cu, 0x00u);  // LBA 0..7
+        a4000.bus().write8(0x00DD2010u, 0x00u);  // LBA 8..15
+        a4000.bus().write8(0x00DD2014u, 0x00u);  // LBA 16..23
+        a4000.bus().write8(0x00DD201Cu, 0x20u);  // CMD: READ SECTORS
+        const uint16_t w0 = a4000.bus().read16(0x00DD2000u);
+        const uint16_t w1 = a4000.bus().read16(0x00DD2000u);
+        EXPECT_EQ(w0, 0x4944u);  // "ID"
+        EXPECT_EQ(w1, 0x455Fu);  // "E_"
+
+        a4000.remove_hdf(0);
+        EXPECT_EQ(a4000.gayle_ide().attached(), false);
+
+        // A1200 with native IDE enabled -> routes unit 0 to gayle_ide_ ($DA2000)
+        amiga::Amiga500 a1200;
+        a1200.set_model(amiga::AmigaModel::A1200);
+        a1200.set_native_ide_enabled(true);
+        EXPECT_EQ(a1200.add_hdf(tmp_hdf), size_t{0});
+        EXPECT_EQ(a1200.gayle_ide().attached(), true);
+        EXPECT_EQ(a1200.hd().unit_count(), size_t{0});
+
+        // Toggling back to false re-routes to AutoConfig HD controller
+        a1200.set_native_ide_enabled(false);
+        EXPECT_EQ(a1200.gayle_ide().attached(), false);
+        EXPECT_EQ(a1200.hd().unit_count(), size_t{1});
+
+        std::remove(tmp_hdf.c_str());
+    }
+}
+
+void test_ipf_format_and_drive_mechanics() {
+    auto push_be32 = [](std::vector<uint8_t>& buf, uint32_t v) {
+        buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+        buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+    };
+    auto crc32 = [](const uint8_t* p, size_t len, bool zero_crc) -> uint32_t {
+        uint32_t c = 0xFFFFFFFFu;
+        for (size_t i = 0; i < len; ++i) {
+            const uint8_t b = (zero_crc && i >= 8u && i < 12u) ? 0u : p[i];
+            c ^= b;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1u) ? ((c >> 1) ^ 0xEDB88320u) : (c >> 1);
+            }
+        }
+        return c ^ 0xFFFFFFFFu;
+    };
+    auto finalize_rec = [&](std::vector<uint8_t>& buf, size_t start) {
+        const uint32_t len = static_cast<uint32_t>(buf.size() - start);
+        buf[start + 4u] = static_cast<uint8_t>((len >> 24) & 0xFFu);
+        buf[start + 5u] = static_cast<uint8_t>((len >> 16) & 0xFFu);
+        buf[start + 6u] = static_cast<uint8_t>((len >> 8) & 0xFFu);
+        buf[start + 7u] = static_cast<uint8_t>(len & 0xFFu);
+        const uint32_t c = crc32(buf.data() + start, len, true);
+        buf[start + 8u] = static_cast<uint8_t>((c >> 24) & 0xFFu);
+        buf[start + 9u] = static_cast<uint8_t>((c >> 16) & 0xFFu);
+        buf[start + 10u] = static_cast<uint8_t>((c >> 8) & 0xFFu);
+        buf[start + 11u] = static_cast<uint8_t>(c & 0xFFu);
+    };
+
+    // 1. Synthetic CAPS .ipf image with Sync ($4489), Data, Gap, and Fuzzy chunks
+    std::vector<uint8_t> ipf;
+    // CAPS record (12 bytes)
+    {
+        const size_t s = ipf.size();
+        ipf.insert(ipf.end(), {'C', 'A', 'P', 'S'});
+        push_be32(ipf, 0u);
+        push_be32(ipf, 0u);
+        finalize_rec(ipf, s);
+    }
+    // INFO record (96 bytes)
+    {
+        const size_t s = ipf.size();
+        ipf.insert(ipf.end(), {'I', 'N', 'F', 'O'});
+        push_be32(ipf, 0u); push_be32(ipf, 0u);
+        push_be32(ipf, 1u); push_be32(ipf, 1u); push_be32(ipf, 1u);
+        for (int i = 0; i < 18; ++i) push_be32(ipf, 0u);
+        finalize_rec(ipf, s);
+    }
+    // IMGE record (80 bytes) for track 0, side 0, data_key 1
+    {
+        const size_t s = ipf.size();
+        ipf.insert(ipf.end(), {'I', 'M', 'G', 'E'});
+        push_be32(ipf, 0u); push_be32(ipf, 0u);
+        push_be32(ipf, 0u);      // track
+        push_be32(ipf, 0u);      // side
+        push_be32(ipf, 2u);      // density
+        push_be32(ipf, 1u);      // signal_type
+        push_be32(ipf, 12500u);  // track_bytes
+        push_be32(ipf, 0u);      // start_byte_pos
+        push_be32(ipf, 0u);      // start_bit_pos
+        push_be32(ipf, 160u);    // data_bits
+        push_be32(ipf, 160u);    // gap_bits
+        push_be32(ipf, 100000u); // track_bits
+        push_be32(ipf, 1u);      // block_count
+        push_be32(ipf, 0u);      // encoder_process
+        push_be32(ipf, 0u);      // track_flags
+        push_be32(ipf, 1u);      // data_key
+        push_be32(ipf, 0u); push_be32(ipf, 0u); push_be32(ipf, 0u);
+        finalize_rec(ipf, s);
+    }
+    // DATA payload: 1 block descriptor (32 bytes) + stream
+    std::vector<uint8_t> payload;
+    push_be32(payload, 160u);  // data_bits (20 MFM bytes)
+    push_be32(payload, 160u);  // gap_bits
+    push_be32(payload, 20u);   // data_bytes
+    push_be32(payload, 20u);   // gap_bytes
+    push_be32(payload, 1u);    // encoder_type = CAPS
+    push_be32(payload, 0u);    // block_flags
+    push_be32(payload, 0xAAu); // gap_default
+    push_be32(payload, 32u);   // data_offset
+    // Stream: Data 2 bytes (0x00, 0x00) -> 4 MFM bytes; Sync 4 bytes ($4489 $4489); Data 6 bytes; End
+    payload.push_back(0x22u); payload.push_back(2u); payload.push_back(0x00u); payload.push_back(0x00u);
+    payload.push_back(0x21u); payload.push_back(4u);
+    payload.push_back(0x44u); payload.push_back(0x89u); payload.push_back(0x44u); payload.push_back(0x89u);
+    payload.push_back(0x22u); payload.push_back(6u);
+    payload.insert(payload.end(), {0xDEu, 0xADu, 0xBEu, 0xEFu, 0xCAu, 0xFEu});
+    payload.push_back(0x25u); payload.push_back(2u);  // Fuzzy 2 MFM bytes
+    payload.push_back(0x00u);
+    // DATA record (28 bytes) + payload
+    {
+        const size_t s = ipf.size();
+        ipf.insert(ipf.end(), {'D', 'A', 'T', 'A'});
+        push_be32(ipf, 0u); push_be32(ipf, 0u);
+        push_be32(ipf, static_cast<uint32_t>(payload.size()));
+        push_be32(ipf, 320u);
+        push_be32(ipf, crc32(payload.data(), payload.size(), false));
+        push_be32(ipf, 1u);  // data_key
+        finalize_rec(ipf, s);
+        ipf.insert(ipf.end(), payload.begin(), payload.end());
+    }
+
+    EXPECT_EQ(amiga::is_ipf_data(ipf.data(), ipf.size()), true);
+    std::vector<amiga::IpfTrack> ipf_tracks;
+    EXPECT_EQ(amiga::decode_ipf(ipf.data(), ipf.size(), ipf_tracks), true);
+    EXPECT_EQ(ipf_tracks.size(), size_t{1});
+
+    amiga::FloppyDrive fd;
+    fd.reset();
+    EXPECT_EQ(fd.insert_ipf(ipf.data(), ipf.size()), true);
+    EXPECT_EQ(fd.write_protected(), true);
+    bool idx = false;
+    EXPECT_EQ(fd.sync_to_word(0x4489u, 64u, idx), true);
+    EXPECT_EQ(fd.read_mfm_word(idx), 0x4489u);
+
+    // Corrupted CRC-32 must be rejected
+    std::vector<uint8_t> bad_ipf = ipf;
+    bad_ipf[20] ^= 0xFFu;
+    EXPECT_EQ(amiga::decode_ipf(bad_ipf.data(), bad_ipf.size(), ipf_tracks), false);
+
+    // 2. Real downloaded .ipf demo images (if present)
+    const char* sample_ipfs[] = {
+        "/Users/tomasz/AmigaEmu/Floppies/Demos/Shadow of the Beast (demo-rolling) (1989)(Psygnosis).ipf",
+        "/Users/tomasz/AmigaEmu/Floppies/Demos/Rally Cross Challenge (demo-rolling) (1989)(Anco).ipf"
+    };
+    for (const char* path : sample_ipfs) {
+        std::ifstream f(path, std::ios::binary);
+        if (f.good()) {
+            amiga::FloppyDrive real_fd;
+            real_fd.reset();
+            EXPECT_EQ(real_fd.insert_adf_file(path), true);
+            bool real_idx = false;
+            EXPECT_EQ(real_fd.sync_to_word(0x4489u, 6400u, real_idx), true);
+        }
+    }
+    // Verify all 11 sectors on Track 0 Side 0 of Shadow of the Beast (100,150-bit wrap) have valid data checksums
+    {
+        const char* sotb = sample_ipfs[0];
+        std::ifstream f(sotb, std::ios::binary);
+        if (f.good()) {
+            amiga::FloppyDrive sotb_fd;
+            sotb_fd.reset();
+            EXPECT_EQ(sotb_fd.insert_adf_file(sotb), true);
+            for (int sec = 0; sec < 11; ++sec) {
+                bool s_idx = false;
+                EXPECT_EQ(sotb_fd.sync_to_word(0x4489u, 7000u, s_idx), true);
+                uint16_t w = sotb_fd.read_mfm_word(s_idx);
+                if (w == 0x4489u) w = sotb_fd.read_mfm_word(s_idx);
+                for (int i = 0; i < 23; ++i) (void)sotb_fd.read_mfm_word(s_idx);
+                const uint32_t d_odd_s = (static_cast<uint32_t>(sotb_fd.read_mfm_word(s_idx)) << 16) | sotb_fd.read_mfm_word(s_idx);
+                const uint32_t d_even_s = (static_cast<uint32_t>(sotb_fd.read_mfm_word(s_idx)) << 16) | sotb_fd.read_mfm_word(s_idx);
+                const uint32_t data_stored = ((d_odd_s & 0x55555555u) << 1) | (d_even_s & 0x55555555u);
+                uint32_t data_calc = 0;
+                for (int i = 0; i < 256; ++i) {
+                    const uint32_t l = (static_cast<uint32_t>(sotb_fd.read_mfm_word(s_idx)) << 16) | sotb_fd.read_mfm_word(s_idx);
+                    data_calc ^= l;
+                }
+                data_calc &= 0x55555555u;
+                EXPECT_EQ(data_calc, data_stored);
+            }
+        }
+    }
+
+    // 3. Drive mechanics: motor spin-up (/RDY), step settle, DSKCHANGE latch, and INDEX pulse
+    fd.reset();
+    EXPECT_EQ(fd.insert_ipf(ipf.data(), ipf.size()), true);
+    // Select DF0 with /MTR=0 -> motor_on=true, motor_ready=false (/RDY bit 5 == 1)
+    fd.write_cia_b_prb(0x77u);
+    EXPECT_EQ(fd.motor_on(), true);
+    EXPECT_EQ(fd.motor_ready(), false);
+    EXPECT_EQ((fd.cia_a_status_bits() & 0x20u) != 0u, true);
+
+    fd.tick_cycles(amiga::FloppyDrive::MOTOR_SPINUP_CYCLES);
+    EXPECT_EQ(fd.motor_ready(), true);
+    EXPECT_EQ((fd.cia_a_status_bits() & 0x20u) == 0u, true);
+
+    // Step inward -> step settle timer active, clears after STEP_SETTLE_CYCLES
+    fd.write_cia_b_prb(0x75u);  // DIR=0 (inward), /STEP=1
+    fd.write_cia_b_prb(0x74u);  // /STEP=0
+    EXPECT_EQ(fd.cylinder(), 1u);
+    EXPECT_EQ(fd.is_step_settling(), true);
+    fd.tick_cycles(amiga::FloppyDrive::STEP_SETTLE_CYCLES);
+    EXPECT_EQ(fd.is_step_settling(), false);
+
+    // Eject -> /CHNG=0; re-insert -> /CHNG stays 0 until STEP pulse
+    fd.eject();
+    EXPECT_EQ((fd.cia_a_status_bits() & 0x04u) == 0u, true);
+    EXPECT_EQ(fd.insert_ipf(ipf.data(), ipf.size()), true);
+    EXPECT_EQ((fd.cia_a_status_bits() & 0x04u) == 0u, true);
+    fd.write_cia_b_prb(0x77u);  // /STEP=1, DIR=1 (outward)
+    fd.write_cia_b_prb(0x76u);  // /STEP=0
+    EXPECT_EQ((fd.cia_a_status_bits() & 0x04u) != 0u, true);
+
+    // Full revolution fires out_index == true
+    bool saw_index = false;
+    for (size_t i = 0; i < 7000u; ++i) {
+        bool w_idx = false;
+        (void)fd.read_mfm_word(w_idx);
+        if (w_idx) {
+            saw_index = true;
+            break;
+        }
+    }
+    EXPECT_EQ(saw_index, true);
+}
+
+void test_a2065_zorro2_ethernet_and_slirp() {
+    amiga::Amiga500 a4000;
+    a4000.set_model(amiga::AmigaModel::A4000);
+    a4000.set_fast_ram_mb(64u);  // Zorro III Fast RAM ($FF000000) so A2065 is first on Zorro II ($E80000)
+    a4000.set_a2065_inserted(true);
+    a4000.a2065().set_host_net_enabled(false);  // Pure local SLIRP (ARP/ICMP/DHCP) without host sockets
+    a4000.reset();
+
+    // 1. Zorro II AutoConfig ($00E80000): 64 KB ($C1), Product $70 (112), Manufacturer $0202 (Commodore)
+    auto dec_inv_byte = [&](uint32_t off) -> uint8_t {
+        const uint8_t hi = static_cast<uint8_t>((~a4000.bus().read8(0x00E80000u + off) >> 4) & 0x0Fu);
+        const uint8_t lo = static_cast<uint8_t>((~a4000.bus().read8(0x00E80000u + off + 2u) >> 4) & 0x0Fu);
+        return static_cast<uint8_t>((hi << 4) | lo);
+    };
+    for (int slot = 0; slot < 8; ++slot) {
+        if (dec_inv_byte(0x04u) == 0x70u && dec_inv_byte(0x10u) == 0x02u) break;
+        a4000.bus().write8(0x00E8004Cu, 0x00u);  // Shut up preceding AutoConfig board
+    }
+    EXPECT_EQ(a4000.bus().read8(0x00E80000u) & 0xF0u, 0xC0u);
+    EXPECT_EQ(a4000.bus().read8(0x00E80002u) & 0xF0u, 0x10u);
+    EXPECT_EQ(dec_inv_byte(0x04u), 0x70u);  // Product 112 (A2065)
+    EXPECT_EQ(dec_inv_byte(0x10u), 0x02u);  // Manufacturer hi
+    EXPECT_EQ(dec_inv_byte(0x14u), 0x02u);  // Manufacturer lo
+
+    // Configure board at $00E90000
+    a4000.bus().write8(0x00E80048u, 0xE9u);
+    EXPECT_EQ(a4000.a2065().configured(), true);
+    EXPECT_EQ(a4000.a2065().base_address(), 0x00E90000u);
+
+    // 2. Write LANCE InitBlock at SRAM +$0000 ($00E98000)
+    const uint32_t sram = 0x00E98000u;
+    a4000.bus().write16(sram + 0u, 0x0000u);   // MODE = normal
+    // PADR = 00:80:10:80:12:34
+    const uint8_t mac[6] = {0x00, 0x80, 0x10, 0x80, 0x12, 0x34};
+    for (uint32_t i = 0; i < 6; ++i) a4000.bus().write8(sram + 2u + i, mac[i]);
+    // RX ring at +$0100 (len=1 -> RLEN=0), TX ring at +$0200 (len=1 -> TLEN=0)
+    a4000.bus().write16(sram + 16u, 0x0100u);
+    a4000.bus().write16(sram + 18u, 0x0000u);
+    a4000.bus().write16(sram + 20u, 0x0200u);
+    a4000.bus().write16(sram + 22u, 0x0000u);
+
+    // RX descriptor 0 at +$0100 -> buffer at +$1000, size 1536 bytes (-1536 = 0xFA00)
+    a4000.bus().write16(sram + 0x0100u, 0x1000u);
+    a4000.bus().write16(sram + 0x0102u, 0x8000u);  // OWN = 1 (LANCE)
+    a4000.bus().write16(sram + 0x0104u, 0xFA00u);
+    a4000.bus().write16(sram + 0x0106u, 0x0000u);
+
+    // Program CSR1=0, CSR2=0, then CSR0 = INEA | STRT | INIT (0x0043)
+    const uint32_t rdp = 0x00E94000u;
+    const uint32_t rap = 0x00E94002u;
+    a4000.bus().write16(rap, 1u); a4000.bus().write16(rdp, 0x0000u);
+    a4000.bus().write16(rap, 2u); a4000.bus().write16(rdp, 0x0000u);
+    a4000.bus().write16(rap, 0u); a4000.bus().write16(rdp, 0x0043u);
+
+    const uint16_t csr0 = a4000.bus().read16(rdp);
+    EXPECT_EQ((csr0 & 0x01F0u), 0x01F0u);  // IDON | INTR | INEA | RXON | TXON
+    EXPECT_EQ(a4000.a2065().irq_pending(), true);
+    a4000.bus().write16(rdp, 0x0140u);     // Clear IDON, keep INEA
+
+    // 3. Transmit ARP Request for 10.0.2.2 -> SLIRP replies with ARP Reply into RX ring
+    const uint8_t arp_req[42] = {
+        0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+        0x00,0x80,0x10,0x80,0x12,0x34,
+        0x08,0x06,
+        0x00,0x01, 0x08,0x00, 6, 4, 0x00,0x01,
+        0x00,0x80,0x10,0x80,0x12,0x34, 10,0,2,15,
+        0x00,0x00,0x00,0x00,0x00,0x00, 10,0,2,2
+    };
+    for (uint32_t i = 0; i < 42u; ++i) a4000.bus().write8(sram + 0x2000u + i, arp_req[i]);
+    a4000.bus().write16(sram + 0x0200u, 0x2000u);
+    a4000.bus().write16(sram + 0x0202u, 0x8300u);  // OWN | STP | ENP
+    a4000.bus().write16(sram + 0x0204u, static_cast<uint16_t>((-42) & 0xFFFF));
+    a4000.bus().write16(rdp, 0x0048u);             // INEA | TDMD
+
+    EXPECT_EQ((a4000.bus().read16(rdp) & 0x0600u), 0x0600u);  // RINT | TINT
+    EXPECT_EQ((a4000.bus().read16(sram + 0x0202u) & 0x8000u), 0u);  // TX OWN cleared
+    EXPECT_EQ((a4000.bus().read16(sram + 0x0102u) & 0x8300u), 0x0300u);  // RX OWN cleared, STP|ENP set
+    EXPECT_EQ(a4000.bus().read8(sram + 0x1000u + 12u), 0x08u);  // EtherType 0x0806
+    EXPECT_EQ(a4000.bus().read8(sram + 0x1000u + 13u), 0x06u);
+    EXPECT_EQ(a4000.bus().read8(sram + 0x1000u + 21u), 0x02u);  // ARP Reply opcode 2
+}
+
 int main() {
     test_ovl_boot_and_cia_irq();
     test_zorro2_fast_ram_autoconfig();
@@ -1471,6 +2383,14 @@ int main() {
     test_a4000_dcache_dma_coherency();
     test_pcmcia_ne2000_and_slirp();
     test_picasso_ii_and_iv_hardware();
+    test_a4000_hdf_mmu_copy_and_ks3x();
+    test_cpu_chipset_bus_interleaving_and_dma_wait();
+    test_cia_e_clock_sync_and_cascade();
+    test_fast_vs_chip_ram_timing_a1200_a4000();
+    test_paula_adkcon_clxdat_and_bltpri();
+    test_fat_gary_bus_error_and_native_ide();
+    test_ipf_format_and_drive_mechanics();
+    test_a2065_zorro2_ethernet_and_slirp();
 
     if (g_failures == 0) {
         std::printf("All Amiga boot tests passed.\n");

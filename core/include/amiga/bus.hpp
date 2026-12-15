@@ -31,6 +31,9 @@ public:
 
     /// Invalidates the CPU data cache after host/DMA writes directly to RAM.
     virtual void invalidate_dcache() {}
+
+    /// Translates a CPU logical address to physical address when MMU is active (no fault/U-M side effects).
+    virtual uint32_t translate_dma_addr(uint32_t addr, bool /*is_write*/) const { return addr; }
 };
 
 }  // namespace amiga

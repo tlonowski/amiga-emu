@@ -11,6 +11,9 @@ namespace amiga {
 void FloppyDrive::reset() {
     selected_ = false;
     motor_on_ = false;
+    motor_ready_ = false;
+    motor_spinup_cycles_ = 0;
+    step_settle_cycles_ = 0;
     id_mode_ = false;
     cylinder_ = 0;
     side_ = 0;
@@ -18,7 +21,26 @@ void FloppyDrive::reset() {
     track_pos_ = 0;
     cached_track_ = 0xFF;
     disk_changed_ = false;
+    was_ejected_ = false;
     pending_step_sound_ = false;
+}
+
+void FloppyDrive::tick_cycles(uint32_t cpu_cycles) {
+    if (motor_on_ && !motor_ready_) {
+        if (cpu_cycles >= motor_spinup_cycles_) {
+            motor_spinup_cycles_ = 0;
+            motor_ready_ = true;
+        } else {
+            motor_spinup_cycles_ -= cpu_cycles;
+        }
+    }
+    if (step_settle_cycles_ > 0u) {
+        if (cpu_cycles >= step_settle_cycles_) {
+            step_settle_cycles_ = 0;
+        } else {
+            step_settle_cycles_ -= cpu_cycles;
+        }
+    }
 }
 
 bool FloppyDrive::insert_adf(const uint8_t* data, size_t size) {
@@ -29,12 +51,17 @@ bool FloppyDrive::insert_adf(const uint8_t* data, size_t size) {
     is_scp_ = false;
     for (auto& t : scp_tracks_) t.clear();
     for (auto& c : scp_byte_cycles_) c.clear();
+    for (auto& b : scp_track_bits_) b.clear();
     track_byte_cycles_.clear();
+    track_bits_.clear();
+    track_bit_pos_ = 0;
+    last_read_word_ = 0xAAAAu;
     last_byte_cpu_cycles_ = 114u;
     disk_path_.clear();
     write_buf_.clear();
     has_disk_ = true;
-    disk_changed_ = false;
+    disk_changed_ = was_ejected_;
+    was_ejected_ = false;
     cached_track_ = 0xFF;
     track_pos_ = 0;
     return true;
@@ -161,7 +188,40 @@ bool FloppyDrive::insert_scp(const uint8_t* data, size_t size) {
     disk_path_.clear();
     write_buf_.clear();
     has_disk_ = true;
-    disk_changed_ = false;
+    disk_changed_ = was_ejected_;
+    was_ejected_ = false;
+    cached_track_ = 0xFF;
+    track_pos_ = 0;
+    return true;
+}
+
+bool FloppyDrive::insert_ipf(const uint8_t* data, size_t size) {
+    for (auto& t : scp_tracks_) t.clear();
+    for (auto& c : scp_byte_cycles_) c.clear();
+    for (auto& b : scp_track_bits_) b.clear();
+    std::vector<IpfTrack> tracks;
+    if (!decode_ipf(data, size, tracks)) {
+        return false;
+    }
+    bool any_track = false;
+    for (auto& trk : tracks) {
+        const size_t linear = static_cast<size_t>(trk.track) * 2u + static_cast<size_t>(trk.side);
+        if (linear < scp_tracks_.size() && !trk.mfm_words.empty()) {
+            scp_tracks_[linear] = std::move(trk.mfm_words);
+            scp_byte_cycles_[linear] = std::move(trk.byte_cycles);
+            scp_track_bits_[linear] = std::move(trk.raw_bits);
+            any_track = true;
+        }
+    }
+    if (!any_track) return false;
+    adf_data_.clear();
+    is_scp_ = true;
+    write_protected_ = true;  // Original preserved IPF disks are read-only
+    disk_path_.clear();
+    write_buf_.clear();
+    has_disk_ = true;
+    disk_changed_ = was_ejected_;
+    was_ejected_ = false;
     cached_track_ = 0xFF;
     track_pos_ = 0;
     return true;
@@ -176,6 +236,11 @@ bool FloppyDrive::insert_adf_file(const std::string& path) {
     f.seekg(0);
     if (!f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()))) {
         return false;
+    }
+    if (is_ipf_data(buf.data(), buf.size())) {
+        if (!insert_ipf(buf.data(), buf.size())) return false;
+        disk_path_ = path;
+        return true;
     }
     if (buf.size() >= 16u && buf[0] == 'S' && buf[1] == 'C' && buf[2] == 'P') {
         if (!insert_scp(buf.data(), buf.size())) return false;
@@ -204,10 +269,15 @@ bool FloppyDrive::insert_adf_file(const std::string& path) {
 
 void FloppyDrive::eject() {
     has_disk_ = false;
+    was_ejected_ = true;
     is_scp_ = false;
     for (auto& t : scp_tracks_) t.clear();
     for (auto& c : scp_byte_cycles_) c.clear();
+    for (auto& b : scp_track_bits_) b.clear();
     track_byte_cycles_.clear();
+    track_bits_.clear();
+    track_bit_pos_ = 0;
+    last_read_word_ = 0xAAAAu;
     last_byte_cpu_cycles_ = 114u;
     disk_changed_ = true;
     disk_path_.clear();
@@ -221,21 +291,33 @@ void FloppyDrive::write_cia_b_prb(uint8_t prb) {
     const bool now_selected = (prb & sel_bit_mask_) == 0;  // /SELx
     const bool mtr_low = (prb & 0x80u) == 0;               // /MTR active low
 
+    auto set_motor = [&](bool on) {
+        if (on && !motor_on_) {
+            motor_on_ = true;
+            motor_ready_ = false;
+            motor_spinup_cycles_ = MOTOR_SPINUP_CYCLES;
+        } else if (!on && motor_on_) {
+            motor_on_ = false;
+            motor_ready_ = false;
+            motor_spinup_cycles_ = 0;
+        }
+    };
+
     if (now_selected && !selected_) {
         // Falling edge of /SELx
         if (mtr_low) {
-            motor_on_ = true;
+            set_motor(true);
             id_mode_ = false;
         } else {
-            motor_on_ = false;
+            set_motor(false);
             id_mode_ = true;
         }
     } else if (now_selected) {
         if (mtr_low) {
-            motor_on_ = true;
+            set_motor(true);
             id_mode_ = false;
         } else {
-            motor_on_ = false;
+            set_motor(false);
         }
     }
     selected_ = now_selected;
@@ -251,6 +333,7 @@ void FloppyDrive::write_cia_b_prb(uint8_t prb) {
             } else {
                 if (cylinder_ < 79) ++cylinder_;
             }
+            step_settle_cycles_ = STEP_SETTLE_CYCLES;
             if (enabled_ && has_disk_) {
                 disk_changed_ = false;  // Stepping clears /CHNG latch when disk is present
             }
@@ -268,8 +351,8 @@ uint8_t FloppyDrive::cia_a_status_bits() const {
     }
     const bool disk_present = enabled_ && has_disk_;
     uint8_t bits = 0;
-    // Bit 5: /RDY (0 = ready when disk inserted and motor on, OR 3.5" DD Drive ID = 0 in id_mode)
-    if (!id_mode_ && (!disk_present || !motor_on_)) {
+    // Bit 5: /RDY (0 = ready when disk inserted and motor spun up, OR 3.5" DD Drive ID = 0 in id_mode)
+    if (!id_mode_ && (!disk_present || !motor_ready_)) {
         bits |= 0x20u;
     }
     // Bit 4: /TK0 (0 = head on cylinder 0)
@@ -351,15 +434,26 @@ void FloppyDrive::encode_track(uint8_t cyl, uint8_t side) {
         if (linear_track < scp_tracks_.size() && !scp_tracks_[linear_track].empty()) {
             track_mfm_ = scp_tracks_[linear_track];
             track_byte_cycles_ = scp_byte_cycles_[linear_track];
+            track_bits_ = scp_track_bits_[linear_track];
         } else {
             track_mfm_.assign(TRACK_WORDS, 0xAAAAu);
             track_byte_cycles_.clear();
+            track_bits_.clear();
         }
         if (track_pos_ >= track_mfm_.size()) {
             track_pos_ = 0;
         }
+        if (!track_bits_.empty()) {
+            if (track_bit_pos_ >= track_bits_.size()) {
+                track_bit_pos_ = 0;
+            }
+        } else {
+            track_bit_pos_ = 0;
+        }
         return;
     }
+    track_bits_.clear();
+    track_bit_pos_ = 0;
 
     track_byte_cycles_.clear();
     last_byte_cpu_cycles_ = 114u;
@@ -442,6 +536,24 @@ void FloppyDrive::encode_track(uint8_t cyl, uint8_t side) {
 
 uint16_t FloppyDrive::read_mfm_word(bool& out_index) {
     encode_track(cylinder_, side_);
+    if (!track_bits_.empty()) {
+        const size_t nbits = track_bits_.size();
+        if (track_bit_pos_ >= nbits) track_bit_pos_ = 0;
+        const size_t word_idx = track_bit_pos_ / 16u;
+        last_byte_cpu_cycles_ = (word_idx < track_byte_cycles_.size()) ? track_byte_cycles_[word_idx] : 114u;
+        uint16_t w = 0;
+        out_index = false;
+        for (size_t k = 0; k < 16u; ++k) {
+            w = static_cast<uint16_t>((w << 1) | track_bits_[track_bit_pos_]);
+            ++track_bit_pos_;
+            if (track_bit_pos_ >= nbits) {
+                track_bit_pos_ = 0;
+                out_index = true;
+            }
+        }
+        last_read_word_ = w;
+        return w;
+    }
     if (track_mfm_.empty()) {
         out_index = true;
         return 0xAAAAu;
@@ -466,6 +578,28 @@ uint16_t FloppyDrive::read_mfm_word(bool& out_index) {
 
 bool FloppyDrive::sync_to_word(uint16_t sync_word, size_t max_words, bool& out_index) {
     encode_track(cylinder_, side_);
+    if (!track_bits_.empty()) {
+        const size_t nbits = track_bits_.size();
+        if (track_bit_pos_ >= nbits) track_bit_pos_ = 0;
+        uint16_t sr = last_read_word_;
+        const size_t max_bits = max_words * 16u;
+        for (size_t b = 0; b < max_bits; ++b) {
+            const size_t word_idx = track_bit_pos_ / 16u;
+            last_byte_cpu_cycles_ = (word_idx < track_byte_cycles_.size()) ? track_byte_cycles_[word_idx] : 114u;
+            sr = static_cast<uint16_t>((sr << 1) | track_bits_[track_bit_pos_]);
+            ++track_bit_pos_;
+            if (track_bit_pos_ >= nbits) {
+                track_bit_pos_ = 0;
+                out_index = true;
+            }
+            if (sr == sync_word) {
+                last_read_word_ = sr;
+                return true;
+            }
+        }
+        last_read_word_ = sr;
+        return false;
+    }
     const size_t n = track_mfm_.size();
     if (n == 0) {
         out_index = true;

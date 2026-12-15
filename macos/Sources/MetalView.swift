@@ -75,6 +75,17 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
     private let gameControllerManager = AmigaGameControllerManager()
     private var mouseLeft = false
     private var mouseRight = false
+    private var rightClickPhysical = false
+    private var rightClickCtrl = false
+    private var rightClickKey = false
+    private var rightClickOther = false
+    private var rightClickDownAt: CFAbsoluteTime = 0
+    private var rightClickReleaseWork: DispatchWorkItem?
+
+    private func pushMouseButtons() {
+        mouseRight = rightClickPhysical || rightClickCtrl || rightClickKey || rightClickOther
+        amiga_mouse_buttons(machine, mouseLeft ? 1 : 0, mouseRight ? 1 : 0)
+    }
     private var mouseAccX: Double = 0
     private var mouseAccY: Double = 0
     private var prevModifiers: NSEvent.ModifierFlags = []
@@ -132,24 +143,56 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
         if !mouseGrabbed {
             mouseGrabbed = true
         }
-        mouseLeft = true
-        amiga_mouse_buttons(machine, 1, mouseRight ? 1 : 0)
+        if event.modifierFlags.contains(.control) {
+            rightClickCtrl = true
+        } else {
+            mouseLeft = true
+        }
+        pushMouseButtons()
     }
 
     override func mouseUp(with event: NSEvent) {
         mouseLeft = false
-        amiga_mouse_buttons(machine, 0, mouseRight ? 1 : 0)
+        rightClickCtrl = false
+        pushMouseButtons()
     }
 
     override func rightMouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        mouseRight = true
-        amiga_mouse_buttons(machine, mouseLeft ? 1 : 0, 1)
+        rightClickReleaseWork?.cancel()
+        rightClickReleaseWork = nil
+        rightClickDownAt = CFAbsoluteTimeGetCurrent()
+        rightClickPhysical = true
+        pushMouseButtons()
     }
 
     override func rightMouseUp(with event: NSEvent) {
-        mouseRight = false
-        amiga_mouse_buttons(machine, mouseLeft ? 1 : 0, 0)
+        let elapsed = CFAbsoluteTimeGetCurrent() - rightClickDownAt
+        let minHold: CFAbsoluteTime = 0.06
+        if elapsed < minHold {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.rightClickPhysical = false
+                self.rightClickReleaseWork = nil
+                self.pushMouseButtons()
+            }
+            rightClickReleaseWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + (minHold - elapsed), execute: work)
+        } else {
+            rightClickPhysical = false
+            pushMouseButtons()
+        }
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        rightClickOther = true
+        pushMouseButtons()
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        rightClickOther = false
+        pushMouseButtons()
     }
 
     func resetJoystickState() {
@@ -345,6 +388,11 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
         if rightOptionDown { rightOptionDown = false; amiga_key_event(machine, 0x65, 0) }
         if leftCommandDown { leftCommandDown = false; amiga_key_event(machine, 0x66, 0) }
         if rightCommandDown { rightCommandDown = false; amiga_key_event(machine, 0x67, 0) }
+        if rightClickKey || rightClickCtrl {
+            rightClickKey = false
+            rightClickCtrl = false
+            pushMouseButtons()
+        }
         prevModifiers = []
     }
 
@@ -385,11 +433,14 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
             amiga_key_event(machine, 0x63, ctrlNow ? 1 : 0) // Control
         }
 
-        // Option -> Amiga Left Alt ($64) / Right Alt ($65)
+        // Option -> Amiga Left Alt ($64) / Right Alt ($65), or Right Option = RMB when mouse is grabbed
         let optNow = flags.contains(.option)
         let optPrev = prevModifiers.contains(.option)
         if optNow != optPrev {
-            if event.keyCode == 61 {
+            if event.keyCode == 61 && (mouseGrabbed || rightClickKey) {
+                rightClickKey = optNow
+                pushMouseButtons()
+            } else if event.keyCode == 61 {
                 rightOptionDown = optNow
                 amiga_key_event(machine, 0x65, optNow ? 1 : 0) // Right Alt
             } else {
@@ -399,6 +450,7 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
             if !optNow {
                 if leftOptionDown { leftOptionDown = false; amiga_key_event(machine, 0x64, 0) }
                 if rightOptionDown { rightOptionDown = false; amiga_key_event(machine, 0x65, 0) }
+                if rightClickKey { rightClickKey = false; pushMouseButtons() }
             }
         }
 

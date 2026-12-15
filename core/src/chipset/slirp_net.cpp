@@ -1,0 +1,649 @@
+#include "amiga/slirp_net.hpp"
+
+#include <algorithm>
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <string>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace amiga {
+
+namespace {
+
+constexpr uint32_t kGuestIp = 0x0A00020Fu;     // 10.0.2.15
+constexpr uint32_t kGatewayIp = 0x0A000202u;   // 10.0.2.2
+constexpr uint32_t kDnsIp = 0x0A000203u;       // 10.0.2.3
+constexpr uint32_t kPublicDnsIp = 0x08080808u; // 8.8.8.8
+constexpr uint32_t kSubnetMask = 0xFFFFFF00u;
+constexpr uint8_t kGatewayMac[6] = {0x52, 0x54, 0x00, 0x12, 0x35, 0x02};
+
+uint16_t read_be16(const uint8_t* p) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+uint32_t read_be32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+void write_be16(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    p[1] = static_cast<uint8_t>(v & 0xFFu);
+}
+
+void write_be32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    p[3] = static_cast<uint8_t>(v & 0xFFu);
+}
+
+uint16_t ip_checksum(const uint8_t* data, size_t len, uint32_t init = 0) {
+    uint32_t sum = init;
+    for (size_t i = 0; i + 1 < len; i += 2) {
+        sum += read_be16(data + i);
+    }
+    if ((len & 1u) != 0) {
+        sum += static_cast<uint32_t>(data[len - 1]) << 8;
+    }
+    while ((sum >> 16) != 0) {
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    return static_cast<uint16_t>(~sum & 0xFFFFu);
+}
+
+uint16_t l4_checksum(uint32_t src_ip, uint32_t dst_ip, uint8_t proto,
+                     const uint8_t* payload, size_t len) {
+    uint32_t sum = 0;
+    sum += (src_ip >> 16) & 0xFFFFu;
+    sum += src_ip & 0xFFFFu;
+    sum += (dst_ip >> 16) & 0xFFFFu;
+    sum += dst_ip & 0xFFFFu;
+    sum += proto;
+    sum += static_cast<uint32_t>(len);
+    return ip_checksum(payload, len, sum);
+}
+
+void set_nonblocking_nosigpipe(int fd) {
+    const int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+#ifdef SO_NOSIGPIPE
+    const int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+}
+
+}  // namespace
+
+SlirpNet::~SlirpNet() {
+    close_all_sockets();
+}
+
+void SlirpNet::reset() {
+    close_all_sockets();
+    next_tcp_isn_ = 0x100000u;
+}
+
+void SlirpNet::close_all_sockets() {
+    for (const auto& u : udp_sessions_) {
+        if (u.fd >= 0) close(u.fd);
+    }
+    udp_sessions_.clear();
+    for (const auto& t : tcp_sessions_) {
+        if (t.fd >= 0) close(t.fd);
+    }
+    tcp_sessions_.clear();
+    for (const auto& ic : icmp_sessions_) {
+        if (ic.fd >= 0) close(ic.fd);
+    }
+    icmp_sessions_.clear();
+}
+
+void SlirpNet::poll() {
+    if (!host_net_enabled_) return;
+
+    // 1. Poll UDP sockets
+    for (size_t i = 0; i < udp_sessions_.size();) {
+        auto& u = udp_sessions_[i];
+        uint8_t buf[1472];
+        sockaddr_in from{};
+        socklen_t from_len = sizeof(from);
+        const ssize_t n = recvfrom(u.fd, buf, sizeof(buf), 0,
+                                   reinterpret_cast<sockaddr*>(&from), &from_len);
+        if (n > 0) {
+            u.idle_ticks = 0;
+            std::vector<uint8_t> udp(8u + static_cast<size_t>(n), 0);
+            write_be16(udp.data() + 0, u.dst_port);
+            write_be16(udp.data() + 2, u.src_port);
+            write_be16(udp.data() + 4, static_cast<uint16_t>(udp.size()));
+            std::memcpy(udp.data() + 8, buf, static_cast<size_t>(n));
+            const uint16_t csum = l4_checksum(u.dst_ip, u.src_ip, 17u, udp.data(), udp.size());
+            write_be16(udp.data() + 6, csum == 0 ? 0xFFFFu : csum);
+            send_ipv4(u.dst_ip, u.src_ip, 17u, udp.data(), udp.size());
+            ++i;
+        } else {
+            ++u.idle_ticks;
+            if (u.idle_ticks > 3000u) {
+                close(u.fd);
+                udp_sessions_.erase(udp_sessions_.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
+    }
+
+    // 2. Poll TCP sockets
+    for (size_t i = 0; i < tcp_sessions_.size();) {
+        auto& t = tcp_sessions_[i];
+        pollfd pfd{};
+        pfd.fd = t.fd;
+        pfd.events = (t.state == TcpSession::State::SynSent) ? POLLOUT : POLLIN;
+        const int pr = ::poll(&pfd, 1, 0);
+        if (t.state == TcpSession::State::SynSent) {
+            if (pr > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP)) != 0) {
+                int err = 0;
+                socklen_t elen = sizeof(err);
+                getsockopt(t.fd, SOL_SOCKET, SO_ERROR, &err, &elen);
+                if (err == 0 && (pfd.revents & POLLERR) == 0) {
+                    t.state = TcpSession::State::Established;
+                    send_tcp_seg(t, 0x12u, nullptr, 0);  // SYN|ACK
+                    t.host_seq += 1u;
+                } else {
+                    send_tcp_seg(t, 0x14u, nullptr, 0);  // RST|ACK
+                    close(t.fd);
+                    tcp_sessions_.erase(tcp_sessions_.begin() + static_cast<ptrdiff_t>(i));
+                    continue;
+                }
+            }
+            ++i;
+            continue;
+        }
+
+        if (t.state == TcpSession::State::InboundSynSent) {
+            ++t.idle_ticks;
+            if (t.idle_ticks > 1500u) {
+                close(t.fd);
+                tcp_sessions_.erase(tcp_sessions_.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+            continue;
+        }
+
+        bool erase_me = false;
+        if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            const uint32_t in_flight = t.host_seq - t.guest_ack;
+            if (t.guest_win == 0 || in_flight >= t.guest_win) {
+                ++t.idle_ticks;
+                ++i;
+                continue;
+            }
+            const size_t max_chunk = std::min<size_t>(1400u, static_cast<size_t>(t.guest_win - in_flight));
+            uint8_t buf[1400];
+            const ssize_t n = recv(t.fd, buf, max_chunk, 0);
+            if (n > 0) {
+                t.idle_ticks = 0;
+                if (t.dst_port == 21u && t.ftp_pasv_pending) {
+                    const std::string reply(reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
+                    if (reply.rfind("227", 0) == 0) {
+                        const size_t lp = reply.find('(');
+                        const size_t rp = (lp != std::string::npos) ? reply.find(')', lp) : std::string::npos;
+                        if (lp != std::string::npos && rp != std::string::npos) {
+                            unsigned a = 0, b = 0, c = 0, d = 0, p1 = 0, p2 = 0;
+                            if (std::sscanf(reply.substr(lp + 1, rp - lp - 1).c_str(),
+                                            "%u,%u,%u,%u,%u,%u", &a, &b, &c, &d, &p1, &p2) == 6) {
+                                t.ftp_pasv_pending = false;
+                                const uint32_t pasv_ip = (a << 24) | (b << 16) | (c << 8) | d;
+                                const uint16_t pasv_port = static_cast<uint16_t>((p1 << 8) | p2);
+                                const uint32_t data_ip = t.ftp_data_ip;
+                                const uint16_t data_port = t.ftp_data_port;
+                                const uint32_t ctrl_dst_ip = t.dst_ip;
+                                const int dfd = socket(AF_INET, SOCK_STREAM, 0);
+                                if (dfd >= 0) {
+                                    set_nonblocking_nosigpipe(dfd);
+                                    sockaddr_in daddr{};
+                                    daddr.sin_family = AF_INET;
+                                    daddr.sin_port = htons(pasv_port);
+                                    daddr.sin_addr.s_addr = htonl(pasv_ip);
+                                    const int drc = connect(dfd, reinterpret_cast<const sockaddr*>(&daddr), sizeof(daddr));
+                                    if (drc == 0 || errno == EINPROGRESS) {
+                                        TcpSession ds;
+                                        ds.fd = dfd;
+                                        ds.state = TcpSession::State::InboundSynSent;
+                                        ds.src_ip = data_ip;
+                                        ds.src_port = data_port;
+                                        ds.dst_ip = ctrl_dst_ip;
+                                        ds.dst_port = 20u;
+                                        ds.guest_seq = 0;
+                                        ds.host_seq = next_tcp_isn_;
+                                        ds.guest_ack = ds.host_seq;
+                                        next_tcp_isn_ += 0x10000u;
+                                        tcp_sessions_.push_back(ds);
+                                        send_tcp_seg(tcp_sessions_.back(), 0x02u, nullptr, 0);  // SYN
+                                        tcp_sessions_.back().host_seq += 1u;
+                                    } else {
+                                        close(dfd);
+                                    }
+                                }
+                                static constexpr char kPortOk[] = "200 PORT command successful.\r\n";
+                                send_tcp_seg(tcp_sessions_[i], 0x18u,
+                                             reinterpret_cast<const uint8_t*>(kPortOk),
+                                             sizeof(kPortOk) - 1u);
+                                tcp_sessions_[i].host_seq += static_cast<uint32_t>(sizeof(kPortOk) - 1u);
+                                ++i;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                send_tcp_seg(t, 0x18u, buf, static_cast<size_t>(n));  // PSH|ACK
+                t.host_seq += static_cast<uint32_t>(n);
+            } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+                send_tcp_seg(t, 0x11u, nullptr, 0);  // FIN|ACK
+                t.host_seq += 1u;
+                erase_me = true;
+            }
+        } else {
+            ++t.idle_ticks;
+            if (t.idle_ticks > 15000u) {
+                erase_me = true;
+            }
+        }
+        if (erase_me) {
+            close(t.fd);
+            tcp_sessions_.erase(tcp_sessions_.begin() + static_cast<ptrdiff_t>(i));
+        } else {
+            ++i;
+        }
+    }
+
+    // 3. Poll ICMP echo sockets
+    for (size_t i = 0; i < icmp_sessions_.size();) {
+        auto& ic = icmp_sessions_[i];
+        uint8_t buf[1500];
+        sockaddr_in from{};
+        socklen_t from_len = sizeof(from);
+        const ssize_t n = recvfrom(ic.fd, buf, sizeof(buf), 0,
+                                   reinterpret_cast<sockaddr*>(&from), &from_len);
+        if (n > 0) {
+            ic.idle_ticks = 0;
+            const uint8_t* reply_icmp = buf;
+            size_t reply_len = static_cast<size_t>(n);
+            if (n >= 28 && (buf[0] & 0xF0u) == 0x40u && buf[9] == 1u) {
+                const size_t ip_ihl = static_cast<size_t>(buf[0] & 0x0Fu) * 4u;
+                if (ip_ihl >= 20u && static_cast<size_t>(n) > ip_ihl) {
+                    reply_icmp = buf + ip_ihl;
+                    reply_len = static_cast<size_t>(n) - ip_ihl;
+                }
+            }
+            if (reply_len >= 8u && reply_icmp[0] == 0u) {
+                std::vector<uint8_t> pkt(reply_icmp, reply_icmp + reply_len);
+                write_be16(pkt.data() + 4, ic.guest_id);
+                pkt[2] = 0u;
+                pkt[3] = 0u;
+                write_be16(pkt.data() + 2, ip_checksum(pkt.data(), pkt.size()));
+                send_ipv4(ic.dst_ip, ic.src_ip, 1u, pkt.data(), pkt.size());
+            }
+            ++i;
+        } else {
+            ++ic.idle_ticks;
+            if (ic.idle_ticks > 500u) {
+                close(ic.fd);
+                icmp_sessions_.erase(icmp_sessions_.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
+    }
+}
+
+void SlirpNet::handle_eth(const uint8_t* frame, size_t len) {
+    if (len < 14u) return;
+    const uint16_t ethertype = read_be16(frame + 12);
+    if (ethertype == 0x0806u) {
+        handle_arp(frame, len);
+    } else if (ethertype == 0x0800u) {
+        handle_ipv4(frame + 14, len - 14u);
+    }
+}
+
+void SlirpNet::handle_arp(const uint8_t* frame, size_t len) {
+    if (len < 42u) return;
+    const uint8_t* arp = frame + 14;
+    if (read_be16(arp + 0) != 1u || read_be16(arp + 2) != 0x0800u) return;
+    if (read_be16(arp + 6) != 1u) return;
+    const uint32_t target_ip = read_be32(arp + 24);
+    if (target_ip != kGatewayIp && target_ip != kDnsIp) return;
+
+    uint8_t reply[28];
+    write_be16(reply + 0, 1u);
+    write_be16(reply + 2, 0x0800u);
+    reply[4] = 6;
+    reply[5] = 4;
+    write_be16(reply + 6, 2u);
+    std::memcpy(reply + 8, kGatewayMac, 6);
+    write_be32(reply + 14, target_ip);
+    std::memcpy(reply + 18, arp + 8, 6);
+    std::memcpy(reply + 24, arp + 14, 4);
+    send_eth(arp + 8, 0x0806u, reply, sizeof(reply));
+}
+
+void SlirpNet::handle_ipv4(const uint8_t* ip, size_t len) {
+    if (len < 20u || (ip[0] >> 4) != 4u) return;
+    const size_t ihl = static_cast<size_t>(ip[0] & 0x0Fu) * 4u;
+    const size_t total_len = read_be16(ip + 2);
+    if (ihl < 20u || total_len < ihl || total_len > len) return;
+    const uint8_t proto = ip[9];
+    if (proto == 1u) {
+        handle_icmp(ip, ihl, total_len);
+    } else if (proto == 17u) {
+        handle_udp(ip, ihl, total_len);
+    } else if (proto == 6u) {
+        handle_tcp(ip, ihl, total_len);
+    }
+}
+
+void SlirpNet::handle_icmp(const uint8_t* ip, size_t ihl, size_t total_len) {
+    if (total_len < ihl + 8u) return;
+    const uint8_t* icmp = ip + ihl;
+    if (icmp[0] != 8u) return;
+    const uint32_t src_ip = read_be32(ip + 12);
+    const uint32_t dst_ip = read_be32(ip + 16);
+    if (dst_ip == kGatewayIp || dst_ip == kDnsIp) {
+        std::vector<uint8_t> reply(icmp, ip + total_len);
+        reply[0] = 0u;
+        reply[2] = 0u;
+        reply[3] = 0u;
+        const uint16_t csum = ip_checksum(reply.data(), reply.size());
+        write_be16(reply.data() + 2, csum);
+        send_ipv4(dst_ip, src_ip, 1u, reply.data(), reply.size());
+        return;
+    }
+
+    if (!host_net_enabled_ || dst_ip == 0xFFFFFFFFu) return;
+
+    const size_t icmp_len = total_len - ihl;
+    const uint16_t guest_id = read_be16(icmp + 4);
+    int fd = -1;
+    for (auto& ic : icmp_sessions_) {
+        if (ic.src_ip == src_ip && ic.dst_ip == dst_ip && ic.guest_id == guest_id) {
+            ic.idle_ticks = 0;
+            fd = ic.fd;
+            break;
+        }
+    }
+    if (fd < 0) {
+        fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+        if (fd < 0) return;
+        const int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        if (icmp_sessions_.size() >= 16u) {
+            close(icmp_sessions_.front().fd);
+            icmp_sessions_.erase(icmp_sessions_.begin());
+        }
+        icmp_sessions_.push_back({fd, src_ip, dst_ip, guest_id, 0u});
+    }
+
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = htonl(dst_ip);
+    sendto(fd, icmp, icmp_len, 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+}
+
+void SlirpNet::handle_udp(const uint8_t* ip, size_t ihl, size_t total_len) {
+    if (total_len < ihl + 8u) return;
+    const uint8_t* udp = ip + ihl;
+    const uint16_t src_port = read_be16(udp + 0);
+    const uint16_t dst_port = read_be16(udp + 2);
+    const size_t udp_len = read_be16(udp + 4);
+    if (udp_len < 8u || ihl + udp_len > total_len) return;
+    const uint8_t* payload = udp + 8;
+    const size_t payload_len = udp_len - 8u;
+
+    if (dst_port == 67u && src_port == 68u) {
+        handle_dhcp(payload, payload_len);
+        return;
+    }
+    if (!host_net_enabled_) return;
+
+    const uint32_t src_ip = read_be32(ip + 12);
+    const uint32_t dst_ip = read_be32(ip + 16);
+    const uint32_t real_dst = (dst_ip == kGatewayIp || dst_ip == kDnsIp) ? kPublicDnsIp : dst_ip;
+
+    int fd = -1;
+    for (auto& u : udp_sessions_) {
+        if (u.src_port == src_port && u.dst_ip == dst_ip && u.dst_port == dst_port) {
+            fd = u.fd;
+            u.idle_ticks = 0;
+            break;
+        }
+    }
+    if (fd < 0) {
+        fd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (fd < 0) return;
+        set_nonblocking_nosigpipe(fd);
+        udp_sessions_.push_back({fd, src_ip, src_port, dst_ip, dst_port, 0});
+    }
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(dst_port);
+    addr.sin_addr.s_addr = htonl(real_dst);
+    (void)sendto(fd, payload, payload_len, 0, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+}
+
+void SlirpNet::handle_dhcp(const uint8_t* p, size_t len) {
+    if (len < 240u || p[0] != 1u) return;
+    if (read_be32(p + 236) != 0x63825363u) return;
+
+    uint8_t msg_type = 0;
+    size_t opt_off = 240u;
+    while (opt_off < len) {
+        const uint8_t code = p[opt_off++];
+        if (code == 255u) break;
+        if (code == 0u) continue;
+        if (opt_off >= len) break;
+        const uint8_t olen = p[opt_off++];
+        if (opt_off + olen > len) break;
+        if (code == 53u && olen >= 1u) msg_type = p[opt_off];
+        opt_off += olen;
+    }
+    if (msg_type != 1u && msg_type != 3u) return;
+    const uint8_t reply_type = (msg_type == 1u) ? 2u : 5u;
+
+    std::vector<uint8_t> dhcp(300u, 0);
+    dhcp[0] = 2u;
+    dhcp[1] = 1u;
+    dhcp[2] = 6u;
+    std::memcpy(dhcp.data() + 4, p + 4, 4);
+    write_be32(dhcp.data() + 16, kGuestIp);
+    write_be32(dhcp.data() + 20, kGatewayIp);
+    std::memcpy(dhcp.data() + 28, p + 28, 16);
+    write_be32(dhcp.data() + 236, 0x63825363u);
+
+    size_t o = 240u;
+    dhcp[o++] = 53u; dhcp[o++] = 1u; dhcp[o++] = reply_type;
+    dhcp[o++] = 54u; dhcp[o++] = 4u; write_be32(dhcp.data() + o, kGatewayIp); o += 4;
+    dhcp[o++] = 51u; dhcp[o++] = 4u; write_be32(dhcp.data() + o, 86400u); o += 4;
+    dhcp[o++] = 1u;  dhcp[o++] = 4u; write_be32(dhcp.data() + o, kSubnetMask); o += 4;
+    dhcp[o++] = 3u;  dhcp[o++] = 4u; write_be32(dhcp.data() + o, kGatewayIp); o += 4;
+    dhcp[o++] = 6u;  dhcp[o++] = 4u; write_be32(dhcp.data() + o, kDnsIp); o += 4;
+    dhcp[o++] = 255u;
+
+    std::vector<uint8_t> udp(8u + dhcp.size(), 0);
+    write_be16(udp.data() + 0, 67u);
+    write_be16(udp.data() + 2, 68u);
+    write_be16(udp.data() + 4, static_cast<uint16_t>(udp.size()));
+    std::memcpy(udp.data() + 8, dhcp.data(), dhcp.size());
+    const uint16_t csum = l4_checksum(kGatewayIp, 0xFFFFFFFFu, 17u, udp.data(), udp.size());
+    write_be16(udp.data() + 6, csum == 0 ? 0xFFFFu : csum);
+    send_ipv4(kGatewayIp, 0xFFFFFFFFu, 17u, udp.data(), udp.size());
+}
+
+void SlirpNet::handle_tcp(const uint8_t* ip, size_t ihl, size_t total_len) {
+    if (!host_net_enabled_ || total_len < ihl + 20u) return;
+    const uint8_t* tcp = ip + ihl;
+    const size_t data_off = static_cast<size_t>((tcp[12] >> 4) & 0x0Fu) * 4u;
+    if (data_off < 20u || ihl + data_off > total_len) return;
+
+    const uint32_t src_ip = read_be32(ip + 12);
+    const uint32_t dst_ip = read_be32(ip + 16);
+    const uint16_t src_port = read_be16(tcp + 0);
+    const uint16_t dst_port = read_be16(tcp + 2);
+    const uint32_t seq = read_be32(tcp + 4);
+    const uint8_t flags = tcp[13];
+    const uint16_t win = read_be16(tcp + 14);
+    const uint8_t* payload = tcp + data_off;
+    const size_t payload_len = total_len - ihl - data_off;
+
+    for (size_t i = 0; i < tcp_sessions_.size(); ++i) {
+        auto& s = tcp_sessions_[i];
+        if (s.src_port == src_port && s.dst_ip == dst_ip && s.dst_port == dst_port) {
+            s.idle_ticks = 0;
+            s.guest_win = win;
+            if ((flags & 0x10u) != 0u) {
+                const uint32_t ack = read_be32(tcp + 8);
+                if (static_cast<int32_t>(ack - s.guest_ack) > 0) {
+                    s.guest_ack = ack;
+                }
+            }
+            if ((flags & 0x04u) != 0u) {
+                close(s.fd);
+                tcp_sessions_.erase(tcp_sessions_.begin() + static_cast<ptrdiff_t>(i));
+                return;
+            }
+            if (s.state == TcpSession::State::InboundSynSent) {
+                if ((flags & 0x12u) == 0x12u) {
+                    s.guest_seq = seq + 1u;
+                    s.guest_win = win;
+                    s.guest_ack = read_be32(tcp + 8);
+                    send_tcp_seg(s, 0x10u, nullptr, 0);
+                    s.state = TcpSession::State::Established;
+                }
+                return;
+            }
+            if (payload_len > 0 && seq == s.guest_seq) {
+                if (s.dst_port == 21u && payload_len >= 5u &&
+                    (std::memcmp(payload, "PORT ", 5) == 0 || std::memcmp(payload, "port ", 5) == 0)) {
+                    const std::string cmd(reinterpret_cast<const char*>(payload), payload_len);
+                    unsigned a = 0, b = 0, c = 0, d = 0, p1 = 0, p2 = 0;
+                    if (std::sscanf(cmd.c_str() + 5, "%u,%u,%u,%u,%u,%u", &a, &b, &c, &d, &p1, &p2) == 6) {
+                        s.ftp_pasv_pending = true;
+                        s.ftp_data_ip = (a << 24) | (b << 16) | (c << 8) | d;
+                        s.ftp_data_port = static_cast<uint16_t>((p1 << 8) | p2);
+                        static constexpr char kPasv[] = "PASV\r\n";
+                        (void)send(s.fd, kPasv, sizeof(kPasv) - 1u, 0);
+                        s.guest_seq += static_cast<uint32_t>(payload_len);
+                        send_tcp_seg(s, 0x10u, nullptr, 0);
+                        return;
+                    }
+                }
+                const ssize_t sent = send(s.fd, payload, payload_len, 0);
+                if (sent > 0) {
+                    s.guest_seq += static_cast<uint32_t>(sent);
+                    send_tcp_seg(s, 0x10u, nullptr, 0);
+                }
+            }
+            if ((flags & 0x01u) != 0u) {
+                s.guest_seq += 1u;
+                send_tcp_seg(s, 0x11u, nullptr, 0);
+                close(s.fd);
+                tcp_sessions_.erase(tcp_sessions_.begin() + static_cast<ptrdiff_t>(i));
+            }
+            return;
+        }
+    }
+
+    if ((flags & 0x02u) != 0u) {
+        const int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return;
+        set_nonblocking_nosigpipe(fd);
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(dst_port);
+        addr.sin_addr.s_addr = htonl(dst_ip);
+        const int rc = connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+        if (rc < 0 && errno != EINPROGRESS) {
+            close(fd);
+            return;
+        }
+        TcpSession sess;
+        sess.fd = fd;
+        sess.state = (rc == 0) ? TcpSession::State::Established : TcpSession::State::SynSent;
+        sess.src_ip = src_ip;
+        sess.src_port = src_port;
+        sess.dst_ip = dst_ip;
+        sess.dst_port = dst_port;
+        sess.guest_seq = seq + 1u;
+        sess.host_seq = next_tcp_isn_;
+        sess.guest_ack = sess.host_seq;
+        next_tcp_isn_ += 0x10000u;
+        sess.guest_win = win;
+        tcp_sessions_.push_back(sess);
+        if (rc == 0) {
+            send_tcp_seg(tcp_sessions_.back(), 0x12u, nullptr, 0);
+            tcp_sessions_.back().host_seq += 1u;
+        }
+    }
+}
+
+void SlirpNet::send_tcp_seg(TcpSession& s, uint8_t flags, const uint8_t* payload, size_t len) {
+    std::vector<uint8_t> seg(20u + len, 0);
+    write_be16(seg.data() + 0, s.dst_port);
+    write_be16(seg.data() + 2, s.src_port);
+    write_be32(seg.data() + 4, s.host_seq);
+    write_be32(seg.data() + 8, s.guest_seq);
+    seg[12] = 0x50u;
+    seg[13] = flags;
+    write_be16(seg.data() + 14, 16384u);
+    if (len > 0 && payload != nullptr) {
+        std::memcpy(seg.data() + 20, payload, len);
+    }
+    const uint16_t csum = l4_checksum(s.dst_ip, s.src_ip, 6u, seg.data(), seg.size());
+    write_be16(seg.data() + 16, csum);
+    send_ipv4(s.dst_ip, s.src_ip, 6u, seg.data(), seg.size());
+}
+
+void SlirpNet::send_ipv4(uint32_t src_ip, uint32_t dst_ip, uint8_t proto,
+                         const uint8_t* payload, size_t len) {
+    std::vector<uint8_t> pkt(20u + len, 0);
+    pkt[0] = 0x45u;
+    write_be16(pkt.data() + 2, static_cast<uint16_t>(pkt.size()));
+    pkt[8] = 64u;
+    pkt[9] = proto;
+    write_be32(pkt.data() + 12, src_ip);
+    write_be32(pkt.data() + 16, dst_ip);
+    write_be16(pkt.data() + 10, ip_checksum(pkt.data(), 20u));
+    if (len > 0 && payload != nullptr) {
+        std::memcpy(pkt.data() + 20, payload, len);
+    }
+    const uint8_t bcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    const uint8_t* dmac = (dst_ip == 0xFFFFFFFFu) ? bcast : guest_mac_.data();
+    send_eth(dmac, 0x0800u, pkt.data(), pkt.size());
+}
+
+void SlirpNet::send_eth(const uint8_t* dst_mac, uint16_t ethertype,
+                        const uint8_t* payload, size_t len) {
+    if (!rx_cb_) return;
+    std::vector<uint8_t> frame(14u + len, 0);
+    std::memcpy(frame.data() + 0, dst_mac, 6);
+    std::memcpy(frame.data() + 6, kGatewayMac, 6);
+    write_be16(frame.data() + 12, ethertype);
+    if (len > 0 && payload != nullptr) {
+        std::memcpy(frame.data() + 14, payload, len);
+    }
+    rx_cb_(frame.data(), frame.size());
+}
+
+}  // namespace amiga

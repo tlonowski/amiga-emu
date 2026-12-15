@@ -596,6 +596,38 @@ void test_68000_prefetch_and_cycles() {
 
     cpu.set_a(0, 0x3000);
     EXPECT_EQ(cpu.step(), 8u);
+
+    // 3. Exception cycle accounting (no double-counting in total_cycles()) and RTS/RTE prefetch flush.
+    bus.write32(0x000080, 0x00004000);  // TRAP #0 vector (vector 32)
+    bus.write16(0x4000, 0x4E73);        // RTE
+    bus.write16(0x2020, 0x4E40);        // TRAP #0 -> 34 cycles
+    bus.write16(0x2022, 0x4E71);        // NOP -> 4 cycles
+    bus.write16(0x2024, 0x4E75);        // RTS -> 16 cycles
+    bus.write16(0x2040, 0x7099);        // MOVEQ #$99, D0 -> 4 cycles
+
+    cpu.set_pc(0x2020);
+    cpu.set_a(7, 0x8000);
+    // Push return address $2040 for RTS at $2024.
+    cpu.set_a(7, cpu.a(7) - 4);
+    bus.write32(cpu.a(7), 0x2040);
+
+    const uint64_t cycles_before_trap = cpu.total_cycles();
+    const uint32_t trap_cycles = cpu.step();
+    EXPECT_EQ(trap_cycles, 34u);
+    EXPECT_EQ(cpu.pc(), 0x4000u);
+    EXPECT_EQ(cpu.total_cycles(), cycles_before_trap + 34u);
+
+    const uint32_t rte_cycles = cpu.step();
+    EXPECT_EQ(rte_cycles, 20u);
+    EXPECT_EQ(cpu.pc(), 0x2022u);
+    EXPECT_EQ(cpu.total_cycles(), cycles_before_trap + 34u + 20u);
+
+    EXPECT_EQ(cpu.step(), 4u);  // NOP
+    EXPECT_EQ(cpu.step(), 16u); // RTS -> jumps to $2040 and flushes prefetch
+    EXPECT_EQ(cpu.pc(), 0x2040u);
+    EXPECT_EQ(cpu.step(), 4u);  // MOVEQ #$99, D0
+    EXPECT_EQ(cpu.d(0), 0xFFFFFF99u);
+    EXPECT_EQ(cpu.total_cycles(), cycles_before_trap + 34u + 20u + 4u + 16u + 4u);
 }
 
 void test_clean_box_edge_cases() {
@@ -636,6 +668,18 @@ void test_clean_box_edge_cases() {
     EXPECT_EQ((cpu.sr() & amiga::M68k::FLAG_V) != 0, true);
     EXPECT_EQ((cpu.sr() & amiga::M68k::FLAG_N) != 0, true);
     EXPECT_EQ((cpu.sr() & amiga::M68k::FLAG_Z) == 0, true);
+
+    // 4. ABCD non-BCD edge case (0x5D + 0x36 + X=1 -> 0x9A, C=0, X=0, N=1 per 68000 silicon/SingleStepTests).
+    bus.write16(0x2010, 0xC101);  // ABCD D1, D0
+    cpu.set_d(0, 0x0000005Du);
+    cpu.set_d(1, 0x00000036u);
+    cpu.set_sr(0x2000u | amiga::M68k::FLAG_X);
+    cpu.set_pc(0x2010);
+    cpu.step();
+    EXPECT_EQ(cpu.d(0) & 0xFFu, 0x9Au);
+    EXPECT_EQ((cpu.sr() & amiga::M68k::FLAG_C) == 0, true);
+    EXPECT_EQ((cpu.sr() & amiga::M68k::FLAG_X) == 0, true);
+    EXPECT_EQ((cpu.sr() & amiga::M68k::FLAG_N) != 0, true);
 }
 
 void test_hardware_exceptions_and_msp() {
@@ -654,7 +698,7 @@ void test_hardware_exceptions_and_msp() {
         EXPECT_EQ(cpu.pc(), 0x5000u);
         EXPECT_EQ(cpu.ssp(), 0x8000u - 14u);  // 7 words = 14 bytes
         EXPECT_EQ(bus.read16(0x8000u - 10u), 0x3001u);  // fault_addr low
-        EXPECT_EQ(bus.read16(0x8000u - 14u), static_cast<uint16_t>((0x3010u & 0xFFE0u) | 0x001Du));
+        EXPECT_EQ(bus.read16(0x8000u - 14u), static_cast<uint16_t>((0x3010u & 0xFFE0u) | 0x0015u));
         EXPECT_EQ(bus.read16(0x8000u - 8u), 0x3010u);        // IR
     }
 

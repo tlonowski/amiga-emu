@@ -692,4 +692,262 @@ bool decode_dms(const uint8_t* data, size_t size, std::vector<uint8_t>& out_adf)
     return true;
 }
 
+namespace {
+
+uint32_t ipf_read_be32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+uint32_t ipf_crc32(const uint8_t* data, size_t len, bool zero_crc_field = false) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        const uint8_t b = (zero_crc_field && i >= 8u && i < 12u) ? 0u : data[i];
+        crc ^= b;
+        for (int k = 0; k < 8; ++k) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+void ipf_push_bit(std::vector<uint8_t>& bits, uint8_t bit) {
+    bits.push_back(bit & 1u);
+}
+
+void ipf_push_mfm_byte(std::vector<uint8_t>& bits, uint8_t mfm_byte, uint8_t& prev_data_bit) {
+    for (int i = 7; i >= 0; --i) {
+        ipf_push_bit(bits, (mfm_byte >> i) & 1u);
+    }
+    prev_data_bit = mfm_byte & 1u;
+}
+
+void ipf_encode_data_byte(std::vector<uint8_t>& bits, uint8_t data_byte, uint8_t& prev_data_bit) {
+    for (int i = 7; i >= 0; --i) {
+        const uint8_t d = (data_byte >> i) & 1u;
+        const uint8_t c = (prev_data_bit == 0 && d == 0) ? 1u : 0u;
+        ipf_push_bit(bits, c);
+        ipf_push_bit(bits, d);
+        prev_data_bit = d;
+    }
+}
+
+struct IpfImgeRecord {
+    uint32_t track = 0;
+    uint32_t side = 0;
+    uint32_t density = 2;
+    uint32_t start_bit_pos = 0;
+    uint32_t track_bits = 0;
+    uint32_t block_count = 0;
+    uint32_t track_flags = 0;
+    uint32_t data_key = 0;
+};
+
+struct IpfDataRecord {
+    uint32_t data_key = 0;
+    uint32_t data_len = 0;
+    size_t payload_off = 0;
+};
+
+}  // namespace
+
+bool is_ipf_data(const uint8_t* data, size_t size) {
+    return data && size >= 12u &&
+           data[0] == 'C' && data[1] == 'A' && data[2] == 'P' && data[3] == 'S';
+}
+
+bool decode_ipf(const uint8_t* data, size_t size, std::vector<IpfTrack>& out_tracks) {
+    out_tracks.clear();
+    if (!is_ipf_data(data, size)) return false;
+
+    std::vector<IpfImgeRecord> images;
+    std::vector<IpfDataRecord> data_records;
+
+    size_t pos = 0;
+    bool seen_caps = false;
+    while (pos + 12u <= size) {
+        const uint8_t* rec = data + pos;
+        const uint32_t rec_len = ipf_read_be32(rec + 4u);
+        const uint32_t rec_crc = ipf_read_be32(rec + 8u);
+        if (rec_len < 12u || pos + rec_len > size) {
+            return false;
+        }
+        if (ipf_crc32(rec, rec_len, true) != rec_crc) {
+            return false;
+        }
+
+        if (std::memcmp(rec, "CAPS", 4) == 0) {
+            seen_caps = true;
+        } else if (std::memcmp(rec, "IMGE", 4) == 0 && rec_len >= 68u) {
+            IpfImgeRecord im;
+            im.track = ipf_read_be32(rec + 12u);
+            im.side = ipf_read_be32(rec + 16u);
+            im.density = ipf_read_be32(rec + 20u);
+            im.start_bit_pos = ipf_read_be32(rec + 36u);
+            im.track_bits = ipf_read_be32(rec + 48u);
+            im.block_count = ipf_read_be32(rec + 52u);
+            im.track_flags = ipf_read_be32(rec + 60u);
+            im.data_key = ipf_read_be32(rec + 64u);
+            images.push_back(im);
+        } else if (std::memcmp(rec, "DATA", 4) == 0 && rec_len >= 28u) {
+            const uint32_t dlen = ipf_read_be32(rec + 12u);
+            const uint32_t dcrc = ipf_read_be32(rec + 20u);
+            const uint32_t dkey = ipf_read_be32(rec + 24u);
+            const size_t payload_off = pos + rec_len;
+            if (payload_off + dlen > size) {
+                return false;
+            }
+            if (dlen > 0u && ipf_crc32(data + payload_off, dlen, false) != dcrc) {
+                return false;
+            }
+            data_records.push_back(IpfDataRecord{dkey, dlen, payload_off});
+            pos += dlen;
+        }
+        pos += rec_len;
+    }
+
+    if (!seen_caps || images.empty()) return false;
+
+    for (const auto& im : images) {
+        if (im.track >= 84u || im.side > 1u) continue;
+
+        const IpfDataRecord* drec = nullptr;
+        for (const auto& dr : data_records) {
+            if (dr.data_key == im.data_key) {
+                drec = &dr;
+                break;
+            }
+        }
+        if (!drec || drec->data_len < im.block_count * 32u) continue;
+
+        const uint8_t* payload = data + drec->payload_off;
+        const size_t plen = drec->data_len;
+
+        std::vector<uint8_t> track_bits;
+        track_bits.reserve(std::max<uint32_t>(im.track_bits, 100400u));
+        uint8_t prev_data_bit = 0;
+
+        for (uint32_t b = 0; b < im.block_count; ++b) {
+            const uint8_t* blk = payload + b * 32u;
+            const uint32_t blk_data_bits = ipf_read_be32(blk + 0u);
+            const uint32_t blk_gap_bits = ipf_read_be32(blk + 4u);
+            const uint32_t blk_enc = ipf_read_be32(blk + 16u);
+            const uint32_t blk_flags = ipf_read_be32(blk + 20u);
+            const uint32_t gap_default = ipf_read_be32(blk + 24u);
+            const uint32_t data_off = ipf_read_be32(blk + 28u);
+
+            const size_t bits_before_blk = track_bits.size();
+            const bool count_in_bits = (blk_enc == 2u) && ((blk_flags & 0x04u) != 0u);
+
+            if (data_off < plen) {
+                size_t sp = data_off;
+                while (sp < plen) {
+                    const uint8_t hdr = payload[sp++];
+                    if (hdr == 0u) break;
+                    const uint8_t ctype = hdr & 0x1Fu;
+                    const uint8_t sz_bytes = (hdr >> 5) & 0x07u;
+                    if (sp + sz_bytes > plen) break;
+                    uint32_t count = 0;
+                    for (uint8_t k = 0; k < sz_bytes; ++k) {
+                        count = (count << 8) | payload[sp++];
+                    }
+                    const uint32_t byte_len = count_in_bits ? ((count + 7u) / 8u) : count;
+
+                    if (ctype == 1u || ctype == 4u) {
+                        // Sync (1) or Raw MFM (4)
+                        if (sp + byte_len > plen) break;
+                        const uint32_t total_bits = count_in_bits ? count : (byte_len * 8u);
+                        for (uint32_t bi = 0; bi < total_bits; ++bi) {
+                            const uint8_t byte_v = payload[sp + (bi / 8u)];
+                            const uint8_t bit = (byte_v >> (7u - (bi & 7u))) & 1u;
+                            ipf_push_bit(track_bits, bit);
+                            prev_data_bit = bit;
+                        }
+                        sp += byte_len;
+                    } else if (ctype == 2u) {
+                        // Data (2): plain bytes to be MFM-encoded
+                        if (sp + byte_len > plen) break;
+                        for (uint32_t i = 0; i < byte_len; ++i) {
+                            ipf_encode_data_byte(track_bits, payload[sp + i], prev_data_bit);
+                        }
+                        sp += byte_len;
+                    } else if (ctype == 3u) {
+                        // Gap (3)
+                        const uint32_t total_bits = count_in_bits ? count : (byte_len * 8u);
+                        const uint8_t fill = static_cast<uint8_t>(gap_default & 0xFFu);
+                        for (uint32_t bi = 0; bi < total_bits; ++bi) {
+                            const uint8_t bit = (fill >> (7u - (bi & 7u))) & 1u;
+                            ipf_push_bit(track_bits, bit);
+                            prev_data_bit = bit;
+                        }
+                    } else if (ctype == 5u) {
+                        // Fuzzy / weak bits (5)
+                        const uint32_t total_bits = count_in_bits ? count : (byte_len * 8u);
+                        for (uint32_t bi = 0; bi < total_bits; ++bi) {
+                            const uint8_t bit = ((bi ^ b) & 1u);
+                            ipf_push_bit(track_bits, bit);
+                            prev_data_bit = bit;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            // Ensure block reaches expected data_bits + gap_bits
+            const size_t target_blk_bits = static_cast<size_t>(blk_data_bits) + static_cast<size_t>(blk_gap_bits);
+            while (track_bits.size() - bits_before_blk < target_blk_bits) {
+                ipf_push_mfm_byte(track_bits, 0xAAu, prev_data_bit);
+            }
+            if (target_blk_bits > 0u && track_bits.size() - bits_before_blk > target_blk_bits) {
+                track_bits.resize(bits_before_blk + target_blk_bits);
+            }
+        }
+
+        if (im.track_bits > 0u) {
+            while (track_bits.size() < im.track_bits) {
+                ipf_push_mfm_byte(track_bits, 0xAAu, prev_data_bit);
+            }
+            track_bits.resize(im.track_bits);
+        }
+        if (track_bits.size() < 32u) continue;
+
+        const size_t nbits = track_bits.size();
+        const size_t start_rot = (im.start_bit_pos % nbits);
+        const size_t num_words = (nbits + 15u) / 16u;
+
+        // 1 revolution = 200ms = 1,418,758 CPU cycles at 7.09379 MHz (~113 cycles per MFM byte).
+        const double byte_cycles_f = 1418758.0 / (static_cast<double>(num_words) * 2.0);
+        const uint8_t byte_cycles = static_cast<uint8_t>(
+            std::clamp<uint32_t>(static_cast<uint32_t>(byte_cycles_f + 0.5), 80u, 180u));
+
+        IpfTrack out;
+        out.track = static_cast<uint8_t>(im.track);
+        out.side = static_cast<uint8_t>(im.side);
+        out.track_bits = static_cast<uint32_t>(nbits);
+        out.mfm_words.resize(num_words);
+        out.byte_cycles.assign(num_words, byte_cycles);
+
+        for (size_t w = 0; w < num_words; ++w) {
+            uint16_t word = 0;
+            for (size_t k = 0; k < 16u; ++k) {
+                const size_t idx = (start_rot + w * 16u + k) % nbits;
+                word = static_cast<uint16_t>((word << 1) | track_bits[idx]);
+            }
+            out.mfm_words[w] = word;
+        }
+        if ((nbits & 15u) != 0u) {
+            out.raw_bits.resize(nbits);
+            for (size_t i = 0; i < nbits; ++i) {
+                out.raw_bits[i] = track_bits[(start_rot + i) % nbits];
+            }
+        }
+        out_tracks.push_back(std::move(out));
+    }
+
+    return !out_tracks.empty();
+}
+
 }  // namespace amiga

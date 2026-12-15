@@ -14,14 +14,18 @@ public:
     static constexpr size_t ADF_SIZE = 80 * 2 * 11 * 512;  // 901,120 bytes
     static constexpr size_t TRACK_WORDS = 6334;             // ~12,668 bytes per MFM track
     static constexpr size_t MAX_SCP_TRACKS = 168;
+    static constexpr uint32_t MOTOR_SPINUP_CYCLES = 354690u;  // ~50 ms at 7.09379 MHz
+    static constexpr uint32_t STEP_SETTLE_CYCLES  = 21281u;   // ~3 ms Chinon FB-354 step settle
 
     void reset();
+    void tick_cycles(uint32_t cpu_cycles);
     void set_enabled(bool enabled) { enabled_ = enabled; }
     bool enabled() const { return enabled_; }
     void set_select_mask(uint8_t sel_bit_mask) { sel_bit_mask_ = sel_bit_mask; }
 
     bool insert_adf(const uint8_t* data, size_t size);
     bool insert_scp(const uint8_t* data, size_t size);
+    bool insert_ipf(const uint8_t* data, size_t size);
     bool insert_adf_file(const std::string& path);
     void eject();
     void set_write_protected(bool ro) { write_protected_ = ro; }
@@ -32,6 +36,8 @@ public:
     uint8_t cylinder() const { return cylinder_; }
     uint8_t side() const { return side_; }
     bool motor_on() const { return motor_on_; }
+    bool motor_ready() const { return motor_ready_; }
+    bool is_step_settling() const { return step_settle_cycles_ > 0u; }
     bool selected() const { return selected_; }
     bool consume_step_sound() {
         const bool v = pending_step_sound_;
@@ -96,6 +102,7 @@ public:
     uint16_t read_mfm_word(bool& out_index);
     /// Returns the most recently read 16-bit MFM word without advancing head position.
     uint16_t current_mfm_word() const {
+        if (!track_bits_.empty()) return last_read_word_;
         if (track_mfm_.empty()) return 0xAAAAu;
         const size_t n = track_mfm_.size();
         return track_mfm_[(track_pos_ + n - 1u) % n];
@@ -119,14 +126,19 @@ private:
     bool is_scp_ = false;
     std::array<std::vector<uint16_t>, MAX_SCP_TRACKS> scp_tracks_{};
     std::array<std::vector<uint8_t>, MAX_SCP_TRACKS> scp_byte_cycles_{};
+    std::array<std::vector<uint8_t>, MAX_SCP_TRACKS> scp_track_bits_{};
     std::string disk_path_;
     std::vector<uint16_t> track_mfm_{TRACK_WORDS, 0xAAAAu};
     std::vector<uint8_t> track_byte_cycles_;
+    std::vector<uint8_t> track_bits_;
     uint32_t last_byte_cpu_cycles_ = 114u;
+    uint16_t last_read_word_ = 0xAAAAu;
     std::vector<uint16_t> write_buf_;
     size_t track_pos_ = 0;
+    size_t track_bit_pos_ = 0;
 
     bool has_disk_ = false;
+    bool was_ejected_ = false;
     bool write_protected_ = false;
     bool disk_changed_ = false;  // /CHNG is active-low (0 = changed/no disk, 1 = present)
     bool enabled_ = true;
@@ -134,6 +146,9 @@ private:
     bool id_mode_ = false;
     bool selected_ = false;
     bool motor_on_ = false;
+    bool motor_ready_ = false;
+    uint32_t motor_spinup_cycles_ = 0;
+    uint32_t step_settle_cycles_ = 0;
     uint8_t cylinder_ = 0;
     uint8_t side_ = 0;
     uint8_t prev_prb_ = 0xFF;

@@ -38,6 +38,8 @@ void AmigaBus::set_model(AmigaModel model) {
     gayle_cfg_ = 0;
     ramsey_ctrl_ = 0x08u;
     gary_coldstart_ = 0x80u;
+    gary_toenb_ = 0x80u;
+    gary_timeout_ = 0x00u;
     reset_rtc();
 }
 
@@ -94,6 +96,8 @@ void AmigaBus::reset() {
     gayle_cfg_ = 0;
     ramsey_ctrl_ = 0x08u;
     gary_coldstart_ = 0x80u;
+    gary_toenb_ = 0x80u;
+    gary_timeout_ = 0x00u;
     reset_rtc();
 }
 
@@ -115,6 +119,9 @@ void AmigaBus::reset_peripherals() {
     }
     if (picasso_) {
         picasso_->reset();
+    }
+    if (a2065_) {
+        a2065_->reset();
     }
     fast_ram_base_ = 0;
     fast_ram_configured_ = false;
@@ -179,17 +186,23 @@ uint8_t AmigaBus::read_z3_autoconfig8(uint32_t offset) const {
 }
 
 bool AmigaBus::load_rom(const uint8_t* data, size_t size) {
-    if (!data || (size != 256 * 1024 && size != 512 * 1024)) {
+    if (!data || (size != 256 * 1024 && size != 512 * 1024 && size != 1024 * 1024)) {
         return false;
     }
     if (size == 256 * 1024) {
         // Mirror 256 KB Kickstart across both $F80000-$FBFFFF and $FC0000-$FFFFFF.
         std::copy_n(data, size, rom_.begin());
         std::copy_n(data, size, rom_.begin() + size);
+        rom_version_ = static_cast<uint16_t>((data[12] << 8) | data[13]);
+    } else if (size == 1024 * 1024) {
+        // 1 MB ROM (e.g. KS 3.X / 3.2 extended): first 512 KB at $E00000, second 512 KB at $F80000.
+        ext_rom_.assign(data, data + 512 * 1024);
+        std::copy_n(data + 512 * 1024, 512 * 1024, rom_.begin());
+        rom_version_ = static_cast<uint16_t>((data[512 * 1024 + 12] << 8) | data[512 * 1024 + 13]);
     } else {
         std::copy_n(data, size, rom_.begin());
+        rom_version_ = static_cast<uint16_t>((data[12] << 8) | data[13]);
     }
-    rom_version_ = static_cast<uint16_t>((data[12] << 8) | data[13]);
     return true;
 }
 
@@ -215,6 +228,12 @@ uint32_t AmigaBus::take_wait_cycles() {
     return w;
 }
 
+void AmigaBus::on_bus_access(uint32_t cycles) {
+    if (bus_access_cb_) {
+        bus_access_cb_(cycles);
+    }
+}
+
 bool AmigaBus::is_data_cacheable(uint32_t addr) const {
     const uint32_t a = (model_ == AmigaModel::A4000) ? addr : (addr & 0x00FFFFFFu);
     // Fat Gary / Ramsey asserts hardware /CIIN (Cache Inhibit In) for Chip RAM ($000000..$1FFFFF)
@@ -233,11 +252,50 @@ void AmigaBus::invalidate_dcache() {
     }
 }
 
+uint32_t AmigaBus::translate_dma_addr(uint32_t addr, bool is_write) const {
+    if (cpu_) {
+        return cpu_->translate_dma_addr(addr, is_write);
+    }
+    return addr;
+}
+
 void AmigaBus::account_chip_wait(uint32_t a, bool is_32bit) {
     if (suppress_wait_) return;
     if ((a < chip_ram_.size() && !ovl_active()) || (a >= 0xDF0000u && a < 0xE00000u)) {
-        pending_wait_cycles_ += custom_.cpu_chip_wait_cycles(is_32bit);
+        uint32_t wait = custom_.cpu_chip_wait_cycles(is_32bit);
+        if (model_ == AmigaModel::A1200) {
+            // 68EC020 (14 MHz) accesses to 7 MHz Chip RAM / Custom synchronize to the 7 MHz bus (~4 clocks).
+            wait += is_32bit ? 0u : 2u;
+        } else if (model_ == AmigaModel::A4000) {
+            // 68030 (25 MHz) accesses to 7 MHz Chip RAM / Custom synchronize to the 7 MHz chipset bus.
+            wait += is_32bit ? 2u : 3u;
+        }
+        pending_wait_cycles_ += wait;
     }
+}
+
+void AmigaBus::account_cia_wait(uint32_t a) {
+    if (suppress_wait_) return;
+    if ((a >= 0xBFE000u && a < 0xBFF000u) || (a >= 0xBFD000u && a < 0xBFE000u)) {
+        // 68000 VPA/VMA synchronous peripheral cycle aligned to E-clock (CPU / 10):
+        // adds 6..15 wait states on top of the base 4-cycle bus access (10..19 cycles total).
+        pending_wait_cycles_ += 6u + ((10u - (e_clock_phase_ % 10u)) % 10u);
+    }
+}
+
+void AmigaBus::maybe_trigger_gary_bus_error(uint32_t a, bool is_write) const {
+    if (model_ != AmigaModel::A4000 || (gary_toenb_ & 0x80u) == 0u || !cpu_ || !cpu_->is_in_step()) {
+        return;
+    }
+    if ((a >= 0x00DE0000u && a < 0x00DE2000u) ||
+        (a >= 0x00DD0000u && a < 0x00DD4000u) ||
+        (a >= 0x00E80000u && a < 0x00E90000u) ||
+        (a >= 0xFF000000u && a < 0xFF010000u) ||
+        (a >= 0x00D80000u && a < 0x00E00000u) ||
+        (a >= 0x00BF0000u && a < 0x00C00000u)) {
+        return;
+    }
+    cpu_->signal_bus_error(a, is_write, false);
 }
 
 uint8_t AmigaBus::read8(uint32_t addr) {
@@ -276,10 +334,12 @@ uint8_t AmigaBus::read8(uint32_t addr) {
     }
 
     if (a >= 0xBFE000u && a < 0xBFF000u) {
+        account_cia_wait(a);
         return cia_a_.read(static_cast<uint8_t>((a >> 8) & 0x0Fu));
     }
 
     if (a >= 0xBFD000u && a < 0xBFE000u) {
+        account_cia_wait(a);
         return cia_b_.read(static_cast<uint8_t>((a >> 8) & 0x0Fu));
     }
 
@@ -318,6 +378,15 @@ uint8_t AmigaBus::read8(uint32_t addr) {
         return picasso_->read_autoconfig8(a - base_cfg, is_z3);
     }
 
+    if (model_ == AmigaModel::A4000 && a2065_ && a2065_->autoconfig_active() &&
+        a >= 0x00E80000u && a < 0x00E90000u) {
+        return a2065_->read_autoconfig8(a - 0x00E80000u);
+    }
+
+    if (a2065_ && a2065_->handles_read(a)) {
+        return a2065_->read8(a);
+    }
+
     if (picasso_ && picasso_->handles_read(a)) {
         return picasso_->read8(a);
     }
@@ -344,7 +413,7 @@ uint8_t AmigaBus::read8(uint32_t addr) {
                 return gayle_ide_->read8(a);
             }
             if ((a & 0x0FFFu) == 0x003Au) return 0x00u;  // No IDE IRQ pending
-            return 0xFF;
+            return 0xFFu;
         }
     } else if (model_ == AmigaModel::A1200 || model_ == AmigaModel::A600) {
         if (a >= 0xDE1000u && a < 0xDE2000u) {
@@ -383,10 +452,11 @@ uint8_t AmigaBus::read8(uint32_t addr) {
             if (gayle_ide_ && gayle_ide_->attached()) {
                 return gayle_ide_->read8(a);
             }
-            return 0xFF;
+            return 0xFFu;
         }
     }
 
+    maybe_trigger_gary_bus_error(a, false);
     return 0xFF;
 }
 
@@ -419,6 +489,9 @@ uint16_t AmigaBus::read16(uint32_t addr) {
     }
     if (picasso_ && picasso_->handles_read(a)) {
         return picasso_->read16(a);
+    }
+    if (a2065_ && a2065_->handles_read(a)) {
+        return a2065_->read16(a);
     }
     const bool prev = suppress_wait_;
     suppress_wait_ = true;
@@ -467,11 +540,13 @@ void AmigaBus::write8(uint32_t addr, uint8_t val) {
     }
 
     if (a >= 0xBFE000u && a < 0xBFF000u) {
+        account_cia_wait(a);
         cia_a_.write(static_cast<uint8_t>((a >> 8) & 0x0Fu), val);
         return;
     }
 
     if (a >= 0xBFD000u && a < 0xBFE000u) {
+        account_cia_wait(a);
         cia_b_.write(static_cast<uint8_t>((a >> 8) & 0x0Fu), val);
         return;
     }
@@ -532,6 +607,17 @@ void AmigaBus::write8(uint32_t addr, uint8_t val) {
         return;
     }
 
+    if (model_ == AmigaModel::A4000 && a2065_ && a2065_->autoconfig_active() &&
+        a >= 0x00E80000u && a < 0x00E90000u) {
+        a2065_->write_autoconfig8(a - 0x00E80000u, val);
+        return;
+    }
+
+    if (a2065_ && a2065_->handles_write(a)) {
+        a2065_->write8(a, val);
+        return;
+    }
+
     if (picasso_ && picasso_->handles_write(a)) {
         picasso_->write8(a, val, *this);
         return;
@@ -586,6 +672,7 @@ void AmigaBus::write8(uint32_t addr, uint8_t val) {
             }
         }
     }
+    maybe_trigger_gary_bus_error(a, true);
 }
 
 void AmigaBus::write16(uint32_t addr, uint16_t val) {
@@ -635,6 +722,10 @@ void AmigaBus::write16(uint32_t addr, uint16_t val) {
         picasso_->write16(a, val, *this);
         return;
     }
+    if (a2065_ && a2065_->handles_write(a)) {
+        a2065_->write16(a, val);
+        return;
+    }
     const bool prev = suppress_wait_;
     suppress_wait_ = true;
     write8(a, static_cast<uint8_t>(val >> 8));
@@ -681,6 +772,8 @@ void AmigaBus::reset_rtc() {
     rtc_ctrl_e_ = 0x00u;
     rtc_ctrl_f_ = (model_ == AmigaModel::A4000) ? 0x00u : 0x04u;  // MSM6242B 24h mode vs RP5C01 Reset/Pulse ctrl
     rtc_24h_ = true;
+    rtc_hold_active_ = false;
+    rtc_hold_time_ = 0;
     rtc_bank1_.fill(0);
     rtc_bank1_[0xA] = 0x01u;  // RP5C01 24-hour flag
 }
@@ -693,7 +786,9 @@ uint8_t AmigaBus::read_rtc8(uint32_t addr) const {
     }
     const uint8_t reg = static_cast<uint8_t>((addr >> 2) & 0x0Fu);
 
-    std::time_t now = std::time(nullptr);
+    std::time_t now = (model_ != AmigaModel::A4000 && rtc_hold_active_)
+                          ? rtc_hold_time_
+                          : std::time(nullptr);
     std::tm tm_val{};
     if (const std::tm* lt = std::localtime(&now)) {
         tm_val = *lt;
@@ -801,6 +896,14 @@ void AmigaBus::write_rtc8(uint32_t addr, uint8_t val) {
         }
     } else {
         if (reg == 0xDu) {
+            const bool prev_hold = (rtc_ctrl_d_ & 0x01u) != 0u;
+            const bool new_hold = (nib & 0x01u) != 0u;
+            if (!prev_hold && new_hold) {
+                rtc_hold_time_ = std::time(nullptr);
+                rtc_hold_active_ = true;
+            } else if (!new_hold) {
+                rtc_hold_active_ = false;
+            }
             rtc_ctrl_d_ = nib & 0x0Du;
         } else if (reg == 0xEu) {
             rtc_ctrl_e_ = nib;

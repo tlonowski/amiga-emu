@@ -247,6 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         amiga_set_floppy_sound_enabled(machine, floppySoundEnabled ? 1 : 0)
         amiga_set_smart_stereo_enabled(machine, smartStereoEnabled ? 1 : 0)
         amiga_set_pcmcia_nic_inserted(machine, pcmciaNetEnabled ? 1 : 0)
+        amiga_set_a2065_inserted(machine, pcmciaNetEnabled ? 1 : 0)
         if let profile = profiles[activeModel] {
             applyProfileToMachine(profile)
         } else {
@@ -561,7 +562,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
 
         addCtrlItem(L10n.t("Otwórz Kickstart ROM...", "Open Kickstart ROM..."), action: #selector(openRom), key: "o")
-        addCtrlItem(L10n.t("Włóż dyskietkę (.adf)...", "Insert Floppy (.adf)..."), action: #selector(insertAdf), key: "d")
+        addCtrlItem(L10n.t("Włóż dyskietkę (.adf/.ipf/.dms)...", "Insert Floppy (.adf/.ipf/.dms)..."), action: #selector(insertAdf), key: "d")
         addCtrlItem(L10n.t("Współdzielony folder macOS (MAC0:)...", "Mount Shared Folder (MAC0:)..."), action: #selector(chooseSharedFolder), key: "")
         addCtrlItem(L10n.t("Odłącz współdzielony folder (MAC0:)", "Unmount Shared Folder (MAC0:)"), action: #selector(clearSharedFolder), key: "")
         addCtrlItem(L10n.t("Zamroź i zapisz stan (.arf)", "Freeze & Save State (.arf)"), action: #selector(freezeMachineSnapshot), key: "s")
@@ -954,6 +955,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         UserDefaults.standard.set(pcmciaNetEnabled, forKey: "pcmciaNetEnabled")
         if let m = machine {
             amiga_set_pcmcia_nic_inserted(m, pcmciaNetEnabled ? 1 : 0)
+            amiga_set_a2065_inserted(m, pcmciaNetEnabled ? 1 : 0)
             if pcmciaNetEnabled && (activeModel == .a600 || activeModel == .a1200),
                let profile = profiles[activeModel],
                profile.fastRamMB != 0 && profile.fastRamMB != 4 {

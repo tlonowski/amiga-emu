@@ -333,7 +333,12 @@ enum AmigaPaths {
 
     static func ensureDirectoryStructure() {
         let fm = FileManager.default
-        let subdirs = ["Kickstart", "adf", "adf/System", "adf/Saves", "Saves", "Hard Drives", "WHDLoad"]
+        let legacyAdf = appRoot + "/adf"
+        let floppies = appRoot + "/Floppies"
+        if fm.fileExists(atPath: legacyAdf) && !fm.fileExists(atPath: floppies) {
+            try? fm.moveItem(atPath: legacyAdf, toPath: floppies)
+        }
+        let subdirs = ["Kickstart", "Floppies", "Floppies/System", "Floppies/Saves", "Saves", "Hard Drives", "WHDLoad"]
         for sub in subdirs {
             let url = URL(fileURLWithPath: appRoot).appendingPathComponent(sub, isDirectory: true)
             if !fm.fileExists(atPath: url.path) {
@@ -342,7 +347,7 @@ enum AmigaPaths {
         }
         if let bundledAdfDir = Bundle.main.resourceURL?.appendingPathComponent("adf/System", isDirectory: true),
            let items = try? fm.contentsOfDirectory(at: bundledAdfDir, includingPropertiesForKeys: nil) {
-            let destDir = URL(fileURLWithPath: appRoot).appendingPathComponent("adf/System", isDirectory: true)
+            let destDir = URL(fileURLWithPath: appRoot).appendingPathComponent("Floppies/System", isDirectory: true)
             for src in items where src.pathExtension.lowercased() == "adf" {
                 let dst = destDir.appendingPathComponent(src.lastPathComponent)
                 if !fm.fileExists(atPath: dst.path) {
@@ -357,9 +362,10 @@ enum AmigaPaths {
     }
 
     static var savesDirectoryPath: String {
-        let adfSaves = appRoot + "/adf/Saves"
-        if FileManager.default.fileExists(atPath: adfSaves) {
-            return adfSaves
+        for cand in [appRoot + "/Floppies/Saves", appRoot + "/adf/Saves"] {
+            if FileManager.default.fileExists(atPath: cand) {
+                return cand
+            }
         }
         return appRoot + "/Saves"
     }
@@ -375,8 +381,12 @@ enum AmigaPaths {
 
 enum DiskLibrary {
     static let rootPath: String = {
-        let adf = AmigaPaths.appRoot + "/adf"
-        return FileManager.default.fileExists(atPath: adf) ? adf : AmigaPaths.appRoot
+        for dir in [AmigaPaths.appRoot + "/Floppies", AmigaPaths.appRoot + "/adf"] {
+            if FileManager.default.fileExists(atPath: dir) {
+                return dir
+            }
+        }
+        return AmigaPaths.appRoot
     }()
 
     static func scanImages() -> [DiskImageItem] {
@@ -394,7 +404,7 @@ enum DiskLibrary {
         var seenPaths = Set<String>()
         for case let fileURL as URL in enumerator {
             let ext = fileURL.pathExtension.lowercased()
-            guard ext == "adf" || ext == "adz" || ext == "dms" || ext == "scp" || ext == "arf" || ext == "lha" || ext == "lzh" else { continue }
+            guard ext == "adf" || ext == "adz" || ext == "dms" || ext == "scp" || ext == "ipf" || ext == "arf" || ext == "lha" || ext == "lzh" else { continue }
             seenPaths.insert(fileURL.path)
             let rel = fileURL.path.replacingOccurrences(of: rootPath + "/", with: "")
             let parts = rel.split(separator: "/")
