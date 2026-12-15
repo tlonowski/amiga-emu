@@ -5,8 +5,9 @@
 #include "amiga/custom.hpp"
 #include "amiga/gayle_ide.hpp"
 #include "amiga/hard_drive.hpp"
+#include "amiga/pcmcia_ne2000.hpp"
 #include "amiga/shared_folder.hpp"
-#include "amiga/rtg.hpp"
+#include "amiga/picasso.hpp"
 #include "amiga/model.hpp"
 
 #include <array>
@@ -62,7 +63,9 @@ public:
     void set_whd_folder(SharedFolderDevice* wf) { whd_folder_ = wf; }
     void set_cd_folder(SharedFolderDevice* cf) { cd_folder_ = cf; }
     void set_gayle_ide(GayleIde* ide) { gayle_ide_ = ide; }
-    void set_rtg(RtgDevice* rtg) { rtg_ = rtg; }
+    void set_pcmcia_nic(PcmciaNe2000* nic) { pcmcia_nic_ = nic; }
+    bool gayle_irq_active() const;
+    void set_picasso(PicassoDevice* picasso) { picasso_ = picasso; }
     void set_cpu(M68k* cpu) { cpu_ = cpu; }
 
     struct ConfigStateSnapshot {
@@ -179,7 +182,8 @@ private:
 
     bool expansion_diag_supported() const { return rom_version_ == 0 || rom_version_ >= 34; }
     GayleIde* gayle_ide_ = nullptr;
-    RtgDevice* rtg_ = nullptr;
+    PcmciaNe2000* pcmcia_nic_ = nullptr;
+    PicassoDevice* picasso_ = nullptr;
     M68k* cpu_ = nullptr;
 
     std::vector<uint8_t> chip_ram_;

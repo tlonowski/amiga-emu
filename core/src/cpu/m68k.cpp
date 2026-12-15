@@ -1017,6 +1017,13 @@ uint32_t M68k::step() {
     return 4;
   }
 
+  if (trap_handler_ && pc_ >= 0x00F00000u && pc_ < 0x00F80000u) {
+    if (trap_handler_(trap_ctx_, pc_, *this, bus_)) {
+      total_cycles_ += 4;
+      return 4;
+    }
+  }
+
   instr_pc_ = pc_;
   const bool trace = (sr_ & FLAG_T) != 0;
   exception_taken_ = false;

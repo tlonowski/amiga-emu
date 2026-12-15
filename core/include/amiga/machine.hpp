@@ -6,8 +6,9 @@
 #include "amiga/floppy.hpp"
 #include "amiga/gayle_ide.hpp"
 #include "amiga/hard_drive.hpp"
+#include "amiga/pcmcia_ne2000.hpp"
 #include "amiga/shared_folder.hpp"
-#include "amiga/rtg.hpp"
+#include "amiga/picasso.hpp"
 #include "amiga/m68k.hpp"
 
 #include <cstddef>
@@ -46,8 +47,19 @@ public:
     const std::string& whd_folder_path() const { return whd_folder_.shared_folder_path(); }
     void set_cd_folder(const std::string& path, const std::string& volume_name = "CD0");
     const std::string& cd_folder_path() const { return cd_folder_.shared_folder_path(); }
-    void set_rtg_enabled(bool enabled) { rtg_.set_enabled(enabled); }
-    bool rtg_enabled() const { return rtg_.enabled(); }
+    void set_rtg_enabled(bool enabled);
+    bool rtg_enabled() const { return rtg_enabled_; }
+    void set_rtg_card_type(PicassoDevice::Model type);
+    PicassoDevice::Model rtg_card_type() const { return rtg_card_type_; }
+    bool load_picasso_iv_rom(const uint8_t* data, size_t size);
+    bool rtg_active() const;
+    uint16_t rtg_width() const;
+    uint16_t rtg_height() const;
+    const uint32_t* rtg_framebuffer() const;
+    void set_pcmcia_nic_inserted(bool inserted) { pcmcia_nic_.set_inserted(inserted); }
+    bool pcmcia_nic_inserted() const { return pcmcia_nic_.inserted(); }
+    PcmciaNe2000& pcmcia_nic() { return pcmcia_nic_; }
+    const PcmciaNe2000& pcmcia_nic() const { return pcmcia_nic_; }
     void reset();
     void key_event(uint8_t rawkey, bool pressed);
     void type_text(const std::string& text);
@@ -77,13 +89,15 @@ public:
     const FloppyDrive& floppy(size_t unit) const { return floppies_[unit < 4 ? unit : 0]; }
     GayleIde& gayle_ide() { return gayle_ide_; }
     const GayleIde& gayle_ide() const { return gayle_ide_; }
-    RtgDevice& rtg() { return rtg_; }
-    const RtgDevice& rtg() const { return rtg_; }
+    PicassoDevice& picasso() { return picasso_; }
+    const PicassoDevice& picasso() const { return picasso_; }
     uint32_t led_state() const;
     bool save_arf_file(const std::string& path) const;
     bool load_arf_file(const std::string& path);
 
 private:
+    void sync_rtg_routing();
+
     AmigaModel model_ = AmigaModel::A500;
     Cia8520 cia_a_;
     Cia8520 cia_b_;
@@ -94,7 +108,10 @@ private:
     SharedFolderDevice whd_folder_;
     SharedFolderDevice cd_folder_;
     GayleIde gayle_ide_;
-    RtgDevice rtg_;
+    PcmciaNe2000 pcmcia_nic_;
+    bool rtg_enabled_ = false;
+    PicassoDevice::Model rtg_card_type_ = PicassoDevice::Model::PicassoII;
+    PicassoDevice picasso_;
     AmigaBus bus_;
     M68k cpu_;
     uint32_t e_clock_rem_ = 0;

@@ -1141,101 +1141,309 @@ void test_a4000_dcache_dma_coherency() {
     EXPECT_EQ(a4000.cpu().d(2), 0xAABBCCDDu);
 }
 
-void test_rtg_zorro3_autoconfig_and_2d_accel() {
-    // 1. A4000 Zorro III RTG Autoconfig ($FF000000)
-    amiga::Amiga500 a4000;
-    a4000.set_model(amiga::AmigaModel::A4000);
-    a4000.set_fast_ram_mb(16);
-    a4000.reset();
-    EXPECT_EQ(a4000.rtg_enabled(), true);
-    EXPECT_EQ(a4000.rtg().zorro3(), true);
-
-    // First Zorro III board is 16 MB Fast RAM; configure it at $10000000 first
-    a4000.bus().write16(0xFF000044u, 0x1000u);
-
-    // Next Zorro III board is RTG: read Autoconfig er_Type (0x80 = Z3, no MEMLIST)
-    const uint8_t type_hi = a4000.bus().read8(0xFF000000u);
-    const uint8_t type_lo = a4000.bus().read8(0xFF000100u);
-    EXPECT_EQ(static_cast<uint8_t>((type_hi & 0xF0u) | ((type_lo >> 4) & 0x0Fu)), 0x80u);
-
-    // Configure at $40000000 via 16-bit write to $FF000044
-    a4000.bus().write16(0xFF000044u, 0x4000u);
-    EXPECT_EQ(a4000.rtg().configured(), true);
-    EXPECT_EQ(a4000.rtg().base_addr(), 0x40000000u);
-
-    const uint32_t mmio = 0x40000000u + amiga::RtgDevice::kZ3MmioOffset;
-    EXPECT_EQ(a4000.bus().read32(mmio + 0x0000u), 0x41525447u);  // 'ARTG'
-    EXPECT_EQ(a4000.bus().read32(mmio + 0x0008u), amiga::RtgDevice::kZ3VramSize);
-
-    // Set 640x480 ARGB32 mode
-    a4000.bus().write32(mmio + 0x0010u, 640u);
-    a4000.bus().write32(mmio + 0x0014u, 480u);
-    a4000.bus().write32(mmio + 0x0018u, 640u * 4u);
-    a4000.bus().write32(mmio + 0x001Cu, 3u);  // Argb32
-    a4000.bus().write32(mmio + 0x000Cu, 1u);  // Enable display
-    EXPECT_EQ(a4000.rtg().active(), true);
-
-    // Hardware 2D FillRect (10,10, 20x10) with 0x00112233
-    a4000.bus().write32(mmio + 0x0104u, 0u);          // DST_ADDR
-    a4000.bus().write32(mmio + 0x010Cu, 640u * 4u);   // DST_PITCH
-    a4000.bus().write32(mmio + 0x0118u, 10u);         // DST_X
-    a4000.bus().write32(mmio + 0x011Cu, 10u);         // DST_Y
-    a4000.bus().write32(mmio + 0x0120u, 20u);         // WIDTH
-    a4000.bus().write32(mmio + 0x0124u, 10u);         // HEIGHT
-    a4000.bus().write32(mmio + 0x0128u, 0x00112233u); // FG_COLOR
-    a4000.bus().write32(mmio + 0x0130u, 0xFFFFFFFFu); // MASK
-    a4000.bus().write32(mmio + 0x0134u, 4u);          // BPP
-    a4000.bus().write32(mmio + 0x013Cu, 0xCCu);       // SRCCOPY
-    a4000.bus().write32(mmio + 0x0138u, 1u);          // FillRect
-
-    // Hardware 2D BlitRect (overlapping: 10,10 -> 15,12, 10x5)
-    a4000.bus().write32(mmio + 0x0100u, 0u);
-    a4000.bus().write32(mmio + 0x0108u, 640u * 4u);
-    a4000.bus().write32(mmio + 0x0110u, 10u);
-    a4000.bus().write32(mmio + 0x0114u, 10u);
-    a4000.bus().write32(mmio + 0x0118u, 15u);
-    a4000.bus().write32(mmio + 0x011Cu, 12u);
-    a4000.bus().write32(mmio + 0x0120u, 10u);
-    a4000.bus().write32(mmio + 0x0124u, 5u);
-    a4000.bus().write32(mmio + 0x0138u, 2u);          // BlitRect
-
-    // Hardware DrawLine from (0,0) to (5,5) with 0x00FF0000
-    a4000.bus().write32(mmio + 0x0110u, 0u);
-    a4000.bus().write32(mmio + 0x0114u, 0u);
-    a4000.bus().write32(mmio + 0x0118u, 5u);
-    a4000.bus().write32(mmio + 0x011Cu, 5u);
-    a4000.bus().write32(mmio + 0x0128u, 0x00FF0000u);
-    a4000.bus().write32(mmio + 0x0130u, 0xFFFFu);
-    a4000.bus().write32(mmio + 0x0138u, 6u);          // DrawLine
-
-    // Hardware Cursor at (100,100) 2x2
-    a4000.bus().write32(mmio + 0x0204u, 100u);
-    a4000.bus().write32(mmio + 0x0208u, 100u);
-    a4000.bus().write32(mmio + 0x020Cu, 2u);
-    a4000.bus().write32(mmio + 0x0210u, 2u);
-    a4000.bus().write32(mmio + 0x021Cu, 0x0000FF00u); // Color 1 = Green
-    a4000.bus().write32(mmio + 0x0800u, 0x80000000u); // Plane 0 pixel (0,0) = 1
-    a4000.bus().write32(mmio + 0x0200u, 1u);          // Enable cursor
-
-    a4000.rtg().render_frame();
-    const uint32_t* fb = a4000.rtg().framebuffer();
-    EXPECT_EQ(fb[3u * 640u + 3u], 0xFFFF0000u);     // Line pixel
-    EXPECT_EQ(fb[10u * 640u + 10u], 0xFF112233u);   // FillRect pixel
-    EXPECT_EQ(fb[14u * 640u + 20u], 0xFF112233u);   // BlitRect pixel
-    EXPECT_EQ(fb[100u * 640u + 100u], 0xFF00FF00u); // Hardware cursor pixel
-
-    // 2. A1200 Zorro II RTG Autoconfig ($E80000)
+void test_pcmcia_ne2000_and_slirp() {
     amiga::Amiga500 a1200;
     a1200.set_model(amiga::AmigaModel::A1200);
-    a1200.set_rtg_enabled(true);
     a1200.reset();
-    EXPECT_EQ(a1200.rtg().zorro3(), false);
-    const uint8_t z2_hi = a1200.bus().read8(0xE80000u);
-    const uint8_t z2_lo = a1200.bus().read8(0xE80002u);
-    EXPECT_EQ(static_cast<uint8_t>((z2_hi & 0xF0u) | ((z2_lo >> 4) & 0x0Fu)), 0xC6u);
-    a1200.bus().write8(0xE80048u, 0x20u);  // Configure at $200000
-    EXPECT_EQ(a1200.rtg().base_addr(), 0x200000u);
-    EXPECT_EQ(a1200.bus().read32(0x200000u + amiga::RtgDevice::kZ2MmioOffset), 0x41525447u);
+    a1200.pcmcia_nic().set_host_net_enabled(false);
+
+    // 1. Initially no PCMCIA card inserted
+    EXPECT_EQ((a1200.bus().read8(0x00DA8000u) & 0x40u), 0x00u);
+
+    // 2. Insert PCMCIA NE2000 -> CD (0x40) asserted, CIS readable at $A00000 (even bytes)
+    a1200.set_pcmcia_nic_inserted(true);
+    EXPECT_EQ((a1200.bus().read8(0x00DA8000u) & 0x70u), 0x70u);
+    EXPECT_EQ((a1200.bus().read8(0x00DA9000u) & 0x40u), 0x40u);
+    EXPECT_EQ(a1200.bus().read8(0x00A00000u), 0x01u);  // CISTPL_DEVICE
+    EXPECT_EQ(a1200.bus().read8(0x00A00002u), 0x03u);  // length 3
+
+    // Enable Gayle PCMCIA IREQ interrupt (bit 2 = 0x04) and clear CD change
+    a1200.bus().write8(0x00DA9000u, 0x00u);
+    a1200.bus().write8(0x00DAA000u, 0x04u);
+
+    // 3. Configure NE2000 via I/O window $A20000..$A2001F
+    const uint32_t io = 0x00A20000u;
+    (void)a1200.bus().read8(io + 0x18u);  // Reset port
+    a1200.bus().write8(io + 0x00u, 0x21u);  // Page 0, STP | RD2
+    a1200.bus().write8(io + 0x0Eu, 0x48u);  // DCR: normal
+    a1200.bus().write8(io + 0x01u, 0x46u);  // PSTART = 0x46
+    a1200.bus().write8(io + 0x02u, 0x80u);  // PSTOP = 0x80
+    a1200.bus().write8(io + 0x03u, 0x46u);  // BNRY = 0x46
+    a1200.bus().write8(io + 0x07u, 0xFFu);  // Clear ISR
+    a1200.bus().write8(io + 0x0Fu, 0x03u);  // IMR: PRX | PTX
+    a1200.bus().write8(io + 0x00u, 0x61u);  // Page 1, STP | RD2
+    a1200.bus().write8(io + 0x07u, 0x47u);  // CURR = 0x47
+    a1200.bus().write8(io + 0x00u, 0x22u);  // Page 0, STA | RD2
+
+    // 4. Write 42-byte ARP Request (who-has 10.0.2.2) into SRAM at $4000 via Remote DMA
+    const uint8_t arp_req[42] = {
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,              // dst: broadcast
+        0x02, 0x00, 0x41, 0x4D, 0x49, 0x47,              // src: Amiga MAC
+        0x08, 0x06,                                      // ethertype: ARP
+        0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x01,  // Ethernet/IPv4/Request
+        0x02, 0x00, 0x41, 0x4D, 0x49, 0x47,              // sender MAC
+        10, 0, 2, 15,                                    // sender IP: 10.0.2.15
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00,              // target MAC
+        10, 0, 2, 2                                      // target IP: 10.0.2.2
+    };
+    a1200.bus().write8(io + 0x08u, 0x00u);  // RSAR0 = 0x00
+    a1200.bus().write8(io + 0x09u, 0x40u);  // RSAR1 = 0x40 ($4000)
+    a1200.bus().write8(io + 0x0Au, 42u);    // RBCR0 = 42
+    a1200.bus().write8(io + 0x0Bu, 0u);     // RBCR1 = 0
+    for (uint8_t b : arp_req) {
+        a1200.bus().write8(io + 0x10u, b);
+    }
+
+    // Trigger TX: TPSR = 0x40, TBCR = 42, CR = STA | TXP | RD2 (0x26)
+    a1200.bus().write8(io + 0x04u, 0x40u);
+    a1200.bus().write8(io + 0x05u, 42u);
+    a1200.bus().write8(io + 0x06u, 0u);
+    a1200.bus().write8(io + 0x00u, 0x26u);
+
+    // Expect PTX (0x02) and PRX (0x01) from immediate ARP reply + Gayle IRQ active
+    EXPECT_EQ((a1200.bus().read8(io + 0x07u) & 0x03u), 0x03u);
+    EXPECT_EQ(a1200.bus().gayle_irq_active(), true);
+
+    // Read RX packet from page 0x47 ($4700) via Remote DMA
+    a1200.bus().write8(io + 0x08u, 0x00u);
+    a1200.bus().write8(io + 0x09u, 0x47u);
+    a1200.bus().write8(io + 0x0Au, 64u);
+    a1200.bus().write8(io + 0x0Bu, 0u);
+    EXPECT_EQ(a1200.bus().read8(io + 0x10u), 0x01u);  // NE2000 RX status PRX
+    EXPECT_EQ(a1200.bus().read8(io + 0x10u), 0x48u);  // next page
+    EXPECT_EQ(a1200.bus().read8(io + 0x10u), 64u);    // len_lo (60 + 4)
+    EXPECT_EQ(a1200.bus().read8(io + 0x10u), 0u);     // len_hi
+    // Skip dst MAC (6) + src MAC (6), check EtherType 0x0806 and ARP Reply opcode 0x0002
+    for (int i = 0; i < 12; ++i) (void)a1200.bus().read8(io + 0x10u);
+    EXPECT_EQ(a1200.bus().read8(io + 0x10u), 0x08u);
+    EXPECT_EQ(a1200.bus().read8(io + 0x10u), 0x06u);
+    for (int i = 0; i < 6; ++i) (void)a1200.bus().read8(io + 0x10u);
+    EXPECT_EQ(a1200.bus().read8(io + 0x10u), 0x00u);
+    EXPECT_EQ(a1200.bus().read8(io + 0x10u), 0x02u);  // ARP Reply
+
+    // 5. Eject card -> CD drops to 0
+    a1200.set_pcmcia_nic_inserted(false);
+    EXPECT_EQ((a1200.bus().read8(0x00DA8000u) & 0x40u), 0x00u);
+}
+
+void test_picasso_ii_and_iv_hardware() {
+    std::printf("Running test_picasso_ii_and_iv_hardware...\n");
+
+    // 1. Picasso II (Zorro II, Cirrus GD5428) on A1200
+    {
+        amiga::Amiga500 a1200;
+        a1200.set_model(amiga::AmigaModel::A1200);
+        a1200.set_rtg_card_type(amiga::PicassoDevice::Model::PicassoII);
+        a1200.set_rtg_enabled(true);
+        std::vector<uint8_t> rom(512u * 1024u, 0u);
+        rom[0] = 0x11; rom[1] = 0x14;
+        a1200.load_rom(rom.data(), rom.size());
+        a1200.reset();
+
+        auto read_z2_byte = [&](uint32_t reg) -> uint8_t {
+            const uint8_t hi = a1200.bus().read8(0x00E80000u + reg);
+            const uint8_t lo = a1200.bus().read8(0x00E80002u + reg);
+            const uint8_t inv = static_cast<uint8_t>((hi & 0xF0u) | ((lo >> 4) & 0x0Fu));
+            return (reg == 0x00u) ? inv : static_cast<uint8_t>(~inv);
+        };
+
+        // Slot 1: 2 MB VRAM (er_Type=0xC6, Product=0x0B, Manufacturer=$0877)
+        EXPECT_EQ(read_z2_byte(0x00u), 0xC6u);
+        EXPECT_EQ(read_z2_byte(0x04u), 0x0Bu);
+        EXPECT_EQ(read_z2_byte(0x10u), 0x08u);
+        EXPECT_EQ(read_z2_byte(0x14u), 0x77u);
+        a1200.bus().write8(0x00E80048u, 0x20u);  // VRAM at $200000
+
+        // Slot 2: 64 KB Registers (er_Type=0xC1, Product=0x0C, Manufacturer=$0877)
+        EXPECT_EQ(read_z2_byte(0x00u), 0xC1u);
+        EXPECT_EQ(read_z2_byte(0x04u), 0x0Cu);
+        a1200.bus().write8(0x00E80048u, 0x40u);  // Registers at $400000
+
+        const uint32_t vram = 0x00200000u;
+        const uint32_t regs = 0x00400000u;
+
+        // Check Cirrus GD5428 Chip ID ($98) via CR27
+        a1200.bus().write8(regs + 0x03D4u, 0x27u);
+        EXPECT_EQ(a1200.bus().read8(regs + 0x03D5u), 0x98u);
+
+        // Unlock Cirrus extensions (SR06 = 0x12)
+        a1200.bus().write8(regs + 0x03C4u, 0x06u);
+        a1200.bus().write8(regs + 0x03C5u, 0x12u);
+        EXPECT_EQ(a1200.bus().read8(regs + 0x03C5u), 0x12u);
+
+        // Hidden DAC: 4x read $3C6 then write 0xC1 (RGB565)
+        for (int i = 0; i < 4; ++i) (void)a1200.bus().read8(regs + 0x03C6u);
+        a1200.bus().write8(regs + 0x03C6u, 0xC1u);
+
+        // Configure 800x600x16bpp: CR01=99, CR12=0x57, CR07=0x40 (599), CR13=200 (1600B), SR07=0x07
+        a1200.bus().write8(regs + 0x03D4u, 0x01u); a1200.bus().write8(regs + 0x03D5u, 99u);
+        a1200.bus().write8(regs + 0x03D4u, 0x12u); a1200.bus().write8(regs + 0x03D5u, 0x57u);
+        a1200.bus().write8(regs + 0x03D4u, 0x07u); a1200.bus().write8(regs + 0x03D5u, 0x40u);
+        a1200.bus().write8(regs + 0x03D4u, 0x13u); a1200.bus().write8(regs + 0x03D5u, 200u);
+        a1200.bus().write8(regs + 0x03C4u, 0x07u); a1200.bus().write8(regs + 0x03C5u, 0x07u);
+        a1200.bus().write8(regs + 0x8000u, 0x00u);  // Enable Picasso II monitor relay (idx 0x08 -> ON regardless of val)
+
+        EXPECT_EQ(a1200.picasso().active(), true);
+        EXPECT_EQ(a1200.picasso().width(), 800);
+        EXPECT_EQ(a1200.picasso().height(), 600);
+
+        // Hardware BitBLT FillRect at (0,0) 4x2 with RGB565 pure red (0xF800 -> LE 0x00, 0xF8)
+        auto wr_gr = [&](uint8_t idx, uint8_t val) {
+            a1200.bus().write8(regs + 0x03CEu, idx);
+            a1200.bus().write8(regs + 0x03CFu, val);
+        };
+        wr_gr(0x01u, 0x00u); wr_gr(0x11u, 0xF8u);  // FG = 0xF800 LE
+        wr_gr(0x20u, 7u);    wr_gr(0x21u, 0u);     // width_bytes - 1 = 7 (4 px * 2 B)
+        wr_gr(0x22u, 1u);    wr_gr(0x23u, 0u);     // height - 1 = 1 (2 lines)
+        wr_gr(0x24u, 0x40u); wr_gr(0x25u, 0x06u);  // dst_pitch = 1600 (0x0640)
+        wr_gr(0x28u, 0u);    wr_gr(0x29u, 0u); wr_gr(0x2Au, 0u);  // dst = 0
+        wr_gr(0x30u, 0xD0u);  // color_expand (0x80) | pattern (0x40) | 16bpp (0x10)
+        wr_gr(0x32u, 0x0Du);  // SRCCOPY
+        wr_gr(0x33u, 0x04u);  // SOLIDFILL
+        wr_gr(0x31u, 0x02u);  // START
+
+        EXPECT_EQ(a1200.bus().read8(vram + 0u), 0x00u);
+        EXPECT_EQ(a1200.bus().read8(vram + 1u), 0xF8u);
+
+        a1200.picasso().render_frame();
+        EXPECT_EQ(a1200.picasso().framebuffer()[0], 0xFFFF0000u);
+
+        // Hardware BitBLT CPU-to-Screen ColorExpand with GR33 DWORDGRANULARITY (0x01) + COLOREXPINV (0x02)
+        // Draw 4x2 transparent glyph at (0,2) using BG=0xFFFF (white), bit=0 -> white, bit=1 -> transparent (stays red from previous fill? fill row 2 first)
+        wr_gr(0x01u, 0x00u); wr_gr(0x11u, 0xF8u);  // FG = red (0xF800)
+        wr_gr(0x00u, 0xFFu); wr_gr(0x10u, 0xFFu);  // BG = white (0xFFFF)
+        wr_gr(0x33u, 0x04u);  // SOLIDFILL
+        wr_gr(0x28u, 0x80u); wr_gr(0x29u, 0x0Cu); wr_gr(0x2Au, 0x00u);  // dst = row 2 (3200 = 0x0C80)
+        wr_gr(0x31u, 0x80u);  // AUTOSTART enabled
+        wr_gr(0x2Au, 0x00u);  // Trigger via GR2A autostart
+        EXPECT_EQ(a1200.bus().read8(vram + 3200u), 0x00u);
+        EXPECT_EQ(a1200.bus().read8(vram + 3201u), 0xF8u);
+        wr_gr(0x31u, 0x00u);  // Disable AUTOSTART
+
+        wr_gr(0x33u, 0x03u);  // DWORDGRANULARITY (0x01) | COLOREXPINV (0x02)
+        wr_gr(0x30u, 0x9Cu);  // color_expand (0x80) | 16bpp (0x10) | transparent (0x08) | memsyssrc (0x04)
+        wr_gr(0x31u, 0x02u);  // Start CPU BitBLT
+        // Row 0: 0x5Fxxxxxx (bit 7=0 -> white, bit 6=1 -> red, bit 5=0 -> white, bit 4=1 -> red; 3 pad bytes)
+        a1200.bus().write32(vram, 0x5F000000u);
+        // Row 1: 0xAFxxxxxx (bit 7=1 -> red, bit 6=0 -> white, ...)
+        a1200.bus().write32(vram, 0xAF000000u);
+        EXPECT_EQ(a1200.bus().read8(vram + 3200u), 0xFFu);  // row 2 px 0 = white
+        EXPECT_EQ(a1200.bus().read8(vram + 3201u), 0xFFu);
+        EXPECT_EQ(a1200.bus().read8(vram + 3202u), 0x00u);  // row 2 px 1 = untouched red
+        EXPECT_EQ(a1200.bus().read8(vram + 3203u), 0xF8u);
+        EXPECT_EQ(a1200.bus().read8(vram + 4800u), 0x00u);  // row 3 px 0 = untouched red
+        EXPECT_EQ(a1200.bus().read8(vram + 4801u), 0xF8u);
+        EXPECT_EQ(a1200.bus().read8(vram + 4802u), 0xFFu);  // row 3 px 1 = white
+        EXPECT_EQ(a1200.bus().read8(vram + 4803u), 0xFFu);
+
+        // Hardware BitBLT VRAM-to-VRAM ColorExpand (used by Picasso96 BltTemplate for text)
+        const uint32_t tmpl_off = 0x100000u;
+        a1200.bus().write8(vram + tmpl_off, 0xA0u);       // row 0: 1,0,1,0 (packed 1 byte/row for 4px)
+        a1200.bus().write8(vram + tmpl_off + 1u, 0x50u);  // row 1: 0,1,0,1
+        wr_gr(0x01u, 0x1Fu); wr_gr(0x11u, 0x00u);  // FG = blue (0x001F LE)
+        wr_gr(0x26u, 0x40u); wr_gr(0x27u, 0x06u);  // stale src_pitch = 1600 from prior copy must be ignored
+        wr_gr(0x2Cu, 0x00u); wr_gr(0x2Du, 0x00u); wr_gr(0x2Eu, 0x10u);  // src = 0x100000
+        wr_gr(0x28u, 0x00u); wr_gr(0x29u, 0x19u); wr_gr(0x2Au, 0x00u);  // dst = row 4 (6400 = 0x1900)
+        // First fill row 4..5 with red (0xF800) via SOLIDFILL
+        wr_gr(0x01u, 0x00u); wr_gr(0x11u, 0xF8u);
+        wr_gr(0x30u, 0xD0u); wr_gr(0x33u, 0x04u); wr_gr(0x31u, 0x02u);
+        // Now VRAM-to-VRAM transparent ColorExpand with FG = blue (0x001F)
+        wr_gr(0x01u, 0x1Fu); wr_gr(0x11u, 0x00u);
+        wr_gr(0x33u, 0x00u);
+        wr_gr(0x30u, 0x98u);  // color_expand (0x80) | 16bpp (0x10) | transparent (0x08), memsyssrc=0
+        wr_gr(0x31u, 0x02u);
+        EXPECT_EQ(a1200.bus().read8(vram + 6400u), 0x1Fu);  // px 0 = blue (bit 1)
+        EXPECT_EQ(a1200.bus().read8(vram + 6401u), 0x00u);
+        EXPECT_EQ(a1200.bus().read8(vram + 6402u), 0x00u);  // px 1 = red (bit 0 -> transparent)
+        EXPECT_EQ(a1200.bus().read8(vram + 6403u), 0xF8u);
+        EXPECT_EQ(a1200.bus().read8(vram + 8000u), 0x00u);  // row 1 px 0 = red (bit 0)
+        EXPECT_EQ(a1200.bus().read8(vram + 8001u), 0xF8u);
+        EXPECT_EQ(a1200.bus().read8(vram + 8002u), 0x1Fu);  // row 1 px 1 = blue (bit 1)
+        EXPECT_EQ(a1200.bus().read8(vram + 8003u), 0x00u);
+
+        // Hardware cursor (SR10..SR13 + hidden DAC palette)
+        a1200.bus().write8(regs + 0x03C4u, 0x12u); a1200.bus().write8(regs + 0x03C5u, 0x03u);  // show 32x32 + hidden pel
+        a1200.bus().write8(regs + 0x03C8u, 0x0Fu);  // cursor color 1 (index 15 = bright green)
+        a1200.bus().write8(regs + 0x03C9u, 0x00u);
+        a1200.bus().write8(regs + 0x03C9u, 0x3Fu);
+        a1200.bus().write8(regs + 0x03C9u, 0x00u);
+        a1200.bus().write8(regs + 0x03C4u, 0x13u); a1200.bus().write8(regs + 0x03C5u, 0x00u);  // pattern at vram_size - 16KB
+        a1200.bus().write8(regs + 0x03C4u, 0x30u); a1200.bus().write8(regs + 0x03C5u, 0x00u);  // cursor_x = 1
+        a1200.bus().write8(regs + 0x03C4u, 0x51u); a1200.bus().write8(regs + 0x03C5u, 0x00u);  // cursor_y = 2
+        const uint32_t cur_vram = (2u * 1024u * 1024u) - 16384u;
+        a1200.bus().write8(vram + cur_vram, 0x80u);         // plane 0 pixel 0 = 1
+        a1200.bus().write8(vram + cur_vram + 128u, 0x80u);  // plane 1 pixel 0 = 1 -> color1
+        a1200.picasso().render_frame();
+        EXPECT_EQ(a1200.picasso().framebuffer()[2u * 800u + 1u], 0xFF00FF00u);
+        a1200.bus().write8(regs + 0x03C4u, 0x12u); a1200.bus().write8(regs + 0x03C5u, 0x00u);  // hide cursor
+
+        // Switch relay OFF via $9000 (idx 0x09)
+        a1200.bus().write8(regs + 0x9000u, 0x00u);
+        EXPECT_EQ(a1200.picasso().active(), false);
+    }
+
+    // 2. Picasso IV (Zorro III, Cirrus GD5446) on A4000
+    {
+        amiga::Amiga500 a4000;
+        a4000.set_model(amiga::AmigaModel::A4000);
+        a4000.set_rtg_card_type(amiga::PicassoDevice::Model::PicassoIV);
+        a4000.set_rtg_enabled(true);
+        std::vector<uint8_t> rom(512u * 1024u, 0u);
+        rom[0] = 0x11; rom[1] = 0x14;
+        a4000.load_rom(rom.data(), rom.size());
+        a4000.reset();
+
+        // Check Z3 Autoconfig: Manufacturer $0877, Product $18, er_Type=0x81, er_Flags=0x20 (32 MB)
+        const uint8_t type_hi = a4000.bus().read8(0xFF000000u);
+        const uint8_t type_lo = a4000.bus().read8(0xFF000100u);
+        EXPECT_EQ(static_cast<uint8_t>((type_hi & 0xF0u) | ((type_lo >> 4) & 0x0Fu)), 0x81u);
+        const uint8_t prod_hi = a4000.bus().read8(0xFF000004u);
+        const uint8_t prod_lo = a4000.bus().read8(0xFF000104u);
+        EXPECT_EQ(static_cast<uint8_t>((~((prod_hi & 0xF0u) | ((prod_lo >> 4) & 0x0Fu))) & 0xFFu), 0x18u);
+
+        a4000.bus().write16(0xFF000044u, 0x4000u);
+        EXPECT_EQ(a4000.picasso().configured(), true);
+        const uint32_t base = a4000.picasso().base_addr();
+
+        // Check Cirrus GD5446 PCI ID ($00B81013 BE) and Chip ID ($B8) via PICASSOIV_REG (+$00600000 + $03D4/$03D5)
+        EXPECT_EQ(a4000.bus().read32(base + 0x00401000u), 0x00B81013u);
+        a4000.bus().write8(base + 0x006003D4u, 0x27u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x006003D5u), 0xB8u);
+
+        // Configure 640x480x32bpp via PICASSOIV_REG and enable FLIFI RTG switch (+$0404 = 0)
+        a4000.bus().write8(base + 0x006003D4u, 0x01u); a4000.bus().write8(base + 0x006003D5u, 79u);
+        a4000.bus().write8(base + 0x006003D4u, 0x12u); a4000.bus().write8(base + 0x006003D5u, 0xDFu);
+        a4000.bus().write8(base + 0x006003D4u, 0x07u); a4000.bus().write8(base + 0x006003D5u, 0x02u);
+        a4000.bus().write8(base + 0x006003D4u, 0x1Bu); a4000.bus().write8(base + 0x006003D5u, 0x10u);
+        a4000.bus().write8(base + 0x006003D4u, 0x13u); a4000.bus().write8(base + 0x006003D5u, 64u);
+        a4000.bus().write8(base + 0x006003C4u, 0x07u); a4000.bus().write8(base + 0x006003C5u, 0x09u);
+        // Set native PAL first (FLIFI=1, CR51 bit 3=1) to clear monswitch_reset, then switch FLIFI=0 (RTG ON)
+        a4000.bus().write8(base + 0x006003D4u, 0x51u); a4000.bus().write8(base + 0x006003D5u, 0x08u);
+        a4000.bus().write8(base + 0x0404u, 0x01u);
+        EXPECT_EQ(a4000.picasso().active(), false);
+        a4000.bus().write8(base + 0x0404u, 0x00u);
+
+        EXPECT_EQ(a4000.picasso().active(), true);
+        EXPECT_EQ(a4000.picasso().width(), 640);
+        EXPECT_EQ(a4000.picasso().height(), 480);
+
+        // Write 32-bit pixel 0x00112233 via PICASSOIV_VRAM1 (+$01000000, long-swapped) -> LE B=33, G=22, R=11, A=00
+        a4000.bus().write32(base + 0x01000000u, 0x00112233u);
+        EXPECT_EQ(a4000.bus().read32(base + 0x01000000u), 0x00112233u);
+
+        a4000.picasso().render_frame();
+        EXPECT_EQ(a4000.picasso().framebuffer()[0], 0xFF112233u);
+
+        // Picasso IV VBlank IRQ (CR11 bit 5=0, bit 4=1 -> +$0408=0x80, $3C2=0x90)
+        a4000.bus().write8(base + 0x006003D4u, 0x11u);
+        a4000.bus().write8(base + 0x006003D5u, 0x10u);
+        a4000.picasso().on_vblank();
+        EXPECT_EQ(a4000.picasso().irq_active(), true);
+        EXPECT_EQ(a4000.bus().read8(base + 0x0408u), 0x80u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x006003C2u), 0x90u);
+        a4000.bus().write8(base + 0x006003D5u, 0x00u);
+        EXPECT_EQ(a4000.picasso().irq_active(), false);
+    }
 }
 
 int main() {
@@ -1261,7 +1469,8 @@ int main() {
     test_shared_folder_amigados_packets();
     test_kickstart_identification();
     test_a4000_dcache_dma_coherency();
-    test_rtg_zorro3_autoconfig_and_2d_accel();
+    test_pcmcia_ne2000_and_slirp();
+    test_picasso_ii_and_iv_hardware();
 
     if (g_failures == 0) {
         std::printf("All Amiga boot tests passed.\n");

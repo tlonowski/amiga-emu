@@ -23,8 +23,56 @@ Amiga500::Amiga500()
     cd_folder_.set_identity(4, "CD0", true);
     bus_.set_cd_folder(&cd_folder_);
     bus_.set_gayle_ide(&gayle_ide_);
-    bus_.set_rtg(&rtg_);
+    bus_.set_pcmcia_nic(&pcmcia_nic_);
     bus_.set_cpu(&cpu_);
+    sync_rtg_routing();
+}
+
+void Amiga500::sync_rtg_routing() {
+    if (!rtg_enabled_) {
+        picasso_.set_enabled(false);
+        bus_.set_picasso(nullptr);
+        return;
+    }
+
+    picasso_.set_model(rtg_card_type_);
+    picasso_.set_zorro3(model_ == AmigaModel::A4000);
+    picasso_.set_enabled(true);
+    bus_.set_picasso(&picasso_);
+}
+
+void Amiga500::set_rtg_enabled(bool enabled) {
+    if (rtg_enabled_ != enabled) {
+        rtg_enabled_ = enabled;
+        sync_rtg_routing();
+    }
+}
+
+void Amiga500::set_rtg_card_type(PicassoDevice::Model type) {
+    if (rtg_card_type_ != type) {
+        rtg_card_type_ = type;
+        sync_rtg_routing();
+    }
+}
+
+bool Amiga500::load_picasso_iv_rom(const uint8_t* data, size_t size) {
+    return picasso_.load_p4_rom(data, size);
+}
+
+bool Amiga500::rtg_active() const {
+    return rtg_enabled_ && picasso_.active();
+}
+
+uint16_t Amiga500::rtg_width() const {
+    return rtg_enabled_ ? picasso_.width() : 0;
+}
+
+uint16_t Amiga500::rtg_height() const {
+    return rtg_enabled_ ? picasso_.height() : 0;
+}
+
+const uint32_t* Amiga500::rtg_framebuffer() const {
+    return rtg_enabled_ ? picasso_.framebuffer() : nullptr;
 }
 
 void Amiga500::set_model(AmigaModel model) {
@@ -34,17 +82,15 @@ void Amiga500::set_model(AmigaModel model) {
     custom_.set_aga(model == AmigaModel::A1200 || model == AmigaModel::A4000);
     if (model == AmigaModel::A4000) {
         cpu_.set_cpu_model(M68k::CpuModel::M68030);
-        rtg_.set_zorro3(true);
-        rtg_.set_enabled(true);
+        rtg_enabled_ = true;
     } else if (model == AmigaModel::A1200) {
         cpu_.set_cpu_model(M68k::CpuModel::M68EC020);
-        rtg_.set_zorro3(false);
-        rtg_.set_enabled(false);
+        rtg_enabled_ = false;
     } else {
         cpu_.set_cpu_model(M68k::CpuModel::M68000);
-        rtg_.set_zorro3(false);
-        rtg_.set_enabled(false);
+        rtg_enabled_ = false;
     }
+    sync_rtg_routing();
 }
 
 bool Amiga500::load_rom(const uint8_t* data, size_t size) {
@@ -121,7 +167,8 @@ void Amiga500::reset() {
     whd_folder_.reset();
     cd_folder_.reset();
     gayle_ide_.reset();
-    rtg_.reset();
+    pcmcia_nic_.reset();
+    picasso_.reset();
     bus_.reset();
     cpu_.reset();
     e_clock_rem_ = 0;
@@ -384,7 +431,12 @@ uint32_t Amiga500::step_instruction() {
     const uint16_t prev_vpos = custom_.vpos();
     custom_.set_led_filter((cia_a_.port_a() & 0x02u) == 0);
     bool disk_index = false;
-    const bool frame_done = custom_.tick_cpu_cycles(cycles, cia_a_.irq_active(), cia_b_.irq_active(), disk_index);
+    const bool frame_done = custom_.tick_cpu_cycles(
+        cycles, cia_a_.irq_active() || bus_.gayle_irq_active() || picasso_.irq_active(),
+        cia_b_.irq_active(), disk_index);
+    if (frame_done) {
+        picasso_.on_vblank();
+    }
     if (disk_index) {
         cia_b_.raise_flag_irq();
     }
@@ -428,9 +480,10 @@ void Amiga500::step_frame() {
             break;
         }
     }
-    if (rtg_.active()) {
-        rtg_.render_frame();
+    if (rtg_enabled_ && picasso_.active()) {
+        picasso_.render_frame();
     }
+    pcmcia_nic_.poll();
 }
 
 uint32_t Amiga500::led_state() const {

@@ -1,7 +1,7 @@
 import AppKit
 
 enum SidebarTool: Int {
-    case reset, freeze, warp, joystick, smartStereo, floppySound, print, fullScreen
+    case reset, freeze, warp, joystick, smartStereo, floppySound, pcmciaNet, print, fullScreen
 }
 
 protocol LeftSidebarDelegate: AnyObject {
@@ -24,6 +24,7 @@ protocol LeftSidebarDelegate: AnyObject {
     func sidebarDidChangeA500ChipRam(use512KB: Bool, for profile: AmigaProfileConfig)
     func sidebarDidChangeA600ChipRam(use2MB: Bool, for profile: AmigaProfileConfig)
     func sidebarDidChangeFastRam(mb: Int, for profile: AmigaProfileConfig)
+    func sidebarDidChangeRtgCardMode(_ mode: Int, for profile: AmigaProfileConfig)
     func sidebarDidSelectMountedISO(path: String?, volumeName: String?)
     func sidebarDidRequestApplyAndReset(profile: AmigaProfileConfig)
 }
@@ -386,8 +387,10 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
     private var joyToolBtn: NSButton!
     private var smartStereoToolBtn: NSButton!
     private var floppySoundToolBtn: NSButton!
+    private var pcmciaNetToolBtn: NSButton!
     private var printToolBtn: NSButton!
     private var fullToolBtn: NSButton!
+    private var fastRamSeg: NSSegmentedControl?
     private let toolsRow = NSStackView()
     private let slomoRow = ActionReplaySlomoView()
     private var floppyIconViews: [Int: NSImageView] = [:]
@@ -399,6 +402,7 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
     private var currentJoystickState = false
     private var currentSmartStereoState = false
     private var currentFloppySoundState = true
+    private var currentPcmciaNetState = false
     private var currentFullScreenState = false
     private var mountedCDPath: String = ""
     private struct MountedISO {
@@ -420,7 +424,7 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
         setToolStates(warp: currentWarpState, joystick: currentJoystickState, fullScreen: currentFullScreenState, smartStereo: currentSmartStereoState, floppySound: currentFloppySoundState)
     }
 
-    func setToolStates(warp: Bool, joystick: Bool, fullScreen: Bool = false, slomo: Bool? = nil, smartStereo: Bool? = nil, floppySound: Bool? = nil) {
+    func setToolStates(warp: Bool, joystick: Bool, fullScreen: Bool = false, slomo: Bool? = nil, smartStereo: Bool? = nil, floppySound: Bool? = nil, pcmciaNet: Bool? = nil) {
         currentWarpState = warp
         currentJoystickState = joystick
         currentFullScreenState = fullScreen
@@ -430,20 +434,47 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
         if let fs = floppySound {
             currentFloppySoundState = fs
         }
+        if let pn = pcmciaNet {
+            currentPcmciaNetState = pn
+        }
         if let slomo = slomo {
             slomoRow.isSlomoOn = slomo
         }
         guard isViewLoaded else { return }
+        let hasPcmcia = (selectedModel == .a600 || selectedModel == .a1200)
         warpToolBtn?.state = warp ? .on : .off
         joyToolBtn?.state = joystick ? .on : .off
         smartStereoToolBtn?.state = currentSmartStereoState ? .on : .off
         floppySoundToolBtn?.state = currentFloppySoundState ? .on : .off
+        pcmciaNetToolBtn?.state = (hasPcmcia && currentPcmciaNetState) ? .on : .off
+        pcmciaNetToolBtn?.isEnabled = hasPcmcia
         fullToolBtn?.state = fullScreen ? .on : .off
         applyToolButtonStyle(warpToolBtn, active: warp, activeColor: MonokaiTheme.orange)
         applyToolButtonStyle(joyToolBtn, active: joystick, activeColor: MonokaiTheme.green)
         applyToolButtonStyle(smartStereoToolBtn, active: currentSmartStereoState, activeColor: MonokaiTheme.cyan)
         applyToolButtonStyle(floppySoundToolBtn, active: currentFloppySoundState, activeColor: MonokaiTheme.yellow)
+        applyToolButtonStyle(pcmciaNetToolBtn, active: hasPcmcia && currentPcmciaNetState, activeColor: MonokaiTheme.green)
         applyToolButtonStyle(fullToolBtn, active: fullScreen, activeColor: MonokaiTheme.cyan)
+        updateFastRamSegments()
+    }
+
+    private func updateFastRamSegments() {
+        guard let seg = fastRamSeg else { return }
+        if selectedModel == .a4000 {
+            for i in 0..<seg.segmentCount { seg.setEnabled(true, forSegment: i) }
+            return
+        }
+        let lockToNoneOr4MB = (selectedModel == .a600 || selectedModel == .a1200) && currentPcmciaNetState
+        if seg.segmentCount >= 4 {
+            seg.setEnabled(true, forSegment: 0)                  // Brak
+            seg.setEnabled(!lockToNoneOr4MB, forSegment: 1)     // 2 MB
+            seg.setEnabled(true, forSegment: 2)                  // 4 MB
+            seg.setEnabled(!lockToNoneOr4MB, forSegment: 3)     // 8 MB
+        }
+        if lockToNoneOr4MB, let p = profiles[selectedModel] {
+            let ramValues = [0, 2, 4, 8]
+            seg.selectedSegment = ramValues.firstIndex(of: p.fastRamMB) ?? 0
+        }
     }
 
     var slomoSpeedMultiplier: Double {
@@ -639,13 +670,14 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
         joyToolBtn = makeToolButton("gamecontroller", L10n.t("Joystick na strzałkach + Shift (Ctrl+J)", "Arrow keys + Shift Joystick (Ctrl+J)"), .joystick, toggle: true)
         smartStereoToolBtn = makeToolButton("waveform", L10n.t("Procesor dźwięku: muzyczne stereo + efekty", "Audio Processor: Musical Stereo + SFX"), .smartStereo, toggle: true)
         floppySoundToolBtn = makeToolButton("externaldrive", L10n.t("Dźwięk stacji dyskietek (Ctrl+Shift+D)", "Floppy Drive Sound (Ctrl+Shift+D)"), .floppySound, toggle: true)
+        pcmciaNetToolBtn = makeToolButton("network", L10n.t("Karta sieciowa PCMCIA NE2000 (A600 / A1200)", "PCMCIA NE2000 Network Card (A600 / A1200)"), .pcmciaNet, toggle: true)
         printToolBtn = makeToolButton("printer", L10n.t("Drukuj wydruk z Amigi (Ctrl+P)", "Print Amiga output (Ctrl+P)"), .print, toggle: false)
         fullToolBtn = makeToolButton("arrow.up.left.and.arrow.down.right", L10n.t("Pełen ekran (Ctrl+F)", "Full Screen (Ctrl+F)"), .fullScreen, toggle: false)
         toolsRow.orientation = .horizontal
         toolsRow.distribution = .fillEqually
         toolsRow.spacing = 4
         toolsRow.translatesAutoresizingMaskIntoConstraints = false
-        for b in [resetToolBtn!, freezeToolBtn!, warpToolBtn!, joyToolBtn!, smartStereoToolBtn!, floppySoundToolBtn!, printToolBtn!, fullToolBtn!] {
+        for b in [resetToolBtn!, freezeToolBtn!, warpToolBtn!, joyToolBtn!, smartStereoToolBtn!, floppySoundToolBtn!, pcmciaNetToolBtn!, printToolBtn!, fullToolBtn!] {
             toolsRow.addArrangedSubview(b)
         }
 
@@ -874,7 +906,22 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
         let ramSeg = NSSegmentedControl(labels: ramLabels, trackingMode: .selectOne, target: self, action: #selector(onFastRamChanged(_:)))
         ramSeg.controlSize = .small
         ramSeg.selectedSegment = ramValues.firstIndex(of: profile.fastRamMB) ?? 0
+        fastRamSeg = ramSeg
         hardwareStack.addArrangedSubview(ramSeg)
+        updateFastRamSegments()
+
+        // 5b. RTG Graphics Card (A1200 / A4000)
+        if selectedModel == .a1200 || selectedModel == .a4000 {
+            hardwareStack.addArrangedSubview(makeSubTitle(L10n.t("Karta graficzna RTG", "RTG Graphics Card")))
+            let rtgLabels = isA4000
+                ? [L10n.t("Brak", "None"), "Picasso IV", "Picasso II"]
+                : [L10n.t("Brak", "None"), "Picasso II"]
+            let rtgValues = isA4000 ? [-1, 2, 1] : [-1, 1]
+            let rtgSeg = NSSegmentedControl(labels: rtgLabels, trackingMode: .selectOne, target: self, action: #selector(onRtgCardChanged(_:)))
+            rtgSeg.controlSize = .small
+            rtgSeg.selectedSegment = rtgValues.firstIndex(of: profile.rtgCardMode) ?? 0
+            hardwareStack.addArrangedSubview(rtgSeg)
+        }
 
         // 6. Mounted macOS .iso images -> Amiga CD0:
         refreshMountedISOs()
@@ -1180,6 +1227,13 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
         let idx = sender.selectedSegment
         guard idx >= 0 && idx < ramValues.count, let p = profiles[selectedModel] else { return }
         delegate?.sidebarDidChangeFastRam(mb: ramValues[idx], for: p)
+    }
+
+    @objc private func onRtgCardChanged(_ sender: NSSegmentedControl) {
+        let rtgValues = (selectedModel == .a4000) ? [-1, 0, 2, 1] : [-1, 1]
+        let idx = sender.selectedSegment
+        guard idx >= 0 && idx < rtgValues.count, let p = profiles[selectedModel] else { return }
+        delegate?.sidebarDidChangeRtgCardMode(rtgValues[idx], for: p)
     }
 
     @objc private func onApplyClicked() {

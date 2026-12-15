@@ -66,6 +66,13 @@ rm -rf "$ICONSET_DIR"
 cp "$BIN_DIR/AmigaEmu" "$MACOS_DIR/AmigaEmu"
 chmod +x "$MACOS_DIR/AmigaEmu"
 
+if [ -d "$ROOT_DIR/assets/adf" ]; then
+    ditto "$ROOT_DIR/assets/adf" "$RES_DIR/adf"
+fi
+if [ -f "$ROOT_DIR/THIRD_PARTY_NOTICES.md" ]; then
+    cp "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$RES_DIR/THIRD_PARTY_NOTICES.md"
+fi
+
 APP_VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION" 2>/dev/null || echo "1.0.0")"
 
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
@@ -117,6 +124,12 @@ DMG_STAGE="$(mktemp -d /tmp/amigaemu_dmg.XXXXXX)"
 trap 'rm -rf "$STAGE_DIR" "$DMG_STAGE"' EXIT
 ditto "$APP_DIR" "$DMG_STAGE/AmigaEmu.app"
 ln -s /Applications "$DMG_STAGE/Applications"
+if [ -d "$ROOT_DIR/assets/adf" ]; then
+    ditto "$ROOT_DIR/assets/adf" "$DMG_STAGE/ADF"
+fi
+if [ -f "$ROOT_DIR/THIRD_PARTY_NOTICES.md" ]; then
+    cp "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$DMG_STAGE/THIRD_PARTY_NOTICES.md"
+fi
 rm -f "$DMG_PATH"
 hdiutil create -volname "Ami the Emu ${APP_VERSION}" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
 echo "==> Built DMG: $DMG_PATH"

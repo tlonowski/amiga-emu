@@ -50,6 +50,12 @@ public:
     /// Executes one instruction and returns the number of CPU clock cycles consumed.
     uint32_t step();
 
+    using TrapHandler = bool (*)(void* ctx, uint32_t pc, M68k& cpu, Bus& bus);
+    void set_trap_handler(TrapHandler fn, void* ctx) {
+        trap_handler_ = fn;
+        trap_ctx_ = ctx;
+    }
+
     /// Raises an exception for the given vector number (0..255).
     void raise_exception(uint8_t vector);
 
@@ -320,6 +326,8 @@ private:
     uint16_t prefetch_q1_ = 0;
     uint32_t prefetch_pc_ = 0;
     uint8_t prefetch_count_ = 0;
+    TrapHandler trap_handler_ = nullptr;
+    void* trap_ctx_ = nullptr;
 
     void flush_prefetch() { prefetch_count_ = 0; }
 };

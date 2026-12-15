@@ -299,10 +299,6 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
     }
 
     override func keyDown(with event: NSEvent) {
-        if event.modifierFlags.contains(.control) {
-            super.keyDown(with: event)
-            return
-        }
         if event.isARepeat { return }
 
         if joystickMode {
@@ -320,10 +316,6 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
     }
 
     override func keyUp(with event: NSEvent) {
-        if event.modifierFlags.contains(.control) {
-            super.keyUp(with: event)
-            return
-        }
         if joystickMode {
             switch event.keyCode {
             case 126: joyUp = false; pushJoystickState(); return

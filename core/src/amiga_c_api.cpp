@@ -330,8 +330,8 @@ uint32_t amiga_get_led_state(const AmigaMachine* machine) {
 
 const uint32_t* amiga_framebuffer(const AmigaMachine* machine) {
     if (!machine) return nullptr;
-    if (machine->a500.rtg().active()) {
-        return machine->a500.rtg().framebuffer();
+    if (machine->a500.rtg_active()) {
+        return machine->a500.rtg_framebuffer();
     }
     return machine->a500.custom().framebuffer();
 }
@@ -345,21 +345,21 @@ uint16_t amiga_fb_height(void) {
 }
 
 uint16_t amiga_active_fb_width(const AmigaMachine* machine) {
-    if (machine && machine->a500.rtg().active()) {
-        return machine->a500.rtg().width();
+    if (machine && machine->a500.rtg_active()) {
+        return machine->a500.rtg_width();
     }
     return amiga::CustomChips::FB_WIDTH;
 }
 
 uint16_t amiga_active_fb_height(const AmigaMachine* machine) {
-    if (machine && machine->a500.rtg().active()) {
-        return machine->a500.rtg().height();
+    if (machine && machine->a500.rtg_active()) {
+        return machine->a500.rtg_height();
     }
     return amiga::CustomChips::FB_HEIGHT;
 }
 
 int amiga_is_rtg_active(const AmigaMachine* machine) {
-    return (machine && machine->a500.rtg().active()) ? 1 : 0;
+    return (machine && machine->a500.rtg_active()) ? 1 : 0;
 }
 
 void amiga_set_rtg_enabled(AmigaMachine* machine, int enabled) {
@@ -370,6 +370,31 @@ void amiga_set_rtg_enabled(AmigaMachine* machine, int enabled) {
 
 int amiga_get_rtg_enabled(const AmigaMachine* machine) {
     return (machine && machine->a500.rtg_enabled()) ? 1 : 0;
+}
+
+void amiga_set_rtg_card_type(AmigaMachine* machine, int card_type) {
+    if (machine) {
+        const auto type = (card_type == 2) ? amiga::PicassoDevice::Model::PicassoIV
+                                           : amiga::PicassoDevice::Model::PicassoII;
+        machine->a500.set_rtg_card_type(type);
+    }
+}
+
+int amiga_get_rtg_card_type(const AmigaMachine* machine) {
+    if (!machine) return 1;
+    return (machine->a500.rtg_card_type() == amiga::PicassoDevice::Model::PicassoIV) ? 2 : 1;
+}
+
+int amiga_load_picasso_iv_rom_path(AmigaMachine* machine, const char* path) {
+    if (!machine || !path || !*path) return 0;
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) return 0;
+    const auto sz = file.tellg();
+    if (sz <= 0 || sz > 1024 * 1024) return 0;
+    std::vector<uint8_t> data(static_cast<size_t>(sz));
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char*>(data.data()), sz)) return 0;
+    return machine->a500.load_picasso_iv_rom(data.data(), data.size()) ? 1 : 0;
 }
 
 size_t amiga_read_audio(AmigaMachine* machine, float* out_stereo, size_t max_frames) {
@@ -613,4 +638,14 @@ int amiga_export_plain_kickstart(const char* src_path, const char* dst_path) {
     if (!f) return 0;
     f.write(reinterpret_cast<const char*>(rom.data()), static_cast<std::streamsize>(rom.size()));
     return static_cast<bool>(f) ? 1 : 0;
+}
+
+void amiga_set_pcmcia_nic_inserted(AmigaMachine* machine, int inserted) {
+    if (machine) {
+        machine->a500.set_pcmcia_nic_inserted(inserted != 0);
+    }
+}
+
+int amiga_get_pcmcia_nic_inserted(const AmigaMachine* machine) {
+    return (machine && machine->a500.pcmcia_nic_inserted()) ? 1 : 0;
 }

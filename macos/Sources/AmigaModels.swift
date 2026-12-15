@@ -166,6 +166,7 @@ final class AmigaProfileConfig {
     var fastRamMB: Int
     var a500Chip512KB: Bool
     var a600Chip2MB: Bool
+    var rtgCardMode: Int  // -1 = None, 1 = Picasso II, 2 = Picasso IV
 
     init(model: AmigaModelType) {
         self.model = model
@@ -179,6 +180,7 @@ final class AmigaProfileConfig {
         self.fastRamMB = (model == .a4000) ? 64 : 0
         self.a500Chip512KB = false
         self.a600Chip2MB = false
+        self.rtgCardMode = (model == .a4000) ? 1 : -1
     }
 
     @discardableResult
@@ -216,6 +218,7 @@ struct PersistedProfile: Codable {
     var fastRamMB: Int?
     var a500Chip512KB: Bool?
     var a600Chip2MB: Bool?
+    var rtgCardMode: Int?
 }
 
 struct PersistedConfig: Codable {
@@ -239,7 +242,8 @@ enum ConfigStore {
                 hardDrives: cfg.hardDrives,
                 fastRamMB: cfg.fastRamMB,
                 a500Chip512KB: cfg.a500Chip512KB,
-                a600Chip2MB: cfg.a600Chip2MB
+                a600Chip2MB: cfg.a600Chip2MB,
+                rtgCardMode: cfg.rtgCardMode
             )
         }
         let payload = PersistedConfig(activeModel: activeModel, profiles: encodedProfiles)
@@ -301,6 +305,9 @@ enum ConfigStore {
             if let chip2mb = saved.a600Chip2MB {
                 cfg.a600Chip2MB = chip2mb
             }
+            if let rtg = saved.rtgCardMode, [-1, 0, 1, 2].contains(rtg) {
+                cfg.rtgCardMode = rtg
+            }
         }
         for model in AmigaModelType.allCases {
             if let cfg = result[model], (cfg.romPath.isEmpty || !fm.fileExists(atPath: cfg.romPath)) {
@@ -326,11 +333,21 @@ enum AmigaPaths {
 
     static func ensureDirectoryStructure() {
         let fm = FileManager.default
-        let subdirs = ["Kickstart", "adf", "adf/Saves", "Saves", "Hard Drives", "WHDLoad"]
+        let subdirs = ["Kickstart", "adf", "adf/System", "adf/Saves", "Saves", "Hard Drives", "WHDLoad"]
         for sub in subdirs {
             let url = URL(fileURLWithPath: appRoot).appendingPathComponent(sub, isDirectory: true)
             if !fm.fileExists(atPath: url.path) {
                 try? fm.createDirectory(at: url, withIntermediateDirectories: true)
+            }
+        }
+        if let bundledAdfDir = Bundle.main.resourceURL?.appendingPathComponent("adf/System", isDirectory: true),
+           let items = try? fm.contentsOfDirectory(at: bundledAdfDir, includingPropertiesForKeys: nil) {
+            let destDir = URL(fileURLWithPath: appRoot).appendingPathComponent("adf/System", isDirectory: true)
+            for src in items where src.pathExtension.lowercased() == "adf" {
+                let dst = destDir.appendingPathComponent(src.lastPathComponent)
+                if !fm.fileExists(atPath: dst.path) {
+                    try? fm.copyItem(at: src, to: dst)
+                }
             }
         }
     }

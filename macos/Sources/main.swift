@@ -199,6 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var widescreenMenuItem: NSMenuItem?
     private var floppySoundEnabled = (UserDefaults.standard.object(forKey: "floppySoundEnabled") as? Bool) ?? true
     private var smartStereoEnabled = UserDefaults.standard.bool(forKey: "smartStereoEnabled")
+    private var pcmciaNetEnabled = UserDefaults.standard.bool(forKey: "pcmciaNetEnabled")
     private var savedWindowFrame: NSRect = .zero
     private var savedLeftCollapsed = false
     private var savedRightCollapsed = false
@@ -245,6 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         machine = amiga_create()
         amiga_set_floppy_sound_enabled(machine, floppySoundEnabled ? 1 : 0)
         amiga_set_smart_stereo_enabled(machine, smartStereoEnabled ? 1 : 0)
+        amiga_set_pcmcia_nic_inserted(machine, pcmciaNetEnabled ? 1 : 0)
         if let profile = profiles[activeModel] {
             applyProfileToMachine(profile)
         } else {
@@ -368,11 +370,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         ConfigStore.save(activeModel: activeModel, profiles: profiles)
     }
 
+    private static func findPicassoIVFlashRom() -> String? {
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+        let dirs = [
+            home + "/AmigaEmu/Kickstart",
+            home + "/AmigaEmu/Kickstart/_Inne",
+            home + "/AmigaEmu/ROM",
+            Bundle.main.resourcePath ?? ""
+        ]
+        let preferred = ["picasso-iv.rom", "picasso_iv_flash.rom", "villagetronic-picasso-iv-74.rom"]
+        for dir in dirs where !dir.isEmpty {
+            for name in preferred {
+                let candidate = (dir as NSString).appendingPathComponent(name)
+                if fm.fileExists(atPath: candidate) { return candidate }
+            }
+            if let entries = try? fm.contentsOfDirectory(atPath: dir) {
+                for entry in entries.sorted() {
+                    let lower = entry.lowercased()
+                    if (lower.contains("picasso") && lower.contains("iv") && lower.hasSuffix(".rom")) ||
+                       lower == "picasso_iv_flash.rom" {
+                        return (dir as NSString).appendingPathComponent(entry)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     private func applyProfileToMachine(_ profile: AmigaProfileConfig) {
         amiga_set_a500_chip_ram_512k(machine, profile.a500Chip512KB ? 1 : 0)
         amiga_set_a600_chip_ram_2mb(machine, profile.a600Chip2MB ? 1 : 0)
         amiga_set_model(machine, profile.model.modelCode)
+        if pcmciaNetEnabled && (profile.model == .a600 || profile.model == .a1200) &&
+            profile.fastRamMB != 0 && profile.fastRamMB != 4 {
+            profile.fastRamMB = 4
+            saveConfig()
+        }
         amiga_set_fast_ram_mb(machine, UInt32(profile.fastRamMB))
+        if profile.model == .a1200 || profile.model == .a4000 {
+            if profile.rtgCardMode < 0 {
+                amiga_set_rtg_enabled(machine, 0)
+            } else {
+                amiga_set_rtg_card_type(machine, Int32(profile.rtgCardMode))
+                if profile.rtgCardMode == 2, let p4Rom = Self.findPicassoIVFlashRom() {
+                    _ = amiga_load_picasso_iv_rom_path(machine, p4Rom)
+                }
+                amiga_set_rtg_enabled(machine, 1)
+            }
+        } else {
+            amiga_set_rtg_enabled(machine, 0)
+        }
         if profile.romPath.isEmpty || !FileManager.default.fileExists(atPath: profile.romPath) {
             if let autoRom = KickstartScanner.bestRomPath(for: profile.model) {
                 profile.romPath = autoRom
@@ -668,7 +716,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             fullScreen: isFull,
             slomo: metalView.slomoEnabled,
             smartStereo: smartStereoEnabled,
-            floppySound: floppySoundEnabled
+            floppySound: floppySoundEnabled,
+            pcmciaNet: pcmciaNetEnabled
         )
     }
 
@@ -894,9 +943,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         case .joystick: toggleJoystickToolbar()
         case .smartStereo: toggleSmartStereoToolbar()
         case .floppySound: toggleFloppySoundToolbar()
+        case .pcmciaNet: togglePcmciaNetToolbar()
         case .print: printAmigaOutput()
         case .fullScreen: toggleFullScreen()
         }
+    }
+
+    @objc private func togglePcmciaNetToolbar() {
+        pcmciaNetEnabled.toggle()
+        UserDefaults.standard.set(pcmciaNetEnabled, forKey: "pcmciaNetEnabled")
+        if let m = machine {
+            amiga_set_pcmcia_nic_inserted(m, pcmciaNetEnabled ? 1 : 0)
+            if pcmciaNetEnabled && (activeModel == .a600 || activeModel == .a1200),
+               let profile = profiles[activeModel],
+               profile.fastRamMB != 0 && profile.fastRamMB != 4 {
+                profile.fastRamMB = 4
+                saveConfig()
+                amiga_set_fast_ram_mb(m, 4)
+                leftVC?.updateSelected(activeModel)
+            }
+        }
+        updateWindowTitle()
     }
 
     @objc private func toggleSmartStereoToolbar() {
@@ -1212,7 +1279,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     func sidebarDidChangeFastRam(mb: Int, for profile: AmigaProfileConfig) {
-        profile.fastRamMB = mb
+        if pcmciaNetEnabled && (profile.model == .a600 || profile.model == .a1200) && mb != 0 && mb != 4 {
+            profile.fastRamMB = 4
+        } else {
+            profile.fastRamMB = mb
+        }
+        saveConfig()
+        if profile.model == activeModel {
+            applyProfileToMachine(profile)
+            updateWindowTitle()
+            window.makeFirstResponder(metalView)
+        }
+    }
+
+    func sidebarDidChangeRtgCardMode(_ mode: Int, for profile: AmigaProfileConfig) {
+        profile.rtgCardMode = mode
         saveConfig()
         if profile.model == activeModel {
             applyProfileToMachine(profile)

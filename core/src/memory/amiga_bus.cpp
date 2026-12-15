@@ -113,8 +113,8 @@ void AmigaBus::reset_peripherals() {
     if (cd_folder_) {
         cd_folder_->reset();
     }
-    if (rtg_) {
-        rtg_->reset();
+    if (picasso_) {
+        picasso_->reset();
     }
     fast_ram_base_ = 0;
     fast_ram_configured_ = false;
@@ -221,9 +221,9 @@ bool AmigaBus::is_data_cacheable(uint32_t addr) const {
     // and I/O + Autoconfig ranges ($BF0000..$EFFFFF, $FF000000..$FF00FFFF) because Agnus/Paula DMA
     // modifies Chip RAM without CPU bus snooping. Fast RAM and ROM are data-cacheable.
     if (a < 0x00200000u) return false;
-    if (a >= 0x00BF0000u && a < 0x00F00000u) return false;
+    if (a >= 0x00BF0000u && a < 0x00F80000u) return false;
     if (a >= 0xFF000000u && a < 0xFF010000u) return false;
-    if (rtg_ && rtg_->handles_read(a)) return false;
+    if (picasso_ && picasso_->handles_read(a)) return false;
     return true;
 }
 
@@ -267,6 +267,10 @@ uint8_t AmigaBus::read8(uint32_t addr) {
         return read_rom8(a - 0x00F80000u);
     }
 
+    if (a >= 0x00F00000u && a < 0x00F80000u) {
+        return (a & 1u) ? 0x75u : 0x4Eu;  // RTS stub for UAE Boot ROM / RTG trap area
+    }
+
     if (!ext_rom_.empty() && a >= 0x00E00000u && a < 0x00E80000u) {
         return ext_rom_[(a - 0x00E00000u) % ext_rom_.size()];
     }
@@ -308,13 +312,14 @@ uint8_t AmigaBus::read8(uint32_t addr) {
         return cd_folder_->read8(a);
     }
 
-    if (rtg_ && expansion_diag_supported() && rtg_->handles_autoconfig_read(a, model_ == AmigaModel::A4000)) {
-        const uint32_t base_cfg = (model_ == AmigaModel::A4000) ? 0xFF000000u : 0x00E80000u;
-        return rtg_->read_autoconfig8(a - base_cfg, model_ == AmigaModel::A4000);
+    if (picasso_ && expansion_diag_supported() && picasso_->handles_autoconfig_read(a, a >= 0xFF000000u)) {
+        const bool is_z3 = (a >= 0xFF000000u);
+        const uint32_t base_cfg = is_z3 ? 0xFF000000u : 0x00E80000u;
+        return picasso_->read_autoconfig8(a - base_cfg, is_z3);
     }
 
-    if (rtg_ && rtg_->handles_read(a)) {
-        return rtg_->read8(a);
+    if (picasso_ && picasso_->handles_read(a)) {
+        return picasso_->read8(a);
     }
 
     if (a >= 0x00DC0000u && a < 0x00DD0000u) {
@@ -349,11 +354,30 @@ uint8_t AmigaBus::read8(uint32_t addr) {
         }
         if (a >= 0xDA8000u && a < 0xDAC000u) {
             const uint8_t ide_irq = (gayle_ide_ && gayle_ide_->irq_pending()) ? 0x80u : 0x00u;
-            if (a == 0xDA8000u) return static_cast<uint8_t>((gayle_status_ & 0x03u) | ide_irq);
-            if (a == 0xDA9000u) return static_cast<uint8_t>(gayle_intreq_ | ide_irq);
+            const bool nic_in = (pcmcia_nic_ && pcmcia_nic_->inserted());
+            const uint8_t nic_irq = (nic_in && pcmcia_nic_->irq_pending()) ? 0x04u : 0x00u;
+            const uint8_t cd_chg = (pcmcia_nic_ && pcmcia_nic_->status_changed()) ? 0x40u : 0x00u;
+            if (a == 0xDA8000u) {
+                const uint8_t card_bits = nic_in
+                    ? static_cast<uint8_t>(0x70u | (pcmcia_nic_->irq_pending() ? 0x00u : 0x04u))
+                    : 0x00u;
+                return static_cast<uint8_t>((gayle_status_ & 0x03u) | card_bits | ide_irq);
+            }
+            if (a == 0xDA9000u) return static_cast<uint8_t>(gayle_intreq_ | ide_irq | nic_irq | cd_chg);
             if (a == 0xDAA000u) return gayle_intena_;
             if (a == 0xDAB000u) return gayle_cfg_;
             return 0x00;
+        }
+        if (pcmcia_nic_ && pcmcia_nic_->inserted()) {
+            if (a >= 0xA00000u && a < 0xA20000u) {
+                return pcmcia_nic_->read_attr8(a - 0xA00000u);
+            }
+            if (a >= 0xA20000u && a < 0xA40000u) {
+                return pcmcia_nic_->read_io8(a - 0xA20000u);
+            }
+            if (a >= 0x600000u && a < 0xA00000u) {
+                return pcmcia_nic_->read_io8(a - 0x600000u);
+            }
         }
         if (a >= 0xDA2000u && a < 0xDA4000u) {
             if (gayle_ide_ && gayle_ide_->attached()) {
@@ -383,8 +407,18 @@ uint16_t AmigaBus::read16(uint32_t addr) {
             return gayle_ide_->read16(a);
         }
     }
-    if (rtg_ && rtg_->handles_read(a)) {
-        return rtg_->read16(a);
+    if ((model_ == AmigaModel::A1200 || model_ == AmigaModel::A600) &&
+        pcmcia_nic_ && pcmcia_nic_->inserted() &&
+        !(fast_ram_mapped() && a >= fast_ram_base_ && a < fast_ram_base_ + fast_ram_.size())) {
+        if (a >= 0xA20000u && a < 0xA40000u) {
+            return pcmcia_nic_->read_io16(a - 0xA20000u);
+        }
+        if (a >= 0x600000u && a < 0xA00000u) {
+            return pcmcia_nic_->read_io16(a - 0x600000u);
+        }
+    }
+    if (picasso_ && picasso_->handles_read(a)) {
+        return picasso_->read16(a);
     }
     const bool prev = suppress_wait_;
     suppress_wait_ = true;
@@ -397,8 +431,8 @@ uint16_t AmigaBus::read16(uint32_t addr) {
 uint32_t AmigaBus::read32(uint32_t addr) {
     const uint32_t a = (model_ == AmigaModel::A4000) ? addr : (addr & 0x00FFFFFFu);
     account_chip_wait(a, true);
-    if (rtg_ && rtg_->handles_read(a)) {
-        return rtg_->read32(a);
+    if (picasso_ && picasso_->handles_read(a)) {
+        return picasso_->read32(a);
     }
     const bool prev = suppress_wait_;
     suppress_wait_ = true;
@@ -491,14 +525,15 @@ void AmigaBus::write8(uint32_t addr, uint8_t val) {
         return;
     }
 
-    if (rtg_ && expansion_diag_supported() && rtg_->handles_autoconfig_write(a, model_ == AmigaModel::A4000)) {
-        const uint32_t base_cfg = (model_ == AmigaModel::A4000) ? 0xFF000000u : 0x00E80000u;
-        rtg_->write_autoconfig8(a - base_cfg, val, model_ == AmigaModel::A4000);
+    if (picasso_ && expansion_diag_supported() && picasso_->handles_autoconfig_write(a, a >= 0xFF000000u)) {
+        const bool is_z3 = (a >= 0xFF000000u);
+        const uint32_t base_cfg = is_z3 ? 0xFF000000u : 0x00E80000u;
+        picasso_->write_autoconfig8(a - base_cfg, val, is_z3);
         return;
     }
 
-    if (rtg_ && rtg_->handles_write(a)) {
-        rtg_->write8(a, val, *this);
+    if (picasso_ && picasso_->handles_write(a)) {
+        picasso_->write8(a, val, *this);
         return;
     }
 
@@ -530,13 +565,25 @@ void AmigaBus::write8(uint32_t addr, uint8_t val) {
         if (a >= 0xDE1000u && a < 0xDE2000u) {
             gayle_id_shift_ = 0;
         } else if (a == 0xDA9000u) {
-            gayle_intreq_ = val;
+            // Gayle INTREQ is write-0-to-clear (hardware sets bits; CPU clears bits by writing 0).
+            gayle_intreq_ &= val;
+            if (pcmcia_nic_ && (val & 0x40u) == 0u) {
+                pcmcia_nic_->clear_status_changed();
+            }
         } else if (a == 0xDAA000u) {
             gayle_intena_ = val;
         } else if (a == 0xDAB000u) {
             gayle_cfg_ = val;
         } else if (a >= 0xDA2000u && a < 0xDA4000u && gayle_ide_ && gayle_ide_->attached()) {
             gayle_ide_->write8(a, val);
+        } else if (pcmcia_nic_ && pcmcia_nic_->inserted()) {
+            if (a >= 0xA00000u && a < 0xA20000u) {
+                pcmcia_nic_->write_attr8(a - 0xA00000u, val);
+            } else if (a >= 0xA20000u && a < 0xA40000u) {
+                pcmcia_nic_->write_io8(a - 0xA20000u, val);
+            } else if (a >= 0x600000u && a < 0xA00000u) {
+                pcmcia_nic_->write_io8(a - 0x600000u, val);
+            }
         }
     }
 }
@@ -561,19 +608,31 @@ void AmigaBus::write16(uint32_t addr, uint16_t val) {
             return;
         }
     }
+    if ((model_ == AmigaModel::A1200 || model_ == AmigaModel::A600) &&
+        pcmcia_nic_ && pcmcia_nic_->inserted() &&
+        !(fast_ram_mapped() && a >= fast_ram_base_ && a < fast_ram_base_ + fast_ram_.size())) {
+        if (a >= 0xA20000u && a < 0xA40000u) {
+            pcmcia_nic_->write_io16(a - 0xA20000u, val);
+            return;
+        }
+        if (a >= 0x600000u && a < 0xA00000u) {
+            pcmcia_nic_->write_io16(a - 0x600000u, val);
+            return;
+        }
+    }
     if (fast_ram_autoconfig_active() && is_zorro3_fast_ram() && a == 0xFF000044u) {
         fast_ram_base_ = static_cast<uint32_t>(val) << 16;
         fast_ram_configured_ = true;
         return;
     }
-    if (rtg_ && expansion_diag_supported() && rtg_->handles_autoconfig_write(a, model_ == AmigaModel::A4000) &&
+    if (picasso_ && expansion_diag_supported() && picasso_->handles_autoconfig_write(a, model_ == AmigaModel::A4000) &&
         model_ == AmigaModel::A4000 && a == 0xFF000044u) {
-        rtg_->write_autoconfig8(0x44u, static_cast<uint8_t>(val >> 8), true);
-        rtg_->write_autoconfig8(0x45u, static_cast<uint8_t>(val & 0xFFu), true);
+        picasso_->write_autoconfig8(0x44u, static_cast<uint8_t>(val >> 8), true);
+        picasso_->write_autoconfig8(0x45u, static_cast<uint8_t>(val & 0xFFu), true);
         return;
     }
-    if (rtg_ && rtg_->handles_write(a)) {
-        rtg_->write16(a, val, *this);
+    if (picasso_ && picasso_->handles_write(a)) {
+        picasso_->write16(a, val, *this);
         return;
     }
     const bool prev = suppress_wait_;
@@ -606,8 +665,8 @@ void AmigaBus::write32(uint32_t addr, uint32_t val) {
         return;
     }
 
-    if (rtg_ && rtg_->handles_write(a)) {
-        rtg_->write32(a, val, *this);
+    if (picasso_ && picasso_->handles_write(a)) {
+        picasso_->write32(a, val, *this);
         return;
     }
     const bool prev = suppress_wait_;
@@ -750,6 +809,16 @@ void AmigaBus::write_rtc8(uint32_t addr, uint8_t val) {
             rtc_24h_ = (nib & 0x04u) != 0u;
         }
     }
+}
+
+bool AmigaBus::gayle_irq_active() const {
+    if (model_ != AmigaModel::A1200 && model_ != AmigaModel::A600) return false;
+    if ((gayle_intreq_ & gayle_intena_ & 0x7Cu) != 0u) return true;
+    if (pcmcia_nic_) {
+        if ((gayle_intena_ & 0x04u) != 0u && pcmcia_nic_->irq_pending()) return true;
+        if ((gayle_intena_ & 0x40u) != 0u && pcmcia_nic_->status_changed()) return true;
+    }
+    return false;
 }
 
 }  // namespace amiga

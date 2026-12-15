@@ -10,8 +10,9 @@ CORE_SRCS := \
 	core/src/chipset/floppy_formats.cpp \
 	core/src/chipset/gayle_ide.cpp \
 	core/src/chipset/hard_drive.cpp \
+	core/src/chipset/pcmcia_ne2000.cpp \
 	core/src/chipset/shared_folder.cpp \
-	core/src/chipset/rtg.cpp \
+	core/src/chipset/picasso.cpp \
 	core/src/memory/amiga_bus.cpp \
 	core/src/memory/rom_loader.cpp \
 	core/src/machine.cpp \

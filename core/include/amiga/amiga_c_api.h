@@ -53,6 +53,9 @@ uint16_t amiga_active_fb_height(const AmigaMachine* machine);
 int amiga_is_rtg_active(const AmigaMachine* machine);
 void amiga_set_rtg_enabled(AmigaMachine* machine, int enabled);
 int amiga_get_rtg_enabled(const AmigaMachine* machine);
+void amiga_set_rtg_card_type(AmigaMachine* machine, int card_type);
+int amiga_get_rtg_card_type(const AmigaMachine* machine);
+int amiga_load_picasso_iv_rom_path(AmigaMachine* machine, const char* path);
 size_t amiga_read_audio(AmigaMachine* machine, float* out_stereo, size_t max_frames);
 void amiga_key_event(AmigaMachine* machine, uint8_t rawkey, int pressed);
 void amiga_type_text(AmigaMachine* machine, const char* utf8_text);
@@ -101,6 +104,8 @@ typedef struct AmigaKickstartInfo {
 
 int amiga_identify_kickstart_path(const char* path, AmigaKickstartInfo* out_info);
 int amiga_export_plain_kickstart(const char* src_path, const char* dst_path);
+void amiga_set_pcmcia_nic_inserted(AmigaMachine* machine, int inserted);
+int amiga_get_pcmcia_nic_inserted(const AmigaMachine* machine);
 
 #ifdef __cplusplus
 }
