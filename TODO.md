@@ -73,3 +73,9 @@
 
 ## Interfejs użytkownika (macOS)
 - [x] **Wyraźne podświetlenie ikon narzędzi w lewym panelu w momencie działania funkcji:** mocny kontrast, kolor i podświetlenie aktywnych przycisków (`Warp 12x`, `Joystick`, `Pełen ekran`, `Drukuj`, `Reset`) względem stanu spoczynku.
+
+## Opcjonalnie: pełna kolekcja historycznych modeli Commodore Amiga
+- [ ] **Amiga 1000 (1985):** 8 KB Boot ROM (ekran wczytania Kickstartu z dyskietki) + 256 KB pamięci **WOM** (*Write-Once Memory* pod `$F80000` z blokadą zapisu po załadowaniu) + 256/512 KB Chip RAM.
+- [ ] **Amiga 2000 (1987) / A500+ (1991):** profil dużej obudowy Zorro II (`68000` + `OCS`/`ECS`, RTC `$DC0000`, wielokartowe sloty Zorro II) oraz wariant `A500+` (`ECS` + 1 MB Chip RAM + KS 2.04).
+- [ ] **Commodore CDTV (1991):** baza A500 (`68000` + `OCS`) + kontroler CD **DMAC / Matsushita** + układ **6525 Triport** (pilot IR i panel przedni) + `CDTV Extended ROM`.
+- [ ] **Amiga 3000 (1990):** `68030` + `68882` + chipset **ECS** (`Super Agnus` / `Super Denise`) + pamięć `Ramsey` / `Super Buster` + wbudowany kontroler **SCSI (`WD33C93` + `SuperDMAC`)** pod `$DD0000`.
