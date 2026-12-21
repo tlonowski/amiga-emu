@@ -26,7 +26,7 @@ void AmigaBus::set_model(AmigaModel model) {
                                : ((model == AmigaModel::A500 && a500_chip_512k_)
                                       ? (512u * 1024u)
                                       : CHIP_RAM_SIZE);
-    const size_t slow_sz = (model == AmigaModel::A500) ? SLOW_RAM_SIZE : 0u;
+    const size_t slow_sz = (model == AmigaModel::A500 && a500_slow_ram_enabled_) ? SLOW_RAM_SIZE : 0u;
     const size_t mb_fast_sz = (model == AmigaModel::A4000) ? (16u * 1024u * 1024u) : 0u;
     chip_ram_.assign(chip_sz, 0);
     slow_ram_.assign(slow_sz, 0);
@@ -58,6 +58,13 @@ void AmigaBus::set_a500_chip_ram_512k(bool enabled) {
         const size_t chip_sz = enabled ? (512u * 1024u) : CHIP_RAM_SIZE;
         chip_ram_.assign(chip_sz, 0);
         custom_.set_chip_ram(chip_ram_.data(), chip_ram_.size());
+    }
+}
+
+void AmigaBus::set_a500_slow_ram_enabled(bool enabled) {
+    a500_slow_ram_enabled_ = enabled;
+    if (model_ == AmigaModel::A500) {
+        slow_ram_.assign(enabled ? SLOW_RAM_SIZE : 0u, 0);
     }
 }
 

@@ -31,6 +31,8 @@ public:
     AmigaModel model() const { return model_; }
     void set_a500_chip_ram_512k(bool enabled) { bus_.set_a500_chip_ram_512k(enabled); }
     bool a500_chip_ram_512k() const { return bus_.a500_chip_ram_512k(); }
+    void set_a500_slow_ram_enabled(bool enabled) { bus_.set_a500_slow_ram_enabled(enabled); }
+    bool a500_slow_ram_enabled() const { return bus_.a500_slow_ram_enabled(); }
     void set_a600_chip_ram_2mb(bool enabled) { bus_.set_a600_chip_ram_2mb(enabled); }
     bool a600_chip_ram_2mb() const { return bus_.a600_chip_ram_2mb(); }
     void set_fast_ram_mb(uint32_t mb) { bus_.set_fast_ram_mb(mb); }

@@ -453,6 +453,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func applyProfileToMachine(_ profile: AmigaProfileConfig) {
         amiga_set_a500_chip_ram_512k(machine, profile.a500Chip512KB ? 1 : 0)
+        amiga_set_a500_slow_ram_enabled(machine, profile.a500SlowRamEnabled ? 1 : 0)
         amiga_set_a600_chip_ram_2mb(machine, profile.a600Chip2MB ? 1 : 0)
         amiga_set_model(machine, profile.model.modelCode)
         amiga_set_toccata_enabled(machine, profile.model == .a4000 ? 1 : 0)
@@ -1125,6 +1126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         if let profile = profiles[activeModel] {
             profile.a500Chip512KB = (amiga_get_a500_chip_ram_512k(machine) != 0)
+            profile.a500SlowRamEnabled = (amiga_get_a500_slow_ram_enabled(machine) != 0)
             profile.a600Chip2MB = (amiga_get_a600_chip_ram_2mb(machine) != 0)
             profile.fastRamMB = Int(amiga_get_fast_ram_mb(machine))
 
@@ -1356,8 +1358,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         saveConfig()
     }
 
-    func sidebarDidChangeA500ChipRam(use512KB: Bool, for profile: AmigaProfileConfig) {
+    func sidebarDidChangeA500ChipRam(use512KB: Bool, slowRamEnabled: Bool, for profile: AmigaProfileConfig) {
         profile.a500Chip512KB = use512KB
+        profile.a500SlowRamEnabled = slowRamEnabled
         leftVC.reloadUI()
         saveConfig()
         if profile.model == activeModel {

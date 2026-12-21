@@ -21,7 +21,7 @@ protocol LeftSidebarDelegate: AnyObject {
     func sidebarDidRequestAddHardDrive(for profile: AmigaProfileConfig)
     func sidebarDidRequestCreateBlankHardDrive(for profile: AmigaProfileConfig)
     func sidebarDidRemoveHardDrive(unit: Int, for profile: AmigaProfileConfig)
-    func sidebarDidChangeA500ChipRam(use512KB: Bool, for profile: AmigaProfileConfig)
+    func sidebarDidChangeA500ChipRam(use512KB: Bool, slowRamEnabled: Bool, for profile: AmigaProfileConfig)
     func sidebarDidChangeA600ChipRam(use2MB: Bool, for profile: AmigaProfileConfig)
     func sidebarDidChangeFastRam(mb: Int, for profile: AmigaProfileConfig)
     func sidebarDidChangeRtgCardMode(_ mode: Int, for profile: AmigaProfileConfig)
@@ -888,15 +888,19 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
 
         // 4. Chip RAM (A500 rev 5 / 6a switch or A600 / A601 1 MB / 2 MB switch)
         if selectedModel == .a500 {
-            hardwareStack.addArrangedSubview(makeSubTitle("Chip RAM (A500 rev 5 / 6a)"))
+            hardwareStack.addArrangedSubview(makeSubTitle("Chip / Slow RAM (A500)"))
             let chipSeg = NSSegmentedControl(
-                labels: ["512 KB + 512 KB Slow", "1 MB + 512 KB Slow"],
+                labels: ["512 KB", "1 MB", "512+512", "1M+512"],
                 trackingMode: .selectOne,
                 target: self,
                 action: #selector(onA500ChipRamChanged(_:))
             )
             chipSeg.controlSize = .small
-            chipSeg.selectedSegment = profile.a500Chip512KB ? 0 : 1
+            if !profile.a500SlowRamEnabled {
+                chipSeg.selectedSegment = profile.a500Chip512KB ? 0 : 1
+            } else {
+                chipSeg.selectedSegment = profile.a500Chip512KB ? 2 : 3
+            }
             hardwareStack.addArrangedSubview(chipSeg)
         } else if selectedModel == .a600 {
             hardwareStack.addArrangedSubview(makeSubTitle("Chip RAM (A600 / A601)"))
@@ -1155,7 +1159,16 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
 
     @objc private func onA500ChipRamChanged(_ sender: NSSegmentedControl) {
         guard let p = profiles[.a500] else { return }
-        delegate?.sidebarDidChangeA500ChipRam(use512KB: sender.selectedSegment == 0, for: p)
+        switch sender.selectedSegment {
+        case 0:
+            delegate?.sidebarDidChangeA500ChipRam(use512KB: true, slowRamEnabled: false, for: p)
+        case 1:
+            delegate?.sidebarDidChangeA500ChipRam(use512KB: false, slowRamEnabled: false, for: p)
+        case 2:
+            delegate?.sidebarDidChangeA500ChipRam(use512KB: true, slowRamEnabled: true, for: p)
+        default:
+            delegate?.sidebarDidChangeA500ChipRam(use512KB: false, slowRamEnabled: true, for: p)
+        }
     }
 
     @objc private func onA600ChipRamChanged(_ sender: NSSegmentedControl) {
@@ -1202,8 +1215,16 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
         title.translatesAutoresizingMaskIntoConstraints = false
 
         let subtitleText: String
-        if model == .a500, let p = profiles[.a500], p.a500Chip512KB {
-            subtitleText = "OCS • 68000 • 512 KB Chip + 512 KB Slow"
+        if model == .a500, let p = profiles[.a500] {
+            if !p.a500SlowRamEnabled {
+                subtitleText = p.a500Chip512KB
+                    ? "OCS • 68000 • 512 KB Chip"
+                    : "OCS • 68000 • 1 MB Chip"
+            } else if p.a500Chip512KB {
+                subtitleText = "OCS • 68000 • 512 KB Chip + 512 KB Slow"
+            } else {
+                subtitleText = model.subtitle
+            }
         } else if model == .a600, let p = profiles[.a600], p.a600Chip2MB {
             subtitleText = "ECS • 68000 • 2 MB Chip (A601)"
         } else {

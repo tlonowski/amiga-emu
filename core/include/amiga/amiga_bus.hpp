@@ -38,6 +38,8 @@ public:
     AmigaModel model() const { return model_; }
     void set_a500_chip_ram_512k(bool enabled);
     bool a500_chip_ram_512k() const { return a500_chip_512k_; }
+    void set_a500_slow_ram_enabled(bool enabled);
+    bool a500_slow_ram_enabled() const { return a500_slow_ram_enabled_; }
     void set_a600_chip_ram_2mb(bool enabled);
     bool a600_chip_ram_2mb() const { return a600_chip_2mb_; }
     size_t chip_ram_size() const { return chip_ram_.size(); }
@@ -221,6 +223,7 @@ private:
     bool fast_ram_configured_ = false;
     bool fast_ram_shut_up_ = false;
     bool a500_chip_512k_ = false;
+    bool a500_slow_ram_enabled_ = true;
     bool a600_chip_2mb_ = false;
     bool cd32_ovl_ = true;
     AmigaModel model_ = AmigaModel::A500;

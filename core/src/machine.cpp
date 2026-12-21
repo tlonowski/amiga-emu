@@ -858,6 +858,7 @@ bool Amiga500::load_arf_file(const std::string& path) {
     // Restore RAM buffers and re-bind CustomChips Chip RAM pointer
     bus_.chip_ram_vec_mut() = std::move(chip_buf);
     bus_.slow_ram_vec_mut() = std::move(slow_buf);
+    bus_.set_a500_slow_ram_enabled(!bus_.slow_ram_vec().empty());
     bus_.mb_fast_ram_vec_mut() = std::move(mb_fast_buf);
     bus_.fast_ram_vec_mut() = std::move(fast_buf);
     custom_.set_chip_ram(bus_.chip_ram_vec_mut().data(), bus_.chip_ram_vec_mut().size());

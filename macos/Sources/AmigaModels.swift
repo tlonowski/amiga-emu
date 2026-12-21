@@ -169,6 +169,7 @@ final class AmigaProfileConfig {
     var hardDrives: [HardDriveSlot]
     var fastRamMB: Int
     var a500Chip512KB: Bool
+    var a500SlowRamEnabled: Bool
     var a600Chip2MB: Bool
     var rtgCardMode: Int  // -1 = None, 1 = Picasso II, 2 = Picasso IV
 
@@ -183,6 +184,7 @@ final class AmigaProfileConfig {
         self.hardDrives = []
         self.fastRamMB = (model == .a4000) ? 64 : 0
         self.a500Chip512KB = false
+        self.a500SlowRamEnabled = true
         self.a600Chip2MB = false
         self.rtgCardMode = (model == .a4000) ? 1 : -1
     }
@@ -221,6 +223,7 @@ struct PersistedProfile: Codable {
     var hardDrives: [HardDriveSlot]
     var fastRamMB: Int?
     var a500Chip512KB: Bool?
+    var a500SlowRamEnabled: Bool?
     var a600Chip2MB: Bool?
     var rtgCardMode: Int?
 }
@@ -246,6 +249,7 @@ enum ConfigStore {
                 hardDrives: cfg.hardDrives,
                 fastRamMB: cfg.fastRamMB,
                 a500Chip512KB: cfg.a500Chip512KB,
+                a500SlowRamEnabled: cfg.a500SlowRamEnabled,
                 a600Chip2MB: cfg.a600Chip2MB,
                 rtgCardMode: cfg.rtgCardMode
             )
@@ -306,6 +310,9 @@ enum ConfigStore {
             }
             if let chip512 = saved.a500Chip512KB {
                 cfg.a500Chip512KB = chip512
+            }
+            if let slowRam = saved.a500SlowRamEnabled {
+                cfg.a500SlowRamEnabled = slowRam
             }
             if let chip2mb = saved.a600Chip2MB {
                 cfg.a600Chip2MB = chip2mb

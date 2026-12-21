@@ -38,6 +38,11 @@ void amiga_set_a500_chip_ram_512k(AmigaMachine* machine, int enabled) {
     machine->a500.set_a500_chip_ram_512k(enabled != 0);
 }
 
+void amiga_set_a500_slow_ram_enabled(AmigaMachine* machine, int enabled) {
+    if (!machine) return;
+    machine->a500.set_a500_slow_ram_enabled(enabled != 0);
+}
+
 void amiga_set_a600_chip_ram_2mb(AmigaMachine* machine, int enabled) {
     if (!machine) return;
     machine->a500.set_a600_chip_ram_2mb(enabled != 0);
@@ -518,6 +523,10 @@ int amiga_get_model(const AmigaMachine* machine) {
 
 int amiga_get_a500_chip_ram_512k(const AmigaMachine* machine) {
     return (machine && machine->a500.a500_chip_ram_512k()) ? 1 : 0;
+}
+
+int amiga_get_a500_slow_ram_enabled(const AmigaMachine* machine) {
+    return (machine && machine->a500.a500_slow_ram_enabled()) ? 1 : 0;
 }
 
 int amiga_get_a600_chip_ram_2mb(const AmigaMachine* machine) {
