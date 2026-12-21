@@ -1,4 +1,5 @@
 #include "amiga/machine.hpp"
+#include "amiga/amiga_format.hpp"
 #include "amiga/rom_loader.hpp"
 #include "amiga/floppy_formats.hpp"
 #include "amiga/shared_folder.hpp"
@@ -2989,6 +2990,49 @@ void test_cd32_fmv_mpeg_decoder_and_autoconfig() {
     }
 }
 
+void test_sd_amiga_format_and_rdb_hd() {
+    std::printf("Running test_sd_amiga_format_and_rdb_hd...\n");
+    const std::string floppy_path = "/tmp/amiga_emu_sd_floppy.adf";
+    const std::string hd_path = "/tmp/amiga_emu_sd_hd.hdf";
+
+    // 1. Format 880 KB OFS floppy
+    EXPECT_EQ(amiga::format_amiga_media(floppy_path, amiga::AmigaFormatMode::FloppyOFS, "TestSD"), true);
+    {
+        amiga::Amiga500 m;
+        EXPECT_EQ(m.insert_adf(0, floppy_path), true);
+        EXPECT_EQ(m.floppy(0).has_disk(), true);
+        std::ifstream f(floppy_path, std::ios::binary);
+        uint8_t hdr[4]{};
+        f.read(reinterpret_cast<char*>(hdr), 4);
+        EXPECT_EQ(hdr[0], 'D');
+        EXPECT_EQ(hdr[1], 'O');
+        EXPECT_EQ(hdr[2], 'S');
+        EXPECT_EQ(hdr[3], 0);
+        f.seekg(880 * 512 + 432);
+        uint8_t nlen = 0;
+        f.read(reinterpret_cast<char*>(&nlen), 1);
+        EXPECT_EQ(nlen, 6u);
+    }
+
+    // 2. Format 4 MB RDB + FFS bootable HD
+    {
+        std::ofstream z(hd_path, std::ios::binary | std::ios::trunc);
+        std::vector<uint8_t> buf(4u * 1024u * 1024u, 0);
+        z.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    }
+    EXPECT_EQ(amiga::format_amiga_media(hd_path, amiga::AmigaFormatMode::HardDriveRdbFFS, "AmigaSD"), true);
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A1200);
+        const size_t idx = m.add_hdf(hd_path);
+        EXPECT_EQ(idx, size_t{0});
+        EXPECT_EQ(m.hd().unit_count(), size_t{1});
+    }
+
+    std::remove(floppy_path.c_str());
+    std::remove(hd_path.c_str());
+}
+
 int main() {
     test_ovl_boot_and_cia_irq();
     test_zorro2_fast_ram_autoconfig();
@@ -3028,6 +3072,7 @@ int main() {
     test_joystick_and_cd32_controller_regression();
     test_cd32_akiko_subcode_q_and_arf();
     test_cd32_fmv_mpeg_decoder_and_autoconfig();
+    test_sd_amiga_format_and_rdb_hd();
 
     if (g_failures == 0) {
         std::printf("All Amiga boot tests passed.\n");

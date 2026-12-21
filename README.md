@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/tlonowski/amiga-emu/actions/workflows/ci.yml/badge.svg)](https://github.com/tlonowski/amiga-emu/actions/workflows/ci.yml)
 
-**Version:** `1.5.1`
+**Version:** `1.5.2`
 
 Native Amiga emulator for **macOS** (Apple Silicon & Intel) and **iOS** (via the companion `amiga-emu-ios` frontend) written in **C++20** (`AmigaCore`) and **Swift / AppKit / Metal** (`AmigaEmuApp`), licensed under the **GNU General Public License v3.0 (GPL-3.0)**.
 
@@ -58,6 +58,7 @@ Native Amiga emulator for **macOS** (Apple Silicon & Intel) and **iOS** (via the
     - **PCMCIA NE2000** for A600/A1200 (helper floppy `PCMCIA_Net.adf` with `cnet.device` + AmiTCP)
     - **Commodore A2065 Zorro II Ethernet** for A4000 (helper floppy `A2065_Net.adf` with `a2065.device` + AmiTCP)
   - **CD-ROM & Optical Media**: ATAPI/MMC-2 CD-ROM (`.iso`, `.cue`+`.bin` with CDDA) and direct physical USB CD/DVD drive pass-through (`/dev/rdisk*`)
+  - **SD Cards (macOS)**: External physical SD card detection, Amiga formatting (`RDB + FFS` bootable HD or `880 KB OFS/FFS` floppy), and direct booting (`/dev/rdisk*`)
   - **WHDLoad & Shared Folders**: Direct `.lha` WHDLoad game booting and live macOS folder mounting (`MAC0:`, `WHD0:`, `CD0:`)
   - **MIDI (`CoreMIDI`)**: Amiga serial UART (`31,250 bps`) bridged to macOS CoreMIDI virtual ports
   - **Amiga-to-macOS Printing (`Ctrl+P`)**: Captures `PRT:` / `PAR:` / `SER:` with ANSI & Epson `ESC/P` formatting to the native macOS Print dialog / PDF / AirPrint

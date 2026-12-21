@@ -10,6 +10,7 @@ CORE_SRCS := \
 	core/src/chipset/floppy_formats.cpp \
 	core/src/chipset/atapi_cdrom.cpp \
 	core/src/chipset/akiko.cpp \
+	core/src/chipset/amiga_format.cpp \
 	core/src/chipset/cd32_fmv.cpp \
 	core/src/chipset/gayle_ide.cpp \
 	core/src/chipset/hard_drive.cpp \

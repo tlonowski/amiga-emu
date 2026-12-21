@@ -4,7 +4,24 @@
 #include <algorithm>
 #include <cstring>
 
+#include <fcntl.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#include <sys/disk.h>
+#include <sys/ioctl.h>
+#endif
+#endif
+
 namespace amiga {
+
+HardDriveController::Unit::~Unit() {
+    if (raw_fd >= 0) {
+        ::close(raw_fd);
+        raw_fd = -1;
+    }
+}
 
 namespace {
 
@@ -117,6 +134,29 @@ void HardDriveController::clear_units() {
 
 bool HardDriveController::read_virtual(Unit& u, uint64_t off, uint8_t* dst, uint32_t len) {
     if (off + len > u.size_bytes) return false;
+    if (u.raw_fd >= 0) {
+        const uint32_t blk = std::max<uint32_t>(512u, u.raw_block_size);
+        if ((off % blk) == 0 && (len % blk) == 0) {
+            size_t done = 0;
+            while (done < len) {
+                const ssize_t r = ::pread(u.raw_fd, dst + done, len - done, static_cast<off_t>(off + done));
+                if (r <= 0) return false;
+                done += static_cast<size_t>(r);
+            }
+            return true;
+        }
+        const uint64_t aligned_off = (off / blk) * blk;
+        const uint64_t end_off = ((off + len + blk - 1ull) / blk) * blk;
+        std::vector<uint8_t> tmp(static_cast<size_t>(end_off - aligned_off));
+        size_t done = 0;
+        while (done < tmp.size()) {
+            const ssize_t r = ::pread(u.raw_fd, tmp.data() + done, tmp.size() - done, static_cast<off_t>(aligned_off + done));
+            if (r <= 0) return false;
+            done += static_cast<size_t>(r);
+        }
+        std::memcpy(dst, tmp.data() + (off - aligned_off), len);
+        return true;
+    }
     if (!u.is_vhd) {
         u.file.clear();
         u.file.seekg(static_cast<std::streamoff>(off), std::ios::beg);
@@ -151,6 +191,35 @@ bool HardDriveController::read_virtual(Unit& u, uint64_t off, uint8_t* dst, uint
 
 bool HardDriveController::write_virtual(Unit& u, uint64_t off, const uint8_t* src, uint32_t len) {
     if (off + len > u.size_bytes) return false;
+    if (u.raw_fd >= 0) {
+        const uint32_t blk = std::max<uint32_t>(512u, u.raw_block_size);
+        if ((off % blk) == 0 && (len % blk) == 0) {
+            size_t done = 0;
+            while (done < len) {
+                const ssize_t w = ::pwrite(u.raw_fd, src + done, len - done, static_cast<off_t>(off + done));
+                if (w <= 0) return false;
+                done += static_cast<size_t>(w);
+            }
+            return true;
+        }
+        const uint64_t aligned_off = (off / blk) * blk;
+        const uint64_t end_off = ((off + len + blk - 1ull) / blk) * blk;
+        std::vector<uint8_t> tmp(static_cast<size_t>(end_off - aligned_off));
+        size_t rdone = 0;
+        while (rdone < tmp.size()) {
+            const ssize_t r = ::pread(u.raw_fd, tmp.data() + rdone, tmp.size() - rdone, static_cast<off_t>(aligned_off + rdone));
+            if (r <= 0) return false;
+            rdone += static_cast<size_t>(r);
+        }
+        std::memcpy(tmp.data() + (off - aligned_off), src, len);
+        size_t wdone = 0;
+        while (wdone < tmp.size()) {
+            const ssize_t w = ::pwrite(u.raw_fd, tmp.data() + wdone, tmp.size() - wdone, static_cast<off_t>(aligned_off + wdone));
+            if (w <= 0) return false;
+            wdone += static_cast<size_t>(w);
+        }
+        return true;
+    }
     if (!u.is_vhd) {
         u.file.clear();
         u.file.seekp(static_cast<std::streamoff>(off), std::ios::beg);
@@ -216,22 +285,47 @@ bool HardDriveController::write_virtual(Unit& u, uint64_t off, const uint8_t* sr
 size_t HardDriveController::add_hdf(const std::string& path) {
     auto u = std::make_unique<Unit>();
     u->path = path;
-    u->file.open(path, std::ios::in | std::ios::out | std::ios::binary);
-    if (!u->file.is_open()) {
-        u->file.open(path, std::ios::in | std::ios::binary);
-    }
-    if (!u->file.is_open()) {
-        return static_cast<size_t>(-1);
-    }
-    u->file.seekg(0, std::ios::end);
-    const uint64_t raw_size = static_cast<uint64_t>(u->file.tellg());
-    if (raw_size < 512u * 32u) {
-        return static_cast<size_t>(-1);
-    }
-
+    uint64_t raw_size = 0;
     uint8_t hdr[512]{};
-    u->file.seekg(0, std::ios::beg);
-    u->file.read(reinterpret_cast<char*>(hdr), 512);
+
+    if (path.rfind("/dev/", 0) == 0) {
+        int fd = ::open(path.c_str(), O_RDWR);
+        if (fd < 0) fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) return static_cast<size_t>(-1);
+        uint32_t blk_sz = 512;
+        uint64_t blk_cnt = 0;
+#if defined(__APPLE__) && TARGET_OS_OSX
+        if (::ioctl(fd, DKIOCGETBLOCKSIZE, &blk_sz) < 0 || blk_sz == 0) blk_sz = 512;
+        if (::ioctl(fd, DKIOCGETBLOCKCOUNT, &blk_cnt) < 0 || blk_cnt == 0) {
+            ::close(fd);
+            return static_cast<size_t>(-1);
+        }
+#else
+        ::close(fd);
+        return static_cast<size_t>(-1);
+#endif
+        u->raw_fd = fd;
+        u->raw_block_size = blk_sz;
+        raw_size = blk_cnt * static_cast<uint64_t>(blk_sz);
+        if (raw_size < 512u * 32u || ::pread(fd, hdr, 512, 0) != 512) {
+            return static_cast<size_t>(-1);
+        }
+    } else {
+        u->file.open(path, std::ios::in | std::ios::out | std::ios::binary);
+        if (!u->file.is_open()) {
+            u->file.open(path, std::ios::in | std::ios::binary);
+        }
+        if (!u->file.is_open()) {
+            return static_cast<size_t>(-1);
+        }
+        u->file.seekg(0, std::ios::end);
+        raw_size = static_cast<uint64_t>(u->file.tellg());
+        if (raw_size < 512u * 32u) {
+            return static_cast<size_t>(-1);
+        }
+        u->file.seekg(0, std::ios::beg);
+        u->file.read(reinterpret_cast<char*>(hdr), 512);
+    }
 
     if (std::memcmp(hdr, "conectix", 8) == 0 && be32(hdr + 60) == 3u) {
         u->is_vhd = true;

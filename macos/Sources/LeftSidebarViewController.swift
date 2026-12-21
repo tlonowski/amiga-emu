@@ -20,6 +20,7 @@ protocol LeftSidebarDelegate: AnyObject {
     func sidebarDidRemoveFloppy(unit: Int, for profile: AmigaProfileConfig)
     func sidebarDidRequestAddHardDrive(for profile: AmigaProfileConfig)
     func sidebarDidRequestCreateBlankHardDrive(for profile: AmigaProfileConfig)
+    func sidebarDidRequestSdCardManager(for profile: AmigaProfileConfig)
     func sidebarDidRemoveHardDrive(unit: Int, for profile: AmigaProfileConfig)
     func sidebarDidChangeA500ChipRam(use512KB: Bool, slowRamEnabled: Bool, for profile: AmigaProfileConfig)
     func sidebarDidChangeA600ChipRam(use2MB: Bool, for profile: AmigaProfileConfig)
@@ -882,8 +883,12 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
         let newHd = NSButton(title: L10n.t("+ Pusty (.hdf)", "+ Blank (.hdf)"), target: self, action: #selector(onCreateBlankHardDrive))
         newHd.bezelStyle = .inline
         newHd.controlSize = .small
+        let sdBtn = NSButton(title: L10n.t("Karta SD…", "SD Card…"), target: self, action: #selector(onSdCardManager))
+        sdBtn.bezelStyle = .inline
+        sdBtn.controlSize = .small
         hdBtns.addArrangedSubview(addHd)
         hdBtns.addArrangedSubview(newHd)
+        hdBtns.addArrangedSubview(sdBtn)
         hardwareStack.addArrangedSubview(hdBtns)
 
         // 4. Chip RAM (A500 rev 5 / 6a switch or A600 / A601 1 MB / 2 MB switch)
@@ -1147,6 +1152,10 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
 
     @objc private func onCreateBlankHardDrive() {
         if let p = profiles[selectedModel] { delegate?.sidebarDidRequestCreateBlankHardDrive(for: p) }
+    }
+
+    @objc private func onSdCardManager() {
+        if let p = profiles[selectedModel] { delegate?.sidebarDidRequestSdCardManager(for: p) }
     }
 
     @objc private func onRemoveHardDrive(_ sender: NSButton) {

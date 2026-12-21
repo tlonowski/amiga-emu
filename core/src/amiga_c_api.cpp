@@ -1,4 +1,5 @@
 #include "amiga/amiga_c_api.h"
+#include "amiga/amiga_format.hpp"
 #include "amiga/machine.hpp"
 #include "amiga/rom_loader.hpp"
 
@@ -739,6 +740,13 @@ int amiga_load_cd32_fmv_rom_path(AmigaMachine* machine, const char* path) {
     std::string err;
     if (!amiga::load_kickstart_file(path, data, &err)) return 0;
     return machine->a500.load_cd32_fmv_rom(data.data(), data.size()) ? 1 : 0;
+}
+
+int amiga_format_amiga_media(const char* path, int mode, const char* volume_name) {
+    if (!path || !*path) return 0;
+    const auto fmt = static_cast<amiga::AmigaFormatMode>(mode);
+    const std::string vol = (volume_name && *volume_name) ? volume_name : "AmigaSD";
+    return amiga::format_amiga_media(path, fmt, vol) ? 1 : 0;
 }
 
 size_t amiga_consume_midi_tx(AmigaMachine* machine, uint8_t* dst, size_t max_len) {

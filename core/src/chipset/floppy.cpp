@@ -6,6 +6,9 @@
 #include <cstring>
 #include <fstream>
 
+#include <fcntl.h>
+#include <unistd.h>
+
 namespace amiga {
 
 void FloppyDrive::reset() {
@@ -228,6 +231,29 @@ bool FloppyDrive::insert_ipf(const uint8_t* data, size_t size) {
 }
 
 bool FloppyDrive::insert_adf_file(const std::string& path) {
+    if (path.rfind("/dev/", 0) == 0) {
+        int fd = ::open(path.c_str(), O_RDWR);
+        bool ro = false;
+        if (fd < 0) {
+            fd = ::open(path.c_str(), O_RDONLY);
+            ro = true;
+        }
+        if (fd < 0) return false;
+        std::vector<uint8_t> buf(ADF_SIZE, 0);
+        size_t done = 0;
+        while (done < ADF_SIZE) {
+            const ssize_t r = ::pread(fd, buf.data() + done, ADF_SIZE - done, static_cast<off_t>(done));
+            if (r <= 0) break;
+            done += static_cast<size_t>(r);
+        }
+        ::close(fd);
+        if (done < ADF_SIZE) return false;
+        if (!insert_adf(buf.data(), buf.size())) return false;
+        write_protected_ = ro;
+        disk_path_ = path;
+        return true;
+    }
+
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) return false;
     const auto sz = f.tellg();
@@ -722,12 +748,20 @@ void FloppyDrive::finish_write_track() {
     if (any_written) {
         cached_track_ = 0xFF;
         if (!disk_path_.empty()) {
-            std::fstream out(disk_path_, std::ios::in | std::ios::out | std::ios::binary);
-            if (out) {
-                const size_t track_off = static_cast<size_t>(expected_track) * 11u * 512u;
-                out.seekp(static_cast<std::streamoff>(track_off), std::ios::beg);
-                out.write(reinterpret_cast<const char*>(&adf_data_[track_off]), 11 * 512);
-                out.flush();
+            const size_t track_off = static_cast<size_t>(expected_track) * 11u * 512u;
+            if (disk_path_.rfind("/dev/", 0) == 0) {
+                const int fd = ::open(disk_path_.c_str(), O_RDWR);
+                if (fd >= 0) {
+                    (void)::pwrite(fd, &adf_data_[track_off], 11u * 512u, static_cast<off_t>(track_off));
+                    ::close(fd);
+                }
+            } else {
+                std::fstream out(disk_path_, std::ios::in | std::ios::out | std::ios::binary);
+                if (out) {
+                    out.seekp(static_cast<std::streamoff>(track_off), std::ios::beg);
+                    out.write(reinterpret_cast<const char*>(&adf_data_[track_off]), 11 * 512);
+                    out.flush();
+                }
             }
         }
     }

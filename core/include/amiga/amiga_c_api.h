@@ -122,6 +122,7 @@ int amiga_get_toccata_enabled(const AmigaMachine* machine);
 void amiga_set_cd32_fmv_enabled(AmigaMachine* machine, int enabled);
 int amiga_get_cd32_fmv_enabled(const AmigaMachine* machine);
 int amiga_load_cd32_fmv_rom_path(AmigaMachine* machine, const char* path);
+int amiga_format_amiga_media(const char* path, int mode, const char* volume_name);
 size_t amiga_consume_midi_tx(AmigaMachine* machine, uint8_t* dst, size_t max_len);
 void amiga_push_midi_rx(AmigaMachine* machine, uint8_t byte);
 

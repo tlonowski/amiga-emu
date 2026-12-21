@@ -17,8 +17,11 @@ class Bus;
 class HardDriveController {
 public:
     struct Unit {
+        ~Unit();
         std::string path;
         std::fstream file;
+        int raw_fd = -1;
+        uint32_t raw_block_size = 512;
         uint64_t size_bytes = 0;
         uint32_t cylinders = 0;
         uint32_t surfaces = 1;

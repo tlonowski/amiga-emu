@@ -1358,6 +1358,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         saveConfig()
     }
 
+    func sidebarDidRequestSdCardManager(for profile: AmigaProfileConfig) {
+        let sheet = SdCardSheetController()
+        sheet.onAttachAsHardDrive = { [weak self] rawPath in
+            guard let self else { return }
+            profile.hardDrives.removeAll { $0.imagePath == rawPath }
+            profile.addHardDrive(path: rawPath)
+            self.leftVC.reloadUI()
+            self.saveConfig()
+            if profile.model == self.activeModel {
+                self.sidebarDidRequestApplyAndReset(profile: profile)
+            }
+        }
+        sheet.onAttachAsFloppy = { [weak self] rawPath in
+            guard let self else { return }
+            if profile.floppies.isEmpty {
+                profile.floppies.append(FloppyDriveSlot(unit: 0, diskPath: rawPath))
+            } else {
+                profile.floppies[0].diskPath = rawPath
+            }
+            self.leftVC.reloadUI()
+            self.saveConfig()
+            if profile.model == self.activeModel {
+                self.sidebarDidRequestApplyAndReset(profile: profile)
+            }
+        }
+        window.contentViewController?.presentAsSheet(sheet)
+    }
+
     func sidebarDidChangeA500ChipRam(use512KB: Bool, slowRamEnabled: Bool, for profile: AmigaProfileConfig) {
         profile.a500Chip512KB = use512KB
         profile.a500SlowRamEnabled = slowRamEnabled
