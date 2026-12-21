@@ -9,6 +9,7 @@ enum class AmigaModel : uint8_t {
     A600 = 1,
     A1200 = 2,
     A4000 = 3,
+    CD32 = 4,
 };
 
 }  // namespace amiga

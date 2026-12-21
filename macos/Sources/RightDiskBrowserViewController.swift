@@ -1,10 +1,15 @@
 import AppKit
+import IOKit
 
 protocol RightDiskBrowserDelegate: AnyObject {
     func diskBrowserDidSelectDisk(_ path: String, unit: Int, resetMachine: Bool)
     func diskBrowserDidSelectDiskSet(_ paths: [String], resetMachine: Bool)
     func diskBrowserDidSelectSnapshot(_ path: String)
     func diskBrowserDidSelectWHDLoad(_ path: String)
+    func diskBrowserDidSelectCDImage(_ path: String)
+    func diskBrowserDidEjectCD()
+    func diskBrowserDidRequestPickCD()
+    func diskBrowserDidSelectMountedISO(path: String?, volumeName: String?)
     func diskBrowserDidRequestBlankDisk(unit: Int)
 }
 
@@ -22,16 +27,20 @@ private final class DiskTreeNode {
         guard let p = path?.lowercased() else { return false }
         return p.hasSuffix(".lha") || p.hasSuffix(".lzh")
     }
+    var isCDImage: Bool {
+        guard let p = path?.lowercased() else { return false }
+        return p.hasSuffix(".cue") || p.hasSuffix(".iso")
+    }
 
     /// If this folder directly contains 1..4 floppy images (and no subfolders or .arf/.lha packages), returns their sorted paths.
     var autoMountDiskPaths: [String]? {
         guard isFolder, !children.isEmpty, children.count <= 4 else { return nil }
-        if name.lowercased() == "saves" || name.lowercased() == "whdload" { return nil }
+        if name.lowercased() == "saves" || name.lowercased() == "whdload" || name.lowercased() == "cd" { return nil }
         let paths = children.compactMap { $0.path }
         guard paths.count == children.count else { return nil }
         if paths.contains(where: {
             let l = $0.lowercased()
-            return l.hasSuffix(".arf") || l.hasSuffix(".lha") || l.hasSuffix(".lzh")
+            return l.hasSuffix(".arf") || l.hasSuffix(".lha") || l.hasSuffix(".lzh") || l.hasSuffix(".cue") || l.hasSuffix(".iso")
         }) { return nil }
         return paths
     }
@@ -57,6 +66,21 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
     private var refreshBtn: NSButton!
     private var insertBtn: NSButton!
     private var bootBtn: NSButton!
+
+    private var atapiCDPath: String = ""
+    private var mountedCDPath: String = ""
+    private struct CDDriveEntry {
+        let path: String
+        let name: String
+        let isMountedVolume: Bool
+    }
+    private var cdDriveEntries: [CDDriveEntry] = []
+    private var cdStatusLabel: NSTextField!
+    private var cdActivityDot: NSView!
+    private var cdLastActive = false
+    private var cdPickBtn: NSButton!
+    private var cdDevicesPopup: NSPopUpButton!
+    private var cdEjectBtn: NSButton!
 
     override func loadView() {
         let root = MonokaiTheme.makePanelView()
@@ -120,6 +144,44 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
         bootBtn.toolTip = L10n.t("Włóż wybrany obraz do DF0: i zrestartuj Amigę", "Insert selected image into DF0: and reset Amiga")
         bootBtn.translatesAutoresizingMaskIntoConstraints = false
 
+        let cdSep = NSBox()
+        cdSep.boxType = .separator
+        cdSep.translatesAutoresizingMaskIntoConstraints = false
+
+        cdActivityDot = NSView()
+        cdActivityDot.wantsLayer = true
+        cdActivityDot.layer?.cornerRadius = 3
+        cdActivityDot.layer?.backgroundColor = NSColor(white: 0.25, alpha: 1.0).cgColor
+        cdActivityDot.translatesAutoresizingMaskIntoConstraints = false
+
+        cdStatusLabel = NSTextField(labelWithString: "")
+        cdStatusLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        cdStatusLabel.textColor = MonokaiTheme.text.withAlphaComponent(0.75)
+        cdStatusLabel.lineBreakMode = .byTruncatingMiddle
+        cdStatusLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let cdRefreshBtn = NSButton(title: "↻", target: self, action: #selector(onRefreshCDDrivesClicked))
+        cdRefreshBtn.bezelStyle = .inline
+        cdRefreshBtn.controlSize = .mini
+        cdRefreshBtn.toolTip = L10n.t("Odśwież napędy CD USB i wolumeny", "Refresh USB CD drives and volumes")
+        cdRefreshBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        cdPickBtn = NSButton(title: L10n.t("+ .iso/.cue", "+ .iso/.cue"), target: self, action: #selector(onPickCDClicked))
+        cdPickBtn.bezelStyle = .rounded
+        cdPickBtn.controlSize = .small
+        cdPickBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        cdDevicesPopup = NSPopUpButton(frame: .zero, pullsDown: true)
+        cdDevicesPopup.controlSize = .small
+        cdDevicesPopup.translatesAutoresizingMaskIntoConstraints = false
+        cdDevicesPopup.target = self
+        cdDevicesPopup.action = #selector(onCDDeviceSelected(_:))
+
+        cdEjectBtn = NSButton(title: L10n.t("Wysuń", "Eject"), target: self, action: #selector(onEjectCDClicked))
+        cdEjectBtn.bezelStyle = .rounded
+        cdEjectBtn.controlSize = .small
+        cdEjectBtn.translatesAutoresizingMaskIntoConstraints = false
+
         root.addSubview(header)
         root.addSubview(blankBtn)
         root.addSubview(refreshBtn)
@@ -128,6 +190,13 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
         root.addSubview(unitPopup)
         root.addSubview(insertBtn)
         root.addSubview(bootBtn)
+        root.addSubview(cdSep)
+        root.addSubview(cdActivityDot)
+        root.addSubview(cdStatusLabel)
+        root.addSubview(cdRefreshBtn)
+        root.addSubview(cdPickBtn)
+        root.addSubview(cdDevicesPopup)
+        root.addSubview(cdEjectBtn)
 
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor, constant: 10),
@@ -153,14 +222,41 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
             unitPopup.widthAnchor.constraint(equalToConstant: 64),
 
             insertBtn.leadingAnchor.constraint(equalTo: unitPopup.trailingAnchor, constant: 6),
-            insertBtn.bottomAnchor.constraint(equalTo: root.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+            insertBtn.bottomAnchor.constraint(equalTo: cdSep.topAnchor, constant: -10),
 
             bootBtn.leadingAnchor.constraint(equalTo: insertBtn.trailingAnchor, constant: 6),
             bootBtn.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
             bootBtn.centerYAnchor.constraint(equalTo: insertBtn.centerYAnchor),
-            bootBtn.widthAnchor.constraint(equalTo: insertBtn.widthAnchor)
+            bootBtn.widthAnchor.constraint(equalTo: insertBtn.widthAnchor),
+
+            cdSep.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 10),
+            cdSep.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
+            cdSep.bottomAnchor.constraint(equalTo: cdStatusLabel.topAnchor, constant: -8),
+
+            cdActivityDot.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 10),
+            cdActivityDot.centerYAnchor.constraint(equalTo: cdStatusLabel.centerYAnchor),
+            cdActivityDot.widthAnchor.constraint(equalToConstant: 12),
+            cdActivityDot.heightAnchor.constraint(equalToConstant: 6),
+
+            cdStatusLabel.leadingAnchor.constraint(equalTo: cdActivityDot.trailingAnchor, constant: 6),
+            cdStatusLabel.trailingAnchor.constraint(lessThanOrEqualTo: cdRefreshBtn.leadingAnchor, constant: -6),
+            cdStatusLabel.bottomAnchor.constraint(equalTo: cdPickBtn.topAnchor, constant: -6),
+
+            cdRefreshBtn.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
+            cdRefreshBtn.centerYAnchor.constraint(equalTo: cdStatusLabel.centerYAnchor),
+
+            cdPickBtn.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 10),
+            cdPickBtn.bottomAnchor.constraint(equalTo: root.safeAreaLayoutGuide.bottomAnchor, constant: -10),
+
+            cdDevicesPopup.leadingAnchor.constraint(equalTo: cdPickBtn.trailingAnchor, constant: 6),
+            cdDevicesPopup.centerYAnchor.constraint(equalTo: cdPickBtn.centerYAnchor),
+
+            cdEjectBtn.leadingAnchor.constraint(greaterThanOrEqualTo: cdDevicesPopup.trailingAnchor, constant: 6),
+            cdEjectBtn.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
+            cdEjectBtn.centerYAnchor.constraint(equalTo: cdPickBtn.centerYAnchor)
         ])
 
+        refreshCDUI()
         reloadLibrary()
     }
 
@@ -179,6 +275,7 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
     @objc func reloadLibrary() {
         allItems = DiskLibrary.scanImages()
         applyFilter()
+        refreshCDUI()
     }
 
     func expandSavesFolder() {
@@ -196,6 +293,132 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
         insertBtn?.title = L10n.t("Włóż", "Insert")
         bootBtn?.title = L10n.t("Bootuj", "Boot")
         bootBtn?.toolTip = L10n.t("Włóż wybrany obraz do DF0: i zrestartuj Amigę", "Insert selected image into DF0: and reset Amiga")
+        cdPickBtn?.title = L10n.t("+ .iso/.cue", "+ .iso/.cue")
+        cdEjectBtn?.title = L10n.t("Wysuń", "Eject")
+        refreshCDUI()
+    }
+
+    func setAtapiCDPath(_ path: String) {
+        atapiCDPath = path
+        if isViewLoaded { refreshCDUI() }
+    }
+
+    func setMountedCDPath(_ path: String) {
+        mountedCDPath = path
+        if isViewLoaded { refreshCDUI() }
+    }
+
+    func updateCDActivity(active: Bool) {
+        guard isViewLoaded, active != cdLastActive else { return }
+        cdLastActive = active
+        cdActivityDot.layer?.backgroundColor = active
+            ? NSColor(red: 1.0, green: 0.25, blue: 0.14, alpha: 1.0).cgColor
+            : NSColor(white: 0.25, alpha: 1.0).cgColor
+    }
+
+    private func refreshCDUI() {
+        var entries: [CDDriveEntry] = []
+        var seenBSD = Set<String>()
+        for className in ["IOCDMedia", "IODVDMedia", "IOBDMedia"] {
+            guard let matching = IOServiceMatching(className) else { continue }
+            var iter: io_iterator_t = 0
+            guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS else { continue }
+            defer { IOObjectRelease(iter) }
+            while case let service = IOIteratorNext(iter), service != 0 {
+                defer { IOObjectRelease(service) }
+                if let bsdCF = IORegistryEntryCreateCFProperty(service, "BSD Name" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String,
+                   !bsdCF.isEmpty,
+                   !seenBSD.contains(bsdCF) {
+                    seenBSD.insert(bsdCF)
+                    entries.append(CDDriveEntry(path: "/dev/r\(bsdCF)", name: "USB CD (/dev/r\(bsdCF))", isMountedVolume: false))
+                }
+            }
+        }
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.volumeNameKey, .volumeIsReadOnlyKey]
+        if let urls = fm.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) {
+            for url in urls {
+                guard url.path.hasPrefix("/Volumes/") else { continue }
+                guard let vals = try? url.resourceValues(forKeys: Set(keys)),
+                      vals.volumeIsReadOnly == true else { continue }
+                let name = vals.volumeName ?? url.lastPathComponent
+                entries.append(CDDriveEntry(path: url.path, name: name, isMountedVolume: true))
+            }
+        }
+        let cdRoot = URL(fileURLWithPath: AmigaPaths.appRoot).appendingPathComponent("CD", isDirectory: true)
+        if let en = fm.enumerator(at: cdRoot, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
+            var localImgs: [CDDriveEntry] = []
+            for case let url as URL in en {
+                let ext = url.pathExtension.lowercased()
+                guard ext == "cue" || ext == "iso" else { continue }
+                localImgs.append(CDDriveEntry(path: url.path, name: url.lastPathComponent, isMountedVolume: false))
+            }
+            localImgs.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            entries.append(contentsOf: localImgs)
+        }
+        cdDriveEntries = entries
+
+        cdDevicesPopup.removeAllItems()
+        cdDevicesPopup.addItem(withTitle: L10n.t("Napędy", "Drives"))
+        if entries.isEmpty {
+            let item = NSMenuItem(title: L10n.t("(brak napędów USB / wolumenów)", "(no USB drives / volumes)"), action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            cdDevicesPopup.menu?.addItem(item)
+        } else {
+            for (idx, entry) in entries.enumerated() {
+                let item = NSMenuItem(title: entry.name, action: nil, keyEquivalent: "")
+                item.tag = idx
+                cdDevicesPopup.menu?.addItem(item)
+            }
+        }
+
+        if !atapiCDPath.isEmpty {
+            let name = URL(fileURLWithPath: atapiCDPath).lastPathComponent
+            cdStatusLabel.stringValue = "CD: \(name)"
+            cdStatusLabel.textColor = MonokaiTheme.cyan
+            cdEjectBtn.isEnabled = true
+        } else if !mountedCDPath.isEmpty {
+            let name = URL(fileURLWithPath: mountedCDPath).lastPathComponent
+            cdStatusLabel.stringValue = "CD0: \(name)"
+            cdStatusLabel.textColor = MonokaiTheme.cyan
+            cdEjectBtn.isEnabled = true
+        } else {
+            cdStatusLabel.stringValue = L10n.t("CD-ROM: (pusty)", "CD-ROM: (empty)")
+            cdStatusLabel.textColor = MonokaiTheme.text.withAlphaComponent(0.65)
+            cdEjectBtn.isEnabled = false
+        }
+    }
+
+    @objc private func onRefreshCDDrivesClicked() {
+        refreshCDUI()
+    }
+
+    @objc private func onPickCDClicked() {
+        delegate?.diskBrowserDidRequestPickCD()
+    }
+
+    @objc private func onEjectCDClicked() {
+        if !atapiCDPath.isEmpty {
+            atapiCDPath = ""
+            delegate?.diskBrowserDidEjectCD()
+        }
+        if !mountedCDPath.isEmpty {
+            mountedCDPath = ""
+            delegate?.diskBrowserDidSelectMountedISO(path: nil, volumeName: nil)
+        }
+        refreshCDUI()
+    }
+
+    @objc private func onCDDeviceSelected(_ sender: NSPopUpButton) {
+        guard let item = sender.selectedItem else { return }
+        let idx = item.tag
+        guard idx >= 0, idx < cdDriveEntries.count else { return }
+        let entry = cdDriveEntries[idx]
+        if entry.isMountedVolume {
+            delegate?.diskBrowserDidSelectMountedISO(path: entry.path, volumeName: entry.name)
+        } else {
+            delegate?.diskBrowserDidSelectCDImage(entry.path)
+        }
     }
 
     private func buildTree(from items: [DiskImageItem]) -> [DiskTreeNode] {
@@ -290,6 +513,8 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
                 delegate?.diskBrowserDidSelectSnapshot(path)
             } else if node.isWHDLoad {
                 delegate?.diskBrowserDidSelectWHDLoad(path)
+            } else if node.isCDImage {
+                delegate?.diskBrowserDidSelectCDImage(path)
             } else {
                 delegate?.diskBrowserDidSelectDisk(path, unit: 0, resetMachine: false)
             }
@@ -305,6 +530,8 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
                 delegate?.diskBrowserDidSelectSnapshot(path)
             } else if node.isWHDLoad {
                 delegate?.diskBrowserDidSelectWHDLoad(path)
+            } else if node.isCDImage {
+                delegate?.diskBrowserDidSelectCDImage(path)
             } else {
                 let unit = max(0, unitPopup.selectedTag())
                 delegate?.diskBrowserDidSelectDisk(path, unit: unit, resetMachine: false)
@@ -321,6 +548,8 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
                 delegate?.diskBrowserDidSelectSnapshot(path)
             } else if node.isWHDLoad {
                 delegate?.diskBrowserDidSelectWHDLoad(path)
+            } else if node.isCDImage {
+                delegate?.diskBrowserDidSelectCDImage(path)
             } else {
                 delegate?.diskBrowserDidSelectDisk(path, unit: 0, resetMachine: true)
             }
@@ -387,6 +616,9 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
         } else if node.isWHDLoad {
             symbolName = "shippingbox.fill"
             tintColor = MonokaiTheme.orange
+        } else if node.isCDImage {
+            symbolName = "opticaldisc.fill"
+            tintColor = MonokaiTheme.cyan
         } else {
             symbolName = "opticaldiscdrive"
             tintColor = MonokaiTheme.cyan
@@ -408,6 +640,9 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
             labelText = "\(node.name).arf"
         } else if node.isWHDLoad {
             labelText = isWhdSystemPkg ? "\(node.name).lha [sys]" : "\(node.name).lha"
+        } else if node.isCDImage, let p = node.path {
+            let ext = URL(fileURLWithPath: p).pathExtension.lowercased()
+            labelText = "\(node.name).\(ext)"
         } else {
             labelText = node.name
         }

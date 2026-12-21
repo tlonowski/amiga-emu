@@ -6,10 +6,16 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <mutex>
 #include <vector>
 
 namespace amiga {
+
+class FloppyDrive;
+class Cd32Fmv;
+class ToccataAudio;
 
 /// Agnus / Denise / Paula custom chip register bank ($DFF000-$DFF1FE) + scanline video renderer.
 class CustomChips {
@@ -59,6 +65,17 @@ public:
     void set_mouse_right(bool right);
     void set_joy0_fire2(bool pressed);
     void set_joy1_fire2(bool pressed);
+    /// CD32 7-button pad bitmask: bit 0=Blue, 1=Red, 2=Yellow, 3=Green, 4=Forward, 5=Reverse, 6=Play.
+    void set_cd32_pad(int port, uint16_t buttons);
+    void clock_cd32_pad(int port);
+    uint16_t potgo() const { return potgo_; }
+    uint16_t cd32_pad_buttons(int port) const {
+        return (port == 0 || port == 1) ? cd32_pad_buttons_[static_cast<size_t>(port)] : 0u;
+    }
+    bool cd32_shift_mode(int port) const {
+        return (port == 0 || port == 1) ? cd32_shift_mode_[static_cast<size_t>(port)] : false;
+    }
+    void set_potgo_change_callback(std::function<void()> cb) { potgo_change_cb_ = std::move(cb); }
     void reset();
 
     uint16_t read16(uint16_t reg_offset);
@@ -99,13 +116,20 @@ public:
     uint32_t blt_fill_count() const { return blt_fill_count_; }
     uint32_t blt_line_count() const { return blt_line_count_; }
 
-    // Paula Serial UART (SERDAT / SERPER / SERDATR)
+    // Paula Serial UART (SERDAT / SERPER / SERDATR) & MIDI
     uint16_t serper() const { return serper_; }
     uint16_t serdat() const { return serdat_; }
     const std::vector<uint8_t>& serial_tx_buffer() const { return serial_tx_buf_; }
     size_t drain_serial_tx(uint8_t* dst, size_t max_len);
     void clear_serial_tx() { serial_tx_buf_.clear(); }
     void receive_serial_byte(uint8_t val);
+    void set_midi_enabled(bool enabled) { midi_enabled_ = enabled; }
+    bool midi_enabled() const { return midi_enabled_; }
+    size_t consume_midi_tx(uint8_t* dst, size_t max_len);
+    void push_midi_rx(uint8_t byte);
+
+    void set_toccata(ToccataAudio* toc) { toccata_ = toc; }
+    void set_cd32_fmv(Cd32Fmv* fmv) { cd32_fmv_ = fmv; }
 
     /// BGRA8 (0xAARRGGBB little-endian = B,G,R,A bytes) framebuffer of size FB_WIDTH * FB_HEIGHT.
     const uint32_t* framebuffer() const { return framebuffer_.data(); }
@@ -524,6 +548,10 @@ private:
     bool mouse_right_ = false;
     bool joy0_fire2_ = false;
     bool joy1_fire2_ = false;
+    uint16_t potgo_ = 0xFF00u;
+    std::array<uint16_t, 2> cd32_pad_buttons_{};
+    std::array<uint8_t, 2> cd32_shift_idx_{};
+    std::array<bool, 2> cd32_shift_mode_{};
 
     uint16_t vpos_ = 0;
     uint8_t hpos_ = 0;
@@ -632,6 +660,7 @@ private:
     std::vector<DeferredBplptWrite> deferred_bplpt_;
     bool copper_writing_ = false;
     std::function<void(float, float, float, float)> audio_stem_cb_;
+    std::function<void()> potgo_change_cb_;
     bool color_events_overflow_ = false;
     int32_t copper_write_x_ = 0;
     int32_t copper_write_hpos_ = 0;
@@ -687,6 +716,13 @@ private:
     bool ser_rx_ready_ = false;
     uint32_t ser_tx_cycles_ = 0u;
     std::vector<uint8_t> serial_tx_buf_;
+    bool midi_enabled_ = true;
+    std::mutex midi_tx_mutex_;
+    std::deque<uint8_t> midi_tx_queue_;
+    std::mutex midi_rx_mutex_;
+    std::deque<uint8_t> midi_rx_queue_;
+    ToccataAudio* toccata_ = nullptr;
+    Cd32Fmv* cd32_fmv_ = nullptr;
 };
 
 }  // namespace amiga

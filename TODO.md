@@ -25,6 +25,14 @@
 - [x] **9. Precyzja `Paula` (Audio DMA / `ADKCON`), `Denise`/`Lisa` (`CLXDAT`, overscan) i `BLTPRI`:** dokładne przeładowanie `AUDxPER`/`AUDxLC` na krawędziach DMA, modulacja AM/FM, kolizje piksel-w-piksel oraz priorytet Blittera nad CPU.
 - [x] **10. `Fat Gary` Bus Error (`TOENB`) na A4000 i opcjonalne bootowanie `.hdf` przez natywny `IDE`:** sprzętowe błędy szyny dla nieistniejących adresów (dla `Enforcer`/`MuForce`) oraz przełącznik podpinania `.hdf` pod sprzętowy kontroler `GayleIde` (`$DA2000` / `$DD2000`).
 
+## Oczekiwania użytkowników macOS + Amiga (kolejne funkcje)
+- [x] **Prawdziwy napęd CD-ROM (`.iso` / `.cue`+`.bin` z muzyką CDDA, płyty z napędu CD na USB) i profil `Amiga CD32`:** sprzętowa emulacja napędu ATAPI CD-ROM na kontrolerze IDE (`Gayle` / A4000, Unit 1 Slave) z odczytem obrazów `.iso` oraz `.cue`+`.bin`, natywnym wykrywaniem i podłączaniem fizycznego napędu CD/DVD na USB z poziomu UI (`/dev/rdisk*`), odtwarzaniem ścieżek Audio CD (CDDA), dedykowany profil `Amiga CD32` (1 MB ROM + układ `Akiko` C2P/CD/NVRAM + subkanał Q `0x06` + 7-przyciskowy pad CD32 z legendą w panelu + zapis `.arf` v2), a także pełna emulacja modułu **CD32 FMV** (`CL450` + `L64111` MPEG-1/MP2 + genlock).
+- [ ] **Natywna obsługa fizycznej stacji dyskietek USB:** wykrywanie podłączonej do Maca stacji dyskietek na USB i bezpośrednie podpinanie jej jako napędu Amigi (`DF0:`–`DF3:`).
+- [ ] **Obsługa kart SD jako nośnika Amigi (bootowanie + formatowanie):** wykrywanie podłączonej karty SD, możliwość sformatowania jej jako dysku Amigi (RDB / `OFS` / `FFS`) i bootowania z niej; dla mniejszych kart wybór w UI między trybem **dyskietki** a **dysku twardego (HD)**.
+- [-] **Szybki tryb CPU dla A1200 / A4000 (`68040` / przyspieszenie CPU / JIT dla Apple Silicon):** opcjonalny procesor `68040` lub dynamiczny tryb szybkiego CPU bez spowalniania układów Chipsetu dla ciężkiego Workbencha 3.9, aplikacji 3D (*LightWave*, *Imagine*) i portów 3D (*Quake 68k*, *Doom*, *Genetic Species*).
+- [x] **Drag & Drop na okno + nagrywanie `.mp4` i zrzuty `.png` jednym kliknięciem:** przeciąganie `.adf`/`.ipf`/`.dms`/`.lha`/`.arf` z Findera prosto na ekran emulatora oraz bezpośredni eksport wideo `.mp4` (obraz + dźwięk Paula) i zrzutów `.png`.
+- [x] **Wirtualny port MIDI (`CoreMIDI` macOS) i 16-bitowe audio `AHI`:** wyjście/wejście MIDI z portu szeregowego Amigi na syntezatory i `CoreMIDI` w macOS (dla *OctaMED*, *Bars&Pipes*, gier Sierry) oraz sterownik 16-bitowego dźwięku `AHI`.
+
 ## Zgodność sprzętowa A500 / OCS
 - [x] **Emulacja *cycle-exact* magistrali i DMA:** podział wykonania instrukcji na cykle szyny oraz spowalnianie 68000 przez kradzież cykli DMA (bitplany, Copper, Blitter, Audio, Disk) — kluczowe dla wymagających dem scenowych i trików z wiązką w połowie linii.
 - [x] **Cyklotaktowany Blitter:** rozłożenie pracy Blittera na kolejne cykle DMA zamiast natychmiastowego wykonywania w momencie zapisu `BLTSIZE`.

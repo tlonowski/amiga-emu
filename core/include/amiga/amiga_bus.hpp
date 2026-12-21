@@ -2,6 +2,9 @@
 
 #include "amiga/bus.hpp"
 #include "amiga/a2065.hpp"
+#include "amiga/akiko.hpp"
+#include "amiga/cd32_fmv.hpp"
+#include "amiga/toccata.hpp"
 #include "amiga/cia.hpp"
 #include "amiga/custom.hpp"
 #include "amiga/gayle_ide.hpp"
@@ -62,7 +65,9 @@ public:
     void write16(uint32_t addr, uint16_t val) override;
     void write32(uint32_t addr, uint32_t val) override;
 
-    bool ovl_active() const { return (cia_a_.port_a() & 0x01u) != 0; }
+    bool ovl_active() const {
+        return (model_ == AmigaModel::CD32) ? cd32_ovl_ : ((cia_a_.port_a() & 0x01u) != 0);
+    }
     const uint8_t* chip_ram() const { return chip_ram_.data(); }
     void set_hard_drive(HardDriveController* hd) { hd_ = hd; }
     void set_shared_folder(SharedFolderDevice* sf) { shared_folder_ = sf; }
@@ -71,6 +76,9 @@ public:
     void set_gayle_ide(GayleIde* ide) { gayle_ide_ = ide; }
     void set_pcmcia_nic(PcmciaNe2000* nic) { pcmcia_nic_ = nic; }
     void set_a2065(A2065Ethernet* nic) { a2065_ = nic; }
+    void set_akiko(Akiko* akiko) { akiko_ = akiko; }
+    void set_cd32_fmv(Cd32Fmv* fmv) { cd32_fmv_ = fmv; }
+    void set_toccata(ToccataAudio* toc) { toccata_ = toc; }
     bool gayle_irq_active() const;
     void set_picasso(PicassoDevice* picasso) { picasso_ = picasso; }
     void set_cpu(M68k* cpu) { cpu_ = cpu; }
@@ -150,6 +158,8 @@ public:
     }
 
     const std::vector<uint8_t>& chip_ram_vec() const { return chip_ram_; }
+    bool cd32_ovl() const { return cd32_ovl_; }
+    void set_cd32_ovl(bool v) { cd32_ovl_ = v; }
     const std::vector<uint8_t>& slow_ram_vec() const { return slow_ram_; }
     const std::vector<uint8_t>& mb_fast_ram_vec() const { return mb_fast_ram_; }
     const std::vector<uint8_t>& fast_ram_vec() const { return fast_ram_; }
@@ -193,6 +203,9 @@ private:
     GayleIde* gayle_ide_ = nullptr;
     PcmciaNe2000* pcmcia_nic_ = nullptr;
     A2065Ethernet* a2065_ = nullptr;
+    Akiko* akiko_ = nullptr;
+    Cd32Fmv* cd32_fmv_ = nullptr;
+    ToccataAudio* toccata_ = nullptr;
     PicassoDevice* picasso_ = nullptr;
     M68k* cpu_ = nullptr;
     std::function<void(uint32_t)> bus_access_cb_;
@@ -209,6 +222,7 @@ private:
     bool fast_ram_shut_up_ = false;
     bool a500_chip_512k_ = false;
     bool a600_chip_2mb_ = false;
+    bool cd32_ovl_ = true;
     AmigaModel model_ = AmigaModel::A500;
     uint8_t gayle_id_shift_ = 0;
     uint8_t gayle_status_ = 0;

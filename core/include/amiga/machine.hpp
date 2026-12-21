@@ -2,6 +2,9 @@
 
 #include "amiga/amiga_bus.hpp"
 #include "amiga/a2065.hpp"
+#include "amiga/akiko.hpp"
+#include "amiga/cd32_fmv.hpp"
+#include "amiga/toccata.hpp"
 #include "amiga/cia.hpp"
 #include "amiga/custom.hpp"
 #include "amiga/floppy.hpp"
@@ -67,12 +70,22 @@ public:
     bool a2065_inserted() const { return a2065_.inserted(); }
     A2065Ethernet& a2065() { return a2065_; }
     const A2065Ethernet& a2065() const { return a2065_; }
+    void set_toccata_enabled(bool enabled) { toccata_.set_enabled(enabled); }
+    bool toccata_enabled() const { return toccata_.enabled(); }
+    ToccataAudio& toccata() { return toccata_; }
+    const ToccataAudio& toccata() const { return toccata_; }
+    void set_cd32_fmv_enabled(bool enabled) { cd32_fmv_.set_enabled(enabled); }
+    bool cd32_fmv_enabled() const { return cd32_fmv_.enabled(); }
+    bool load_cd32_fmv_rom(const uint8_t* data, size_t size) { return cd32_fmv_.load_rom(data, size); }
+    Cd32Fmv& cd32_fmv() { return cd32_fmv_; }
+    const Cd32Fmv& cd32_fmv() const { return cd32_fmv_; }
     void reset();
     void key_event(uint8_t rawkey, bool pressed);
     void type_text(const std::string& text);
     std::string read_clipboard_text() const;
     void set_joystick(bool up, bool down, bool left, bool right, bool fire);
     void set_joystick_port(int port, bool up, bool down, bool left, bool right, bool fire, bool fire2 = false);
+    void set_cd32_pad(int port, uint16_t buttons);
     void mouse_move(int32_t dx, int32_t dy);
     void set_mouse_buttons(bool left, bool right);
 
@@ -96,6 +109,8 @@ public:
     const FloppyDrive& floppy(size_t unit) const { return floppies_[unit < 4 ? unit : 0]; }
     GayleIde& gayle_ide() { return gayle_ide_; }
     const GayleIde& gayle_ide() const { return gayle_ide_; }
+    Akiko& akiko() { return akiko_; }
+    const Akiko& akiko() const { return akiko_; }
     const HardDriveController& hd() const { return hd_; }
     PicassoDevice& picasso() { return picasso_; }
     const PicassoDevice& picasso() const { return picasso_; }
@@ -105,6 +120,7 @@ public:
 
 private:
     void sync_rtg_routing();
+    void sync_cia_a_inputs();
     uint32_t scale_cpu_cycles(uint32_t cpu_cycles);
     uint32_t advance_chipset_cycles(uint32_t cycles);
 
@@ -118,8 +134,11 @@ private:
     SharedFolderDevice whd_folder_;
     SharedFolderDevice cd_folder_;
     GayleIde gayle_ide_;
+    Akiko akiko_;
+    Cd32Fmv cd32_fmv_;
     PcmciaNe2000 pcmcia_nic_;
     A2065Ethernet a2065_;
+    ToccataAudio toccata_;
     bool rtg_enabled_ = false;
     bool native_ide_enabled_ = false;
     std::vector<std::string> hdf_paths_;

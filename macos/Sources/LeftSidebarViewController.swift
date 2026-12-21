@@ -25,7 +25,6 @@ protocol LeftSidebarDelegate: AnyObject {
     func sidebarDidChangeA600ChipRam(use2MB: Bool, for profile: AmigaProfileConfig)
     func sidebarDidChangeFastRam(mb: Int, for profile: AmigaProfileConfig)
     func sidebarDidChangeRtgCardMode(_ mode: Int, for profile: AmigaProfileConfig)
-    func sidebarDidSelectMountedISO(path: String?, volumeName: String?)
     func sidebarDidRequestApplyAndReset(profile: AmigaProfileConfig)
 }
 
@@ -393,6 +392,9 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
     private var fastRamSeg: NSSegmentedControl?
     private let toolsRow = NSStackView()
     private let slomoRow = ActionReplaySlomoView()
+    private let cd32PadLegendView = Cd32PadLegendView()
+    private var cd32PadHeightConstraint: NSLayoutConstraint?
+    private var cd32PadTopConstraint: NSLayoutConstraint?
     private var floppyIconViews: [Int: NSImageView] = [:]
     private var floppyLedViews: [Int: NSView] = [:]
     private var hdIconViews: [NSImageView] = []
@@ -404,12 +406,6 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
     private var currentFloppySoundState = true
     private var currentPcmciaNetState = false
     private var currentFullScreenState = false
-    private var mountedCDPath: String = ""
-    private struct MountedISO {
-        let path: String
-        let name: String
-    }
-    private var mountedISOs: [MountedISO] = []
 
     func configure(profiles: [AmigaModelType: AmigaProfileConfig], selected: AmigaModelType) {
         self.profiles = profiles
@@ -695,7 +691,15 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
         root.addSubview(scrollView)
         root.addSubview(toolsRow)
         root.addSubview(slomoRow)
+        cd32PadLegendView.translatesAutoresizingMaskIntoConstraints = false
+        cd32PadLegendView.isHidden = true
+        root.addSubview(cd32PadLegendView)
         root.addSubview(applyBtn)
+
+        let padTop = cd32PadLegendView.topAnchor.constraint(equalTo: slomoRow.bottomAnchor, constant: 0)
+        let padHeight = cd32PadLegendView.heightAnchor.constraint(equalToConstant: 0)
+        cd32PadTopConstraint = padTop
+        cd32PadHeightConstraint = padHeight
 
         NSLayoutConstraint.activate([
             toolsRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
@@ -706,6 +710,11 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
             slomoRow.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
             slomoRow.topAnchor.constraint(equalTo: toolsRow.bottomAnchor, constant: 6),
 
+            padTop,
+            cd32PadLegendView.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
+            cd32PadLegendView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
+            padHeight,
+
             titleLabel.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor, constant: 10),
             titleLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
             titleLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
@@ -713,13 +722,13 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
             tableScroll.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 6),
             tableScroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             tableScroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            tableScroll.heightAnchor.constraint(equalToConstant: 186),
+            tableScroll.heightAnchor.constraint(equalToConstant: CGFloat(AmigaModelType.allCases.count) * 44.0 + 10.0),
 
             divider.topAnchor.constraint(equalTo: tableScroll.bottomAnchor, constant: 4),
             divider.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 10),
             divider.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
 
-            scrollView.topAnchor.constraint(equalTo: slomoRow.bottomAnchor, constant: 8),
+            scrollView.topAnchor.constraint(equalTo: cd32PadLegendView.bottomAnchor, constant: 8),
             scrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: applyBtn.topAnchor, constant: -8),
@@ -760,6 +769,11 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
             }
         }
         guard let profile = profiles[selectedModel] else { return }
+
+        let isCd32 = (selectedModel == .cd32)
+        cd32PadLegendView.isHidden = !isCd32
+        cd32PadTopConstraint?.constant = isCd32 ? 8 : 0
+        cd32PadHeightConstraint?.constant = isCd32 ? 146 : 0
 
         // 1. Kickstart ROM
         hardwareStack.addArrangedSubview(makeSubTitle("Kickstart ROM"))
@@ -897,18 +911,22 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
             hardwareStack.addArrangedSubview(chipSeg)
         }
 
-        // 5. Fast RAM
+        // 5. Fast RAM (not present on stock CD32)
         let isA4000 = (selectedModel == .a4000)
-        hardwareStack.addArrangedSubview(makeSubTitle(isA4000 ? "Fast RAM (Zorro III)" : "Fast RAM"))
-        let ramLabels = isA4000 ? [L10n.t("Brak", "None"), "16 MB", "64 MB", "128 MB"]
-                                : [L10n.t("Brak", "None"), "2 MB", "4 MB", "8 MB"]
-        let ramValues = isA4000 ? [0, 16, 64, 128] : [0, 2, 4, 8]
-        let ramSeg = NSSegmentedControl(labels: ramLabels, trackingMode: .selectOne, target: self, action: #selector(onFastRamChanged(_:)))
-        ramSeg.controlSize = .small
-        ramSeg.selectedSegment = ramValues.firstIndex(of: profile.fastRamMB) ?? 0
-        fastRamSeg = ramSeg
-        hardwareStack.addArrangedSubview(ramSeg)
-        updateFastRamSegments()
+        if selectedModel != .cd32 {
+            hardwareStack.addArrangedSubview(makeSubTitle(isA4000 ? "Fast RAM (Zorro III)" : "Fast RAM"))
+            let ramLabels = isA4000 ? [L10n.t("Brak", "None"), "16 MB", "64 MB", "128 MB"]
+                                    : [L10n.t("Brak", "None"), "2 MB", "4 MB", "8 MB"]
+            let ramValues = isA4000 ? [0, 16, 64, 128] : [0, 2, 4, 8]
+            let ramSeg = NSSegmentedControl(labels: ramLabels, trackingMode: .selectOne, target: self, action: #selector(onFastRamChanged(_:)))
+            ramSeg.controlSize = .small
+            ramSeg.selectedSegment = ramValues.firstIndex(of: profile.fastRamMB) ?? 0
+            fastRamSeg = ramSeg
+            hardwareStack.addArrangedSubview(ramSeg)
+            updateFastRamSegments()
+        } else {
+            fastRamSeg = nil
+        }
 
         // 5b. RTG Graphics Card (A1200 / A4000)
         if selectedModel == .a1200 || selectedModel == .a4000 {
@@ -922,83 +940,6 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
             rtgSeg.selectedSegment = rtgValues.firstIndex(of: profile.rtgCardMode) ?? 0
             hardwareStack.addArrangedSubview(rtgSeg)
         }
-
-        // 6. Mounted macOS .iso images -> Amiga CD0:
-        refreshMountedISOs()
-        let cdHeaderRow = NSStackView()
-        cdHeaderRow.orientation = .horizontal
-        cdHeaderRow.spacing = 6
-        cdHeaderRow.alignment = .centerY
-        cdHeaderRow.addArrangedSubview(makeSubTitle(L10n.t("Napęd CD-ROM (.iso)", "CD-ROM Drive (.iso)")))
-        let refreshCdBtn = NSButton(title: "↻", target: self, action: #selector(onRefreshCDClicked))
-        refreshCdBtn.bezelStyle = .inline
-        refreshCdBtn.controlSize = .mini
-        refreshCdBtn.toolTip = L10n.t("Odśwież zamontowane obrazy .iso", "Refresh mounted .iso images")
-        cdHeaderRow.addArrangedSubview(refreshCdBtn)
-        hardwareStack.addArrangedSubview(cdHeaderRow)
-
-        if mountedISOs.isEmpty {
-            let hint = NSTextField(labelWithString: L10n.t("Zamontuj .iso w Finderze i kliknij ↻", "Mount .iso in Finder, then click ↻"))
-            hint.font = .systemFont(ofSize: 10)
-            hint.textColor = MonokaiTheme.text.withAlphaComponent(0.55)
-            hardwareStack.addArrangedSubview(hint)
-        } else {
-            for (idx, iso) in mountedISOs.enumerated() {
-                let isMounted = (mountedCDPath == iso.path)
-                let btnTitle = isMounted ? L10n.t("Wysuń", "Eject") : L10n.t("Montuj", "Mount")
-                let row = makeRow(icon: "opticaldisc", title: iso.name, buttonTitle: btnTitle, action: #selector(onMountedISOClicked(_:)))
-                if let btn = row.subviews.compactMap({ $0 as? NSButton }).first {
-                    btn.tag = idx
-                }
-                if let img = row.subviews.compactMap({ $0 as? NSImageView }).first {
-                    img.contentTintColor = isMounted ? MonokaiTheme.cyan : MonokaiTheme.text.withAlphaComponent(0.75)
-                }
-                hardwareStack.addArrangedSubview(row)
-            }
-        }
-    }
-
-    func setMountedCDPath(_ path: String) {
-        mountedCDPath = path
-        if isViewLoaded {
-            rebuildHardwareSection()
-        }
-    }
-
-    private func refreshMountedISOs() {
-        let fm = FileManager.default
-        let keys: [URLResourceKey] = [.volumeNameKey, .volumeIsReadOnlyKey, .volumeIsInternalKey]
-        guard let urls = fm.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) else {
-            mountedISOs = []
-            return
-        }
-        var found: [MountedISO] = []
-        for url in urls {
-            guard url.path.hasPrefix("/Volumes/") else { continue }
-            guard let vals = try? url.resourceValues(forKeys: Set(keys)),
-                  vals.volumeIsReadOnly == true else { continue }
-            let name = vals.volumeName ?? url.lastPathComponent
-            found.append(MountedISO(path: url.path, name: name))
-        }
-        mountedISOs = found
-    }
-
-    @objc private func onRefreshCDClicked() {
-        rebuildHardwareSection()
-    }
-
-    @objc private func onMountedISOClicked(_ sender: NSButton) {
-        let idx = sender.tag
-        guard idx >= 0, idx < mountedISOs.count else { return }
-        let iso = mountedISOs[idx]
-        if mountedCDPath == iso.path {
-            mountedCDPath = ""
-            delegate?.sidebarDidSelectMountedISO(path: nil, volumeName: nil)
-        } else {
-            mountedCDPath = iso.path
-            delegate?.sidebarDidSelectMountedISO(path: iso.path, volumeName: iso.name)
-        }
-        rebuildHardwareSection()
     }
 
     private func makeSubTitle(_ text: String) -> NSTextField {

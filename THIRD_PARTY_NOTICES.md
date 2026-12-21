@@ -35,3 +35,15 @@
 - **Description:** Zorro II/III Autoconfig, Picasso II monitor relay switch / register mapping, and Picasso IV PCI bridge / FlickerFixer / VRAM aperture layout adapted from Amiberry/WinUAE `src/gfxboard.cpp`.
 - **Source:** Amiberry (https://github.com/BlitterStudio/amiberry/blob/master/src/gfxboard.cpp)
 - **License:** GNU General Public License v2 or later (GPLv2+).
+
+### 6. `pl_mpeg` MPEG-1 Video & MP2 Audio Decoder (`core/include/third_party/pl_mpeg.h`)
+- **Author:** Dominic Szablewski (PhobosLab)
+- **Description:** Single-header dependency-free MPEG-1 Video and MPEG-1 Layer II Audio decoder used by the CD32 FMV (`CL450` + `L64111`) subsystem.
+- **Source:** https://github.com/phoboslab/pl_mpeg
+- **License:** MIT License.
+
+### 7. `a2065.device` (v2.16a, included in `A2065_Net.adf`)
+- **Authors:** Commodore Business Machines, modified by Steve Lemieux (1998)
+- **Description:** SANA-II Ethernet driver for the Commodore A2065 Zorro II card on Amiga 4000.
+- **Source:** Aminet — `driver/net/a2065v216a.lha` (https://aminet.net/package/driver/net/a2065v216a)
+- **License:** Freeware / Open Source.

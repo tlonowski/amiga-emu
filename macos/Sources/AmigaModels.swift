@@ -100,6 +100,7 @@ enum AmigaModelType: String, CaseIterable, Codable {
     case a600 = "Amiga 600"
     case a1200 = "Amiga 1200"
     case a4000 = "Amiga 4000"
+    case cd32 = "Amiga CD32"
 
     var subtitle: String {
         switch self {
@@ -107,6 +108,7 @@ enum AmigaModelType: String, CaseIterable, Codable {
         case .a600:  return "ECS • 68000 • 1 MB Chip"
         case .a1200: return "AGA • 68EC020 • 2 MB Chip"
         case .a4000: return "AGA • 68030 + 68882 • 2 MB Chip"
+        case .cd32:  return "AGA • 68EC020 + Akiko • CD-ROM"
         }
     }
 
@@ -116,6 +118,7 @@ enum AmigaModelType: String, CaseIterable, Codable {
         case .a600:  return 1
         case .a1200: return 2
         case .a4000: return 3
+        case .cd32:  return 4
         }
     }
 
@@ -126,6 +129,7 @@ enum AmigaModelType: String, CaseIterable, Codable {
         case .a600:  return "\(base)/A600-KS3.1.rom"
         case .a1200: return "\(base)/A1200-KS3.1.rom"
         case .a4000: return "\(base)/A4000-KS3.1.rom"
+        case .cd32:  return "\(base)/amiga-os-310-cd32.rom"
         }
     }
 }
@@ -260,7 +264,8 @@ enum ConfigStore {
             .a500: AmigaProfileConfig(model: .a500),
             .a600: AmigaProfileConfig(model: .a600),
             .a1200: AmigaProfileConfig(model: .a1200),
-            .a4000: AmigaProfileConfig(model: .a4000)
+            .a4000: AmigaProfileConfig(model: .a4000),
+            .cd32: AmigaProfileConfig(model: .cd32)
         ]
         var active: AmigaModelType = .a600
 
@@ -297,7 +302,7 @@ enum ConfigStore {
             cfg.floppies = floppies.sorted { $0.unit < $1.unit }
             cfg.hardDrives = saved.hardDrives.filter { fm.fileExists(atPath: $0.imagePath) }
             if let fast = saved.fastRamMB, [0, 2, 4, 8, 16, 64, 128].contains(fast) {
-                cfg.fastRamMB = fast
+                cfg.fastRamMB = (model == .cd32) ? 0 : fast
             }
             if let chip512 = saved.a500Chip512KB {
                 cfg.a500Chip512KB = chip512
@@ -338,7 +343,7 @@ enum AmigaPaths {
         if fm.fileExists(atPath: legacyAdf) && !fm.fileExists(atPath: floppies) {
             try? fm.moveItem(atPath: legacyAdf, toPath: floppies)
         }
-        let subdirs = ["Kickstart", "Floppies", "Floppies/System", "Floppies/Saves", "Saves", "Hard Drives", "WHDLoad"]
+        let subdirs = ["Kickstart", "Floppies", "Floppies/System", "Floppies/Saves", "Saves", "Hard Drives", "WHDLoad", "CD"]
         for sub in subdirs {
             let url = URL(fileURLWithPath: appRoot).appendingPathComponent(sub, isDirectory: true)
             if !fm.fileExists(atPath: url.path) {
@@ -359,6 +364,10 @@ enum AmigaPaths {
 
     static var whdloadDirectoryPath: String {
         appRoot + "/WHDLoad"
+    }
+
+    static var cdDirectoryPath: String {
+        appRoot + "/CD"
     }
 
     static var savesDirectoryPath: String {
@@ -453,6 +462,23 @@ enum DiskLibrary {
                         path: fileURL.path
                     ))
                 }
+            }
+        }
+        let cdURL = URL(fileURLWithPath: AmigaPaths.cdDirectoryPath)
+        if let cdEnum = fm.enumerator(
+            at: cdURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for case let fileURL as URL in cdEnum {
+                let ext = fileURL.pathExtension.lowercased()
+                guard ext == "cue" || ext == "iso", !seenPaths.contains(fileURL.path) else { continue }
+                seenPaths.insert(fileURL.path)
+                items.append(DiskImageItem(
+                    name: fileURL.deletingPathExtension().lastPathComponent,
+                    category: "CD",
+                    path: fileURL.path
+                ))
             }
         }
         return items.sorted {

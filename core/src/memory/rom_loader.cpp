@@ -44,6 +44,7 @@ constexpr KnownKickstart kKnownKickstarts[] = {
     {0xD6BAE334u, 3, 100, "KS 3.1 (40.68) • A4000"},
     {0x9E6AC152u, 3,  85, "KS 3.0 (39.106) • A4000"},
     {0x6BCC8E3Du, 3,  75, "KS 3.X (45.66) • A4000"},
+    {0x1E62D4A5u, 4, 100, "KS 3.1 (40.60) • CD32"},
 };
 
 std::string to_lower(std::string s) {
@@ -58,6 +59,7 @@ const char* model_short_name(int32_t model) {
         case 1: return "A600";
         case 2: return "A1200";
         case 3: return "A4000";
+        case 4: return "CD32";
         default: return nullptr;
     }
 }
@@ -152,7 +154,13 @@ KickstartInfo identify_kickstart_file(const std::string& rom_path) {
 
     // Fallback heuristic for custom/patched/newer Kickstarts (e.g. 3.1.4, 3.2, AROS)
     const std::string fname = to_lower(std::filesystem::path(rom_path).filename().string());
-    if (fname.find("a4000") != std::string::npos || fname.find("4000") != std::string::npos) {
+    if (fname.find("-ext") != std::string::npos) {
+        info.error = "Extended ROM (companion to main Kickstart)";
+        return info;
+    }
+    if (fname.find("cd32") != std::string::npos) {
+        info.model = 4;
+    } else if (fname.find("a4000") != std::string::npos || fname.find("4000") != std::string::npos) {
         info.model = 3;
     } else if (fname.find("a1200") != std::string::npos || fname.find("1200") != std::string::npos) {
         info.model = 2;

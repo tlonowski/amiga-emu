@@ -2052,6 +2052,12 @@ void test_fat_gary_bus_error_and_native_ide() {
         a4000.remove_hdf(0);
         EXPECT_EQ(a4000.gayle_ide().attached(), false);
 
+        // Regression test: Alternate-register-page accesses ($00DD3000 / $00DA3000) must not infinitely recurse
+        EXPECT_EQ(a4000.add_hdf(tmp_hdf), size_t{0});
+        EXPECT_EQ(a4000.bus().read16(0x00DD3000u), 0xFFFFu);
+        a4000.bus().write16(0x00DD3000u, 0x1234u);
+        a4000.remove_hdf(0);
+
         // A1200 with native IDE enabled -> routes unit 0 to gayle_ide_ ($DA2000)
         amiga::Amiga500 a1200;
         a1200.set_model(amiga::AmigaModel::A1200);
@@ -2358,6 +2364,631 @@ void test_a2065_zorro2_ethernet_and_slirp() {
     EXPECT_EQ(a4000.bus().read8(sram + 0x1000u + 21u), 0x02u);  // ARP Reply opcode 2
 }
 
+void test_midi_uart_and_toccata_ahi() {
+    // 1. Paula UART MIDI (SERPER = 113 -> 31,250 bps) TX & RX
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A500);
+        m.reset();
+        m.custom().write16(0x032u, 113u);  // SERPER = 31,250 bps MIDI
+        m.custom().write16(0x030u, 0x0190u);
+        m.custom().write16(0x030u, 0x013Cu);
+        m.custom().write16(0x030u, 0x017Fu);
+
+        uint8_t tx[8]{};
+        EXPECT_EQ(m.custom().consume_midi_tx(tx, sizeof(tx)), size_t{3});
+        EXPECT_EQ(tx[0], 0x90u);
+        EXPECT_EQ(tx[1], 0x3Cu);
+        EXPECT_EQ(tx[2], 0x7Fu);
+        EXPECT_EQ(m.custom().serial_tx_buffer().empty(), true);
+
+        m.custom().push_midi_rx(0x80u);
+        m.custom().push_midi_rx(0x3Cu);
+        bool idx = false;
+        m.custom().tick_cpu_cycles(100u, false, false, idx);
+        EXPECT_EQ((m.custom().read16(0x018u) & 0x40FFu), 0x4080u);  // RBF + 0x80
+        m.custom().write16(0x09Cu, 0x0800u);                        // Clear RBF (bit 11)
+        m.custom().tick_cpu_cycles(100u, false, false, idx);
+        EXPECT_EQ((m.custom().read16(0x018u) & 0x40FFu), 0x403Cu);  // Next RX byte 0x3C
+    }
+
+    // 2. MacroSystem Toccata Zorro II 16-bit AHI sound card
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A4000);
+        m.set_fast_ram_mb(64u);
+        m.set_toccata_enabled(true);
+        m.reset();
+
+        auto dec_inv_byte = [&](uint32_t off) -> uint8_t {
+            const uint8_t hi = static_cast<uint8_t>((~m.bus().read8(0x00E80000u + off) >> 4) & 0x0Fu);
+            const uint8_t lo = static_cast<uint8_t>((~m.bus().read8(0x00E80000u + off + 2u) >> 4) & 0x0Fu);
+            return static_cast<uint8_t>((hi << 4) | lo);
+        };
+        for (int slot = 0; slot < 8; ++slot) {
+            if (dec_inv_byte(0x04u) == 0x0Cu && dec_inv_byte(0x10u) == 0x47u) break;
+            m.bus().write8(0x00E8004Cu, 0x00u);
+        }
+        EXPECT_EQ(dec_inv_byte(0x04u), 0x0Cu);  // Product 12 (Toccata)
+        EXPECT_EQ(dec_inv_byte(0x10u), 0x47u);  // Manufacturer 0x4754
+        EXPECT_EQ(dec_inv_byte(0x14u), 0x54u);
+
+        m.bus().write8(0x00E80048u, 0xE9u);     // Configure at $00E90000
+        EXPECT_EQ(m.toccata().configured(), true);
+
+        // Configure AD1848: reg 8 = 0xDE (48 kHz, stereo, 16-bit BE), reg 9 = 0x01 (Play Enable)
+        m.bus().write8(0x00E94000u, 8u);
+        m.bus().write8(0x00E94001u, 0xDEu);
+        m.bus().write8(0x00E94000u, 9u);
+        m.bus().write8(0x00E94001u, 0x01u);
+
+        // Push 16-bit signed stereo PCM frames (+16384 L, -16384 R) into FIFO ($00E92000)
+        for (int i = 0; i < 64; ++i) {
+            m.bus().write16(0x00E92000u, 0x4000u);
+            m.bus().write16(0x00E92000u, 0xC000u);
+        }
+        bool idx = false;
+        m.custom().tick_cpu_cycles(1480u, false, false, idx);  // ~10 audio frames at 48 kHz
+        std::vector<float> audio(32u * 2u, 0.0f);
+        const size_t got = m.custom().read_audio(audio.data(), 32u);
+        EXPECT_EQ(got > 0u, true);
+        bool saw_stereo = false;
+        for (size_t i = 0; i < got; ++i) {
+            if (audio[i * 2u] > 0.3f && audio[i * 2u + 1u] < -0.3f) {
+                saw_stereo = true;
+                break;
+            }
+        }
+        EXPECT_EQ(saw_stereo, true);
+    }
+}
+
+void test_atapi_cdrom_and_cdda() {
+    std::printf("Running test_atapi_cdrom_and_cdda...\n");
+    const std::string bin_path = "/tmp/amiga_emu_test_disc.bin";
+    const std::string cue_path = "/tmp/amiga_emu_test_disc.cue";
+    {
+        // Track 1: 2 sectors MODE1/2048 (4096 bytes), Track 2: 2 sectors AUDIO (2 * 2352 bytes)
+        std::ofstream bf(bin_path, std::ios::binary | std::ios::trunc);
+        std::vector<uint8_t> sec0(2048, 0);
+        sec0[0] = 0x01;
+        std::memcpy(sec0.data() + 1, "CD001", 5);
+        std::vector<uint8_t> sec1(2048, 0xA5);
+        bf.write(reinterpret_cast<const char*>(sec0.data()), 2048);
+        bf.write(reinterpret_cast<const char*>(sec1.data()), 2048);
+
+        // Track 2 audio (constant +16000 PCM sample)
+        std::vector<uint8_t> aud(2 * 2352, 0);
+        for (size_t i = 0; i < aud.size(); i += 4) {
+            aud[i] = 0x80; aud[i + 1] = 0x3E;      // +16000 LE
+            aud[i + 2] = 0x80; aud[i + 3] = 0x3E;  // +16000 LE
+        }
+        bf.write(reinterpret_cast<const char*>(aud.data()), static_cast<std::streamsize>(aud.size()));
+    }
+    {
+        std::ofstream cf(cue_path, std::ios::trunc);
+        cf << "FILE \"amiga_emu_test_disc.bin\" BINARY\n";
+        cf << "  TRACK 01 MODE1/2048\n";
+        cf << "    INDEX 01 00:00:00\n";
+        cf << "  TRACK 02 AUDIO\n";
+        cf << "    INDEX 01 00:00:02\n";
+    }
+
+    amiga::Amiga500 a1200;
+    a1200.set_model(amiga::AmigaModel::A1200);
+    EXPECT_EQ(a1200.gayle_ide().attach_cdrom(cue_path), true);
+    EXPECT_EQ(a1200.gayle_ide().cdrom_attached(), true);
+    EXPECT_EQ(a1200.gayle_ide().cdrom().tracks().size(), size_t{2});
+
+    // Select Slave (Unit 1 = 0xB0) on Gayle IDE ($DA2000)
+    a1200.bus().write8(0x00DA2018u, 0xB0u);
+    // ATA IDENTIFY DEVICE (0xEC) must abort with ATAPI signature 0x14 / 0xEB
+    a1200.bus().write8(0x00DA201Cu, 0xECu);
+    EXPECT_EQ(a1200.bus().read8(0x00DA2010u), 0x14u);  // cyl_low
+    EXPECT_EQ(a1200.bus().read8(0x00DA2014u), 0xEBu);  // cyl_high
+
+    // ATAPI IDENTIFY PACKET DEVICE (0xA1)
+    a1200.bus().write8(0x00DA201Cu, 0xA1u);
+    const uint16_t id0 = a1200.bus().read16(0x00DA2000u);
+    EXPECT_EQ(id0, 0x8580u);
+    for (int i = 1; i < 256; ++i) {
+        (void)a1200.bus().read16(0x00DA2000u);
+    }
+
+    // ATAPI PACKET (0xA0) -> READ(10) LBA 0, 1 sector
+    a1200.bus().write8(0x00DA201Cu, 0xA0u);
+    const uint16_t cdb_read[6] = {0x2800u, 0x0000u, 0x0000u, 0x0000u, 0x0100u, 0x0000u};
+    for (uint16_t w : cdb_read) {
+        a1200.bus().write16(0x00DA2000u, w);
+    }
+    EXPECT_EQ(a1200.bus().read16(0x00DA2000u), 0x0143u);  // 0x01, 'C'
+    EXPECT_EQ(a1200.bus().read16(0x00DA2000u), 0x4430u);  // 'D', '0'
+    for (int i = 2; i < 1024; ++i) {
+        (void)a1200.bus().read16(0x00DA2000u);
+    }
+
+    // ATAPI PACKET -> PLAY AUDIO(10) LBA 2, 2 sectors + mix_cdda_audio
+    a1200.bus().write8(0x00DA201Cu, 0xA0u);
+    const uint16_t cdb_play[6] = {0x4500u, 0x0000u, 0x0002u, 0x0000u, 0x0200u, 0x0000u};
+    for (uint16_t w : cdb_play) {
+        a1200.bus().write16(0x00DA2000u, w);
+    }
+    EXPECT_EQ(a1200.gayle_ide().cdrom().is_playing_audio(), true);
+    float stereo[128 * 2]{};
+    a1200.gayle_ide().cdrom().mix_cdda_audio(stereo, 128, 48000);
+    EXPECT_EQ((stereo[0] > 0.1f && stereo[1] > 0.1f), true);
+
+    a1200.gayle_ide().detach_cdrom();
+    std::remove(cue_path.c_str());
+    std::remove(bin_path.c_str());
+}
+
+void test_cd32_akiko_c2p_nvram_and_pad() {
+    std::printf("Running test_cd32_akiko_c2p_nvram_and_pad...\n");
+    amiga::Amiga500 cd32;
+    cd32.set_model(amiga::AmigaModel::CD32);
+    EXPECT_EQ(cd32.bus().read32(0x00B80000u), 0xC0CACAFEu);
+
+    // 1. Akiko Chunky-to-Planar (C2P) at $B80038
+    // Write 32 pixels all with value 0xAA (binary 10101010: odd planes = 1, even planes = 0)
+    for (int i = 0; i < 8; ++i) {
+        cd32.bus().write32(0x00B80038u, 0xAAAAAAAAu);
+    }
+    EXPECT_EQ(cd32.bus().read32(0x00B80038u), 0x00000000u);  // Plane 0
+    EXPECT_EQ(cd32.bus().read32(0x00B80038u), 0xFFFFFFFFu);  // Plane 1
+    EXPECT_EQ(cd32.bus().read32(0x00B80038u), 0x00000000u);  // Plane 2
+    EXPECT_EQ(cd32.bus().read32(0x00B80038u), 0xFFFFFFFFu);  // Plane 3
+
+    // 2. Akiko I2C NVRAM ($B80030: bit7=SCL, bit6=SDA)
+    auto i2c_set = [&](bool scl, bool sda) {
+        cd32.bus().write8(0x00B80030u, static_cast<uint8_t>((scl ? 0x80u : 0u) | (sda ? 0x40u : 0u)));
+    };
+    auto i2c_send_byte = [&](uint8_t b) {
+        for (int bit = 7; bit >= 0; --bit) {
+            const bool d = ((b >> bit) & 1u) != 0u;
+            i2c_set(false, d);
+            i2c_set(true, d);
+        }
+        i2c_set(false, true);
+        i2c_set(true, true);  // 9th ACK clock
+    };
+    i2c_set(true, true);
+    i2c_set(true, false);   // START
+    i2c_send_byte(0xA0u);   // Write device 0
+    i2c_send_byte(0x10u);   // Word addr 0x10
+    i2c_send_byte(0x5Au);   // Data 0x5A
+    i2c_set(false, false);
+    i2c_set(true, false);
+    i2c_set(true, true);    // STOP
+    EXPECT_EQ(cd32.akiko().nvram()[0x10u], 0x5Au);
+
+    // 3. CD32 7-button pad serial shift via POTGO / POTGOR / CIA-A PRA
+    // Buttons: Red (bit 1) | Yellow (bit 2) | Play (bit 6) = 0x0046
+    cd32.custom().set_cd32_pad(1, 0x0046u);
+    cd32.bus().write16(0x00DFF034u, 0x2000u);  // POTGO: OUTRX=1, DATRX=0 -> shift mode
+    cd32.bus().write8(0x00BFE201u, 0xC0u);     // CIA-A DDRA: bits 6..7 output
+    bool seq[9]{};
+    for (int i = 0; i < 9; ++i) {
+        const uint16_t pot = cd32.bus().read16(0x00DFF016u);
+        seq[i] = (pot & 0x4000u) != 0u;  // active-low: false = pressed
+        cd32.bus().write8(0x00BFE001u, 0x00u);
+        cd32.bus().write8(0x00BFE001u, 0x80u);  // clock bit 7
+    }
+    EXPECT_EQ(seq[0], true);   // Blue released
+    EXPECT_EQ(seq[1], false);  // Red pressed
+    EXPECT_EQ(seq[2], false);  // Yellow pressed
+    EXPECT_EQ(seq[3], true);   // Green released
+    EXPECT_EQ(seq[4], true);   // Forward released
+    EXPECT_EQ(seq[5], true);   // Reverse released
+    EXPECT_EQ(seq[6], false);  // Play pressed
+    EXPECT_EQ(seq[7], true);   // ID bit 1
+    EXPECT_EQ(seq[8], false);  // ID bit 0
+
+    // 4. Boot real CD32 Kickstart + Extended ROM if present on host
+    const std::string cd32_rom = "/Users/tomasz/AmigaEmu/Kickstart/amiga-os-310-cd32.rom";
+    const std::string cd32_ext = "/Users/tomasz/AmigaEmu/Kickstart/amiga-os-310-cd32-ext.rom";
+    std::vector<uint8_t> r1, r2;
+    if (amiga::load_kickstart_file(cd32_rom, r1) && amiga::load_kickstart_file(cd32_ext, r2)) {
+        EXPECT_EQ(cd32.load_rom(r1.data(), r1.size()), true);
+        EXPECT_EQ(cd32.load_ext_rom(r2.data(), r2.size()), true);
+        cd32.reset();
+        for (int i = 0; i < 5; ++i) {
+            cd32.step_frame();
+        }
+        EXPECT_EQ((cd32.cpu().pc() >= 0x00E00000u || cd32.cpu().pc() < 0x00200000u), true);
+    }
+}
+
+void test_joystick_and_cd32_controller_regression() {
+    std::printf("Running test_joystick_and_cd32_controller_regression...\n");
+
+    // 1. CIA-A PRA ($BFE001) active-low /FIR1 (bit 7) & /FIR0 (bit 6), immediate sync, and cross-sync
+    {
+        amiga::Amiga500 cd32;
+        cd32.set_model(amiga::AmigaModel::CD32);
+        cd32.reset();
+
+        // Initially released: both /FIR0 (bit 6) and /FIR1 (bit 7) are high (1)
+        EXPECT_EQ((cd32.bus().read8(0x00BFE001u) & 0xC0u), 0xC0u);
+
+        // set_joystick_port updates CIA-A PRA immediately (without step_instruction) and syncs CD32 Blue/Red
+        cd32.set_joystick_port(1, true, false, false, false, true, false);
+        EXPECT_EQ((cd32.bus().read8(0x00BFE001u) & 0xC0u), 0x40u);  // /FIR1 = 0, /FIR0 = 1
+        EXPECT_EQ(cd32.custom().cd32_pad_buttons(1), 0x0002u);       // Red synced
+
+        cd32.set_joystick_port(0, false, true, false, false, true, true);
+        EXPECT_EQ((cd32.bus().read8(0x00BFE001u) & 0xC0u), 0x00u);  // /FIR1 = 0, /FIR0 = 0
+        EXPECT_EQ(cd32.custom().cd32_pad_buttons(0), 0x0003u);       // Blue | Red synced
+
+        // set_cd32_pad updates CIA-A PRA /FIRx (Red = 0x0002) and POTGOR Blue (0x0001) immediately
+        cd32.set_joystick_port(0, false, false, false, false, false, false);
+        cd32.set_joystick_port(1, false, false, false, false, false, false);
+        EXPECT_EQ((cd32.bus().read8(0x00BFE001u) & 0xC0u), 0xC0u);
+
+        cd32.set_cd32_pad(1, 0x0046u);  // Red (0x0002) | Yellow (0x0004) | Play (0x0040)
+        EXPECT_EQ((cd32.bus().read8(0x00BFE001u) & 0xC0u), 0x40u);  // /FIR1 = 0
+        EXPECT_EQ((cd32.bus().read16(0x00DFF016u) & 0x4400u), 0x4400u);  // Blue not pressed
+
+        // Cross-sync: set_joystick_port updates 0x0003 (Blue/Red) while preserving 0x007C (Yellow|Play = 0x0044)
+        cd32.set_joystick_port(1, false, false, false, false, false, true);  // fire=false, fire2=true
+        EXPECT_EQ(cd32.custom().cd32_pad_buttons(1), 0x0045u);               // Blue | Yellow | Play
+        EXPECT_EQ((cd32.bus().read8(0x00BFE001u) & 0xC0u), 0xC0u);           // /FIR1 released
+        EXPECT_EQ((cd32.bus().read16(0x00DFF016u) & 0x4400u), 0x0400u);      // Port 1 Fire2/Blue low
+
+        // Same preservation check on Port 0
+        cd32.set_cd32_pad(0, 0x0028u);  // Green (0x0008) | Reverse (0x0020)
+        EXPECT_EQ((cd32.bus().read8(0x00BFE001u) & 0x40u), 0x40u);
+        cd32.set_joystick_port(0, false, false, false, false, true, false);
+        EXPECT_EQ(cd32.custom().cd32_pad_buttons(0), 0x002Au);               // Red | Green | Reverse
+        EXPECT_EQ((cd32.bus().read8(0x00BFE001u) & 0x40u), 0x00u);           // /FIR0 = 0
+    }
+
+    // 2. POTGO ($DFF034) / POTGOR ($DFF016) driven-low pin reflection, 8-bit write8 merging, and non-shift Fire2/Blue
+    {
+        amiga::Amiga500 cd32;
+        cd32.set_model(amiga::AmigaModel::CD32);
+        cd32.reset();
+
+        cd32.bus().write16(0x00DFF034u, 0xFF00u);
+        EXPECT_EQ(cd32.bus().read16(0x00DFF016u), 0xFF00u);
+
+        // Individual driven-low output pins: DATLX (0x0100), DATLY (0x0400), DATRX (0x1000), DATRY (0x4000)
+        cd32.bus().write16(0x00DFF034u, 0x0200u);
+        EXPECT_EQ(cd32.bus().read16(0x00DFF016u), 0xFE00u);
+        cd32.bus().write16(0x00DFF034u, 0x0800u);
+        EXPECT_EQ(cd32.bus().read16(0x00DFF016u), 0xFB00u);
+        cd32.bus().write16(0x00DFF034u, 0x2000u);
+        EXPECT_EQ(cd32.bus().read16(0x00DFF016u), 0xEF00u);
+        cd32.bus().write16(0x00DFF034u, 0x8000u);
+        EXPECT_EQ(cd32.bus().read16(0x00DFF016u), 0xBF00u);
+        cd32.bus().write16(0x00DFF034u, 0xAA00u);
+        EXPECT_EQ(cd32.bus().read16(0x00DFF016u), 0xAA00u);
+
+        // 8-bit write8 byte-merging on $DFF034 (even) and $DFF035 (odd)
+        cd32.bus().write16(0x00DFF034u, 0x20A5u);
+        EXPECT_EQ(cd32.custom().potgo(), 0x20A5u);
+        EXPECT_EQ(cd32.custom().cd32_shift_mode(1), true);
+
+        cd32.bus().write8(0x00DFF035u, 0x5Au);  // Odd byte preserves high byte 0x20 & shift mode
+        EXPECT_EQ(cd32.custom().potgo(), 0x205Au);
+        EXPECT_EQ(cd32.custom().cd32_shift_mode(1), true);
+        EXPECT_EQ((cd32.bus().read16(0x00DFF016u) & 0x1000u), 0x0000u);  // DATRX driven low
+
+        cd32.bus().write8(0x00DFF034u, 0xFFu);  // Even byte preserves low byte 0x5A, exits shift mode
+        EXPECT_EQ(cd32.custom().potgo(), 0xFF5Au);
+        EXPECT_EQ(cd32.custom().cd32_shift_mode(1), false);
+        EXPECT_EQ(cd32.bus().read16(0x00DFF016u), 0xFF00u);
+
+        // Non-shift Fire 2 / Blue button reporting on POTGOR (0x4000 port 1, 0x0400 port 0)
+        cd32.set_cd32_pad(1, 0x0001u);  // Port 1 Blue
+        EXPECT_EQ(cd32.bus().read16(0x00DFF016u), 0xBF00u);
+        cd32.set_cd32_pad(0, 0x0001u);  // Port 0 Blue
+        EXPECT_EQ(cd32.bus().read16(0x00DFF016u), 0xBB00u);
+        cd32.set_cd32_pad(0, 0x0000u);
+        cd32.set_cd32_pad(1, 0x0000u);
+        EXPECT_EQ(cd32.bus().read16(0x00DFF016u), 0xFF00u);
+    }
+
+    // 3. CD32 9-bit serial shift register protocol: PRA & DDRA open-drain clocking (with Red held!) + reset()
+    {
+        amiga::Amiga500 cd32;
+        cd32.set_model(amiga::AmigaModel::CD32);
+        cd32.reset();
+
+        auto read_shift_via_ddra = [&](int port, uint16_t potgo_val) -> uint16_t {
+            const uint8_t clk_bit = (port == 0) ? 0x40u : 0x80u;
+            const uint16_t dat_mask = (port == 0) ? 0x0400u : 0x4000u;
+            cd32.bus().write8(0x00BFE201u, 0x00u);       // DDRA: inputs (pull-up high)
+            cd32.bus().write8(0x00BFE001u, 0x00u);       // PRA output latch = 0 for open-drain low
+            cd32.bus().write16(0x00DFF034u, potgo_val);  // Enter shift mode
+
+            // In shift mode with DDRA clk_bit=0, PRA clk_bit must read 1 even if Red (0x0002) is held!
+            EXPECT_EQ((cd32.bus().read8(0x00BFE001u) & clk_bit), clk_bit);
+
+            uint16_t observed = 0;
+            for (int bit = 0; bit < 9; ++bit) {
+                const bool high = (cd32.bus().read16(0x00DFF016u) & dat_mask) != 0u;
+                if (!high) {
+                    observed |= static_cast<uint16_t>(1u << bit);  // bit=1 means active-low asserted
+                }
+                cd32.bus().write8(0x00BFE201u, clk_bit);  // Drive clock low (DDRA=1, PRA=0)
+                cd32.bus().write8(0x00BFE201u, 0x00u);    // Release clock (DDRA=0 -> pull-up 0->1 edge)
+            }
+            cd32.bus().write16(0x00DFF034u, 0xFF00u);     // Exit shift mode
+            return observed;
+        };
+
+        auto read_shift_via_pra = [&](int port, uint16_t potgo_val) -> uint16_t {
+            const uint8_t clk_bit = (port == 0) ? 0x40u : 0x80u;
+            const uint16_t dat_mask = (port == 0) ? 0x0400u : 0x4000u;
+            cd32.bus().write8(0x00BFE201u, clk_bit);     // DDRA: clock pin output
+            cd32.bus().write8(0x00BFE001u, clk_bit);     // Clock idle high
+            cd32.bus().write16(0x00DFF034u, potgo_val);
+
+            uint16_t observed = 0;
+            for (int bit = 0; bit < 9; ++bit) {
+                const bool high = (cd32.bus().read16(0x00DFF016u) & dat_mask) != 0u;
+                if (!high) {
+                    observed |= static_cast<uint16_t>(1u << bit);
+                }
+                cd32.bus().write8(0x00BFE001u, 0x00u);
+                cd32.bus().write8(0x00BFE001u, clk_bit);  // 0->1 clock edge
+            }
+            cd32.bus().write16(0x00DFF034u, 0xFF00u);
+            cd32.bus().write8(0x00BFE201u, 0x00u);
+            return observed;
+        };
+
+        // Expected 9-bit active-low pattern: bits 0..6 = buttons, bit 7 = high (0 in active-low), bit 8 = low (1 in active-low = 0x0100)
+        // Verify each of the 7 buttons individually AND while Red (0x0002) is actively held via DDRA clocking!
+        for (int b = 0; b < 7; ++b) {
+            const uint16_t single_btn = static_cast<uint16_t>(1u << b);
+            cd32.set_cd32_pad(1, single_btn);
+            EXPECT_EQ(read_shift_via_pra(1, 0x2000u), static_cast<uint16_t>(0x0100u | single_btn));
+            EXPECT_EQ(read_shift_via_ddra(1, 0x6F00u), static_cast<uint16_t>(0x0100u | single_btn));
+
+            // Now hold Red (0x0002) simultaneously and clock via DDRA (0x6F00 & 0x2000)
+            const uint16_t with_red = static_cast<uint16_t>(single_btn | 0x0002u);
+            cd32.set_cd32_pad(1, with_red);
+            EXPECT_EQ(read_shift_via_ddra(1, 0x6F00u), static_cast<uint16_t>(0x0100u | with_red));
+            EXPECT_EQ(read_shift_via_ddra(1, 0x2000u), static_cast<uint16_t>(0x0100u | with_red));
+        }
+
+        // Combined patterns & all 7 buttons pressed simultaneously (0x007F) on both Port 1 and Port 0
+        for (uint16_t mask : {uint16_t{0x0000u}, uint16_t{0x0055u}, uint16_t{0x002Au}, uint16_t{0x007Fu}}) {
+            cd32.set_cd32_pad(1, mask);
+            EXPECT_EQ(read_shift_via_ddra(1, 0x6F00u), static_cast<uint16_t>(0x0100u | mask));
+            cd32.set_cd32_pad(0, mask);
+            EXPECT_EQ(read_shift_via_ddra(0, 0x0200u), static_cast<uint16_t>(0x0100u | mask));
+        }
+
+        // Verify reset() clears potgo_, cd32_pad_buttons_, cd32_shift_idx_, and cd32_shift_mode_
+        cd32.set_cd32_pad(0, 0x007Fu);
+        cd32.set_cd32_pad(1, 0x007Fu);
+        cd32.bus().write16(0x00DFF034u, 0x2200u);  // Both ports in shift mode
+        cd32.bus().write8(0x00BFE201u, 0xC0u);
+        cd32.bus().write8(0x00BFE001u, 0x00u);
+        cd32.bus().write8(0x00BFE001u, 0xC0u);     // Advance shift index to 1
+        EXPECT_EQ(cd32.custom().cd32_shift_mode(0), true);
+        EXPECT_EQ(cd32.custom().cd32_shift_mode(1), true);
+
+        cd32.reset();
+        EXPECT_EQ(cd32.custom().potgo(), 0xFF00u);
+        EXPECT_EQ(cd32.custom().cd32_pad_buttons(0), 0u);
+        EXPECT_EQ(cd32.custom().cd32_pad_buttons(1), 0u);
+        EXPECT_EQ(cd32.custom().cd32_shift_mode(0), false);
+        EXPECT_EQ(cd32.custom().cd32_shift_mode(1), false);
+        EXPECT_EQ((cd32.bus().read8(0x00BFE001u) & 0xC0u), 0xC0u);
+
+        // Re-entering shift mode after reset must start cleanly at shift index 0 (no buttons pressed -> 0x0100)
+        EXPECT_EQ(read_shift_via_ddra(1, 0x6F00u), 0x0100u);
+    }
+
+    // 4. 68k CPU execution test: reading $BFE001 and DDRA-clocked CD32 shift register with Red+Blue+Play held
+    {
+        std::vector<uint8_t> rom(256u * 1024u, 0xFFu);
+        write_be32(rom, 0x000000u, 0x00080000u);  // SSP
+        write_be32(rom, 0x000004u, 0x00F80100u);  // PC
+
+        uint32_t p = 0x0100u;
+        auto emit16 = [&](uint16_t w) { write_be16(rom, p, w); p += 2u; };
+        auto emit32 = [&](uint32_t l) { write_be32(rom, p, l); p += 4u; };
+
+        // Disable OVL: DDRA = $03, PRA = $00
+        emit16(0x13FCu); emit16(0x0003u); emit32(0x00BFE201u);  // MOVE.B #$03, $BFE201
+        emit16(0x13FCu); emit16(0x0000u); emit32(0x00BFE001u);  // MOVE.B #$00, $BFE001
+        // Sample CIA-A PRA into Chip RAM $000100 before entering shift mode
+        emit16(0x13F9u); emit32(0x00BFE001u); emit32(0x00000100u);  // MOVE.B $BFE001, $000100
+        // Enter CD32 shift mode on Port 1: POTGO = $6F00
+        emit16(0x33FCu); emit16(0x6F00u); emit32(0x00DFF034u);      // MOVE.W #$6F00, $DFF034
+        // Sample CIA-A PRA into Chip RAM $000101 during shift mode (bit 7 must stay high!)
+        emit16(0x13F9u); emit32(0x00BFE001u); emit32(0x00000101u);  // MOVE.B $BFE001, $000101
+        // Clock 9 bits via DDRA ($83 <-> $03) into Chip RAM $000110..$000120
+        emit16(0x41F9u); emit32(0x00000110u);                      // LEA $000110, A0
+        emit16(0x7208u);                                            // MOVEQ #8, D1
+        const uint32_t loop_pc = 0x00F80000u + p;
+        emit16(0x30F9u); emit32(0x00DFF016u);                      // MOVE.W $DFF016, (A0)+
+        emit16(0x13FCu); emit16(0x0083u); emit32(0x00BFE201u);      // MOVE.B #$83, $BFE201
+        emit16(0x13FCu); emit16(0x0003u); emit32(0x00BFE201u);      // MOVE.B #$03, $BFE201
+        const int16_t disp = static_cast<int16_t>(static_cast<int32_t>(loop_pc) - static_cast<int32_t>(0x00F80000u + p + 2u));
+        emit16(0x51C9u); emit16(static_cast<uint16_t>(disp));       // DBF D1, loop
+        emit16(0x33FCu); emit16(0xFF00u); emit32(0x00DFF034u);      // MOVE.W #$FF00, $DFF034
+        emit16(0x4E72u); emit16(0x2700u);                           // STOP #$2700
+
+        amiga::Amiga500 cd32;
+        cd32.set_model(amiga::AmigaModel::CD32);
+        EXPECT_EQ(cd32.load_rom(rom.data(), rom.size()), true);
+        cd32.reset();
+        // Hold Blue (0x0001) | Red (0x0002) | Play (0x0040) = 0x0043
+        cd32.set_cd32_pad(1, 0x0043u);
+
+        for (int i = 0; i < 64 && !cd32.cpu().halted(); ++i) {
+            cd32.step_instruction();
+        }
+        EXPECT_EQ(cd32.cpu().halted(), true);
+        EXPECT_EQ((cd32.bus().read8(0x000100u) & 0x80u), 0x00u);  // /FIR1 low before shift mode
+        EXPECT_EQ((cd32.bus().read8(0x000101u) & 0x80u), 0x80u);  // Pin 6 pulled high in shift mode
+
+        uint16_t sampled = 0;
+        for (uint32_t i = 0; i < 9u; ++i) {
+            const uint16_t pot = cd32.bus().read16(0x000110u + i * 2u);
+            if ((pot & 0x4000u) == 0u) {
+                sampled |= static_cast<uint16_t>(1u << i);
+            }
+        }
+        EXPECT_EQ(sampled, 0x0143u);  // Blue (0) | Red (1) | Play (6) | ID0 (8)
+    }
+}
+
+void test_cd32_akiko_subcode_q_and_arf() {
+    std::printf("Running test_cd32_akiko_subcode_q_and_arf...\n");
+
+    const std::string bin_path = "/tmp/amiga_emu_cd32_q_test.bin";
+    const std::string cue_path = "/tmp/amiga_emu_cd32_q_test.cue";
+    const std::string arf_path = "/tmp/amiga_emu_cd32_test.arf";
+    {
+        std::ofstream bf(bin_path, std::ios::binary | std::ios::trunc);
+        std::vector<uint8_t> data(2 * 2048, 0);
+        bf.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        std::vector<uint8_t> aud(10 * 2352, 0);
+        bf.write(reinterpret_cast<const char*>(aud.data()), static_cast<std::streamsize>(aud.size()));
+    }
+    {
+        std::ofstream cf(cue_path, std::ios::trunc);
+        cf << "FILE \"amiga_emu_cd32_q_test.bin\" BINARY\n";
+        cf << "  TRACK 01 MODE1/2048\n";
+        cf << "    INDEX 01 00:00:00\n";
+        cf << "  TRACK 02 AUDIO\n";
+        cf << "    INDEX 01 00:00:02\n";
+    }
+
+    amiga::Amiga500 cd32;
+    cd32.set_model(amiga::AmigaModel::CD32);
+    cd32.reset();
+    cd32.bus().set_cd32_ovl(false);  // Unmap Kickstart overlay so $00010000 accesses Chip RAM
+    EXPECT_EQ(cd32.gayle_ide().attach_cdrom(cue_path), true);
+
+    // 1. Akiko TX command 0x06 (Subcode Q) while playing Track 2 audio at LBA 2
+    const uint8_t cdb_play[12] = {0x45, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00};
+    std::vector<uint8_t> cdb_out;
+    EXPECT_EQ(cd32.gayle_ide().cdrom().execute_cdb(cdb_play, cdb_out), true);
+    EXPECT_EQ(cd32.gayle_ide().cdrom().is_playing_audio(), true);
+    EXPECT_EQ(cd32.gayle_ide().cdrom().current_lba(), 2u);
+
+    // Set up Akiko TX/RX ring buffers in Chip RAM ($B80014 sets rx_addr = $10000, tx_addr = $10200)
+    const uint32_t rx_addr = 0x00010000u;
+    const uint32_t tx_addr = rx_addr + 0x200u;
+    cd32.bus().write32(0x00B80014u, rx_addr);      // RX_ADDR (tx_addr = rx_addr + 0x200)
+    cd32.bus().write32(0x00B80024u, 0x18000000u);  // CFG_TXEN (bit 28) | CFG_RXEN (bit 27)
+
+    // Write TX command 0x06 (2 bytes: 0x06, checksum 0xF9 -> sum 0xFF) at tx_addr + 0, then advance tx_head = 2
+    cd32.bus().write8(tx_addr + 0u, 0x06u);
+    cd32.bus().write8(tx_addr + 1u, 0xF9u);
+    cd32.bus().write8(0x00B8001Du, 0x02u);  // tx_head = 2
+
+    // RX buffer should receive 16 bytes (15 + checksum):
+    // [0]=0x06, [1]=status, [2]=0, [3]=0x01 (audio), [4]=0x02 (track 2 BCD), [5]=0x01 (index 1)
+    // rel_lba = 0 -> 00:00:00; abs_lba = 2 + 150 = 152 -> 00:02:02 (BCD: 0x00, 0x02, 0x02)
+    EXPECT_EQ(cd32.bus().read8(rx_addr + 0u), 0x06u);
+    EXPECT_EQ(cd32.bus().read8(rx_addr + 3u), 0x01u);
+    EXPECT_EQ(cd32.bus().read8(rx_addr + 4u), 0x02u);
+    EXPECT_EQ(cd32.bus().read8(rx_addr + 5u), 0x01u);
+    EXPECT_EQ(cd32.bus().read8(rx_addr + 6u), 0x00u);
+    EXPECT_EQ(cd32.bus().read8(rx_addr + 7u), 0x00u);
+    EXPECT_EQ(cd32.bus().read8(rx_addr + 8u), 0x00u);
+    EXPECT_EQ(cd32.bus().read8(rx_addr + 10u), 0x00u);
+    EXPECT_EQ(cd32.bus().read8(rx_addr + 11u), 0x02u);
+    EXPECT_EQ(cd32.bus().read8(rx_addr + 12u), 0x02u);
+
+    // 2. CD32 .arf v2 save & restore (preserves CD32 model, cd32_ovl, CD path, and Akiko state)
+    EXPECT_EQ(cd32.save_arf_file(arf_path), true);
+
+    amiga::Amiga500 restored;
+    EXPECT_EQ(restored.load_arf_file(arf_path), true);
+    EXPECT_EQ(static_cast<int>(restored.model()), static_cast<int>(amiga::AmigaModel::CD32));
+    EXPECT_EQ(restored.bus().cd32_ovl(), false);
+    EXPECT_EQ(restored.gayle_ide().cdrom_attached(), true);
+    EXPECT_EQ(restored.gayle_ide().cdrom().disc_path() == cue_path, true);
+    EXPECT_EQ(restored.akiko().capture_state().tx_addr, tx_addr);
+    EXPECT_EQ(restored.akiko().capture_state().rx_addr, rx_addr);
+
+    restored.gayle_ide().detach_cdrom();
+    cd32.gayle_ide().detach_cdrom();
+    std::remove(arf_path.c_str());
+    std::remove(cue_path.c_str());
+    std::remove(bin_path.c_str());
+}
+
+void test_cd32_fmv_mpeg_decoder_and_autoconfig() {
+    std::printf("Running test_cd32_fmv_mpeg_decoder_and_autoconfig...\n");
+
+    amiga::Amiga500 cd32;
+    cd32.set_model(amiga::AmigaModel::CD32);
+    cd32.set_cd32_fmv_enabled(true);
+
+    std::vector<uint8_t> fmv_rom;
+    const std::string fmv_path = "/Users/tomasz/AmigaEmu/Kickstart/amiga-crt-310-cd32-fmv.rom";
+    if (!amiga::load_kickstart_file(fmv_path, fmv_rom)) {
+        fmv_rom.assign(256u * 1024u, 0xFFu);
+        fmv_rom[0] = 0x11u;
+        fmv_rom[1] = 0x14u;
+    }
+    EXPECT_EQ(fmv_rom.size(), size_t{262144});
+    EXPECT_EQ(cd32.load_cd32_fmv_rom(fmv_rom.data(), fmv_rom.size()), true);
+    cd32.reset();
+
+    // 1. Zorro II AutoConfig at $E80000: er_Type=0xD5, er_Product=0x6A, Manufacturer=0x0202
+    auto dec_inv_byte = [&](uint32_t off) -> uint8_t {
+        const uint8_t hi = static_cast<uint8_t>((~cd32.bus().read8(0x00E80000u + off) >> 4) & 0x0Fu);
+        const uint8_t lo = static_cast<uint8_t>((~cd32.bus().read8(0x00E80000u + off + 2u) >> 4) & 0x0Fu);
+        return static_cast<uint8_t>((hi << 4) | lo);
+    };
+    EXPECT_EQ(cd32.bus().read8(0x00E80000u) & 0xF0u, 0xD0u);
+    EXPECT_EQ(cd32.bus().read8(0x00E80002u) & 0xF0u, 0x50u);
+    EXPECT_EQ(dec_inv_byte(0x04u), 0x6Au);  // Product 106
+    EXPECT_EQ(dec_inv_byte(0x10u), 0x02u);  // Manufacturer 0x0202
+    EXPECT_EQ(dec_inv_byte(0x14u), 0x02u);
+
+    // Configure FMV board at $00200000
+    cd32.bus().write8(0x00E80048u, 0x20u);
+    EXPECT_EQ(cd32.cd32_fmv().configured(), true);
+    EXPECT_EQ(cd32.cd32_fmv().base_address(), 0x00200000u);
+
+    // 2. Verify ROM (+0x000000) & 512 KB DRAM (+0x080000)
+    EXPECT_EQ(cd32.bus().read8(0x00200000u), fmv_rom[0]);
+    EXPECT_EQ(cd32.bus().read8(0x00200001u), fmv_rom[1]);
+    cd32.bus().write16(0x00280000u, 0xCAFEu);
+    EXPECT_EQ(cd32.bus().read16(0x00280000u), 0xCAFEu);
+
+    // 3. Verify I/O (+0x040000), CL450 (+0x070000) commands & INT6 IRQ
+    cd32.bus().write16(0x00240000u, 0x4000u);  // Enable video path
+    EXPECT_EQ((cd32.bus().read16(0x00240000u) & 0x4C00u), 0x4C00u);  // Video + FIFOs ready
+
+    cd32.bus().write16(0x00270002u, 0x0000u);  // SetWindow X=0
+    cd32.bus().write16(0x00270004u, 0x0000u);  // SetWindow Y=0
+    cd32.bus().write16(0x00270006u, 352u);     // SetWindow W=352
+    cd32.bus().write16(0x00270008u, 288u);     // SetWindow H=288
+    cd32.bus().write16(0x00270056u, 0x0406u);  // CL_SetWindow
+    EXPECT_EQ(cd32.cd32_fmv().irq_pending(), true);
+    EXPECT_EQ((cd32.bus().read16(0x00240000u) & 0x8000u), 0x8000u);  // CL450INT_
+    EXPECT_EQ(cd32.bus().read16(0x0027009Cu), 0x0406u);  // HOST_intvecr clears IRQ
+    EXPECT_EQ(cd32.cd32_fmv().irq_pending(), false);
+
+    // 4. Boot real CD32 Kickstart + Ext ROM + FMV ROM if present on host
+    const std::string cd32_rom = "/Users/tomasz/AmigaEmu/Kickstart/amiga-os-310-cd32.rom";
+    const std::string cd32_ext = "/Users/tomasz/AmigaEmu/Kickstart/amiga-os-310-cd32-ext.rom";
+    std::vector<uint8_t> r1, r2;
+    if (amiga::load_kickstart_file(cd32_rom, r1) && amiga::load_kickstart_file(cd32_ext, r2)) {
+        EXPECT_EQ(cd32.load_rom(r1.data(), r1.size()), true);
+        EXPECT_EQ(cd32.load_ext_rom(r2.data(), r2.size()), true);
+        cd32.reset();
+        for (int i = 0; i < 10; ++i) {
+            cd32.step_frame();
+        }
+        EXPECT_EQ((cd32.cpu().pc() >= 0x00E00000u || cd32.cpu().pc() < 0x00300000u), true);
+    }
+}
+
 int main() {
     test_ovl_boot_and_cia_irq();
     test_zorro2_fast_ram_autoconfig();
@@ -2391,6 +3022,12 @@ int main() {
     test_fat_gary_bus_error_and_native_ide();
     test_ipf_format_and_drive_mechanics();
     test_a2065_zorro2_ethernet_and_slirp();
+    test_midi_uart_and_toccata_ahi();
+    test_atapi_cdrom_and_cdda();
+    test_cd32_akiko_c2p_nvram_and_pad();
+    test_joystick_and_cd32_controller_regression();
+    test_cd32_akiko_subcode_q_and_arf();
+    test_cd32_fmv_mpeg_decoder_and_autoconfig();
 
     if (g_failures == 0) {
         std::printf("All Amiga boot tests passed.\n");

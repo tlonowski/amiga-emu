@@ -7,6 +7,7 @@ final class AmigaAudioOutput {
     private var scratch = [Float](repeating: 0, count: 4096 * 2)
     private var lastL: Float = 0
     private var lastR: Float = 0
+    var onAudioSamples: ((UnsafePointer<Float>, Int) -> Void)?
 
     init(machine: OpaquePointer) {
         let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
@@ -20,6 +21,13 @@ final class AmigaAudioOutput {
 
             let got = self.scratch.withUnsafeMutableBufferPointer { buf in
                 Int(amiga_read_audio(machine, buf.baseAddress, frames))
+            }
+            if got > 0, let tap = self.onAudioSamples {
+                self.scratch.withUnsafeBufferPointer { buf in
+                    if let base = buf.baseAddress {
+                        tap(base, got)
+                    }
+                }
             }
 
             let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)

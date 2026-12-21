@@ -21,7 +21,8 @@ void amiga_destroy(AmigaMachine* machine) {
 
 void amiga_set_model(AmigaMachine* machine, int model) {
     if (!machine) return;
-    if (model == 3) machine->a500.set_model(amiga::AmigaModel::A4000);
+    if (model == 4) machine->a500.set_model(amiga::AmigaModel::CD32);
+    else if (model == 3) machine->a500.set_model(amiga::AmigaModel::A4000);
     else if (model == 2) machine->a500.set_model(amiga::AmigaModel::A1200);
     else if (model == 1) machine->a500.set_model(amiga::AmigaModel::A600);
     else machine->a500.set_model(amiga::AmigaModel::A500);
@@ -138,6 +139,28 @@ int amiga_attach_gayle_ide_path(AmigaMachine* machine, const char* path) {
 void amiga_detach_gayle_ide(AmigaMachine* machine) {
     if (machine) {
         machine->a500.gayle_ide().detach();
+    }
+}
+
+int amiga_attach_cdrom_path(AmigaMachine* machine, const char* path) {
+    if (!machine || !path) return 0;
+    return machine->a500.gayle_ide().attach_cdrom(path) ? 1 : 0;
+}
+
+void amiga_detach_cdrom(AmigaMachine* machine) {
+    if (machine) {
+        machine->a500.gayle_ide().detach_cdrom();
+    }
+}
+
+const char* amiga_get_cdrom_path(const AmigaMachine* machine) {
+    if (!machine) return "";
+    return machine->a500.gayle_ide().cdrom().disc_path().c_str();
+}
+
+void amiga_set_cd32_nvram_path(AmigaMachine* machine, const char* path) {
+    if (machine && path) {
+        machine->a500.akiko().set_nvram_path(path);
     }
 }
 
@@ -408,7 +431,12 @@ int amiga_load_picasso_iv_rom_path(AmigaMachine* machine, const char* path) {
 }
 
 size_t amiga_read_audio(AmigaMachine* machine, float* out_stereo, size_t max_frames) {
-    return machine ? machine->a500.custom().read_audio(out_stereo, max_frames) : 0;
+    if (!machine) return 0;
+    const size_t n = machine->a500.custom().read_audio(out_stereo, max_frames);
+    if (n > 0) {
+        machine->a500.gayle_ide().cdrom().mix_cdda_audio(out_stereo, n, 48000);
+    }
+    return n;
 }
 
 void amiga_key_event(AmigaMachine* machine, uint8_t rawkey, int pressed) {
@@ -443,6 +471,12 @@ void amiga_set_joystick(AmigaMachine* machine, int up, int down, int left, int r
 void amiga_set_joystick_port(AmigaMachine* machine, int port, int up, int down, int left, int right, int fire, int fire2) {
     if (machine) {
         machine->a500.set_joystick_port(port, up != 0, down != 0, left != 0, right != 0, fire != 0, fire2 != 0);
+    }
+}
+
+void amiga_set_cd32_pad(AmigaMachine* machine, int port, uint16_t buttons) {
+    if (machine) {
+        machine->a500.set_cd32_pad(port, buttons);
     }
 }
 
@@ -668,4 +702,42 @@ void amiga_set_a2065_inserted(AmigaMachine* machine, int inserted) {
 
 int amiga_get_a2065_inserted(const AmigaMachine* machine) {
     return (machine && machine->a500.a2065_inserted()) ? 1 : 0;
+}
+
+void amiga_set_toccata_enabled(AmigaMachine* machine, int enabled) {
+    if (machine) {
+        machine->a500.set_toccata_enabled(enabled != 0);
+    }
+}
+
+int amiga_get_toccata_enabled(const AmigaMachine* machine) {
+    return (machine && machine->a500.toccata_enabled()) ? 1 : 0;
+}
+
+void amiga_set_cd32_fmv_enabled(AmigaMachine* machine, int enabled) {
+    if (machine) {
+        machine->a500.set_cd32_fmv_enabled(enabled != 0);
+    }
+}
+
+int amiga_get_cd32_fmv_enabled(const AmigaMachine* machine) {
+    return (machine && machine->a500.cd32_fmv_enabled()) ? 1 : 0;
+}
+
+int amiga_load_cd32_fmv_rom_path(AmigaMachine* machine, const char* path) {
+    if (!machine || !path || !*path) return 0;
+    std::vector<uint8_t> data;
+    std::string err;
+    if (!amiga::load_kickstart_file(path, data, &err)) return 0;
+    return machine->a500.load_cd32_fmv_rom(data.data(), data.size()) ? 1 : 0;
+}
+
+size_t amiga_consume_midi_tx(AmigaMachine* machine, uint8_t* dst, size_t max_len) {
+    return machine ? machine->a500.custom().consume_midi_tx(dst, max_len) : 0;
+}
+
+void amiga_push_midi_rx(AmigaMachine* machine, uint8_t byte) {
+    if (machine) {
+        machine->a500.custom().push_midi_rx(byte);
+    }
 }

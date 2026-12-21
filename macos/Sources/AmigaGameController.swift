@@ -14,6 +14,7 @@ final class AmigaGameControllerManager {
         var right = false
         var fire = false
         var fire2 = false
+        var cd32Buttons: UInt16 = 0
     }
 
     private struct HIDDeviceState {
@@ -272,6 +273,15 @@ final class AmigaGameControllerManager {
                 if ext.dpad.right.isPressed || ext.leftThumbstick.xAxis.value > deadzone { st.right = true }
                 if ext.buttonA.isPressed || ext.rightTrigger.isPressed { st.fire = true }
                 if ext.buttonB.isPressed || ext.buttonX.isPressed || ext.leftTrigger.isPressed { st.fire2 = true }
+                var cd32: UInt16 = 0
+                if ext.buttonB.isPressed { cd32 |= 0x0001 }                             // Blue
+                if ext.buttonA.isPressed { cd32 |= 0x0002 }                             // Red
+                if ext.buttonY.isPressed { cd32 |= 0x0004 }                             // Yellow
+                if ext.buttonX.isPressed { cd32 |= 0x0008 }                             // Green
+                if ext.rightShoulder.isPressed || ext.rightTrigger.isPressed { cd32 |= 0x0010 }  // Forward (R1/RT)
+                if ext.leftShoulder.isPressed || ext.leftTrigger.isPressed { cd32 |= 0x0020 }    // Reverse (L1/LT)
+                if ext.buttonMenu.isPressed { cd32 |= 0x0040 }                          // Play/Pause
+                st.cd32Buttons = cd32
             } else if let micro = controller.microGamepad {
                 if micro.dpad.up.isPressed || micro.dpad.yAxis.value > deadzone { st.up = true }
                 if micro.dpad.down.isPressed || micro.dpad.yAxis.value < -deadzone { st.down = true }

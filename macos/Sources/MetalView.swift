@@ -2,6 +2,7 @@ import AppKit
 import Metal
 import MetalKit
 import AmigaCore
+import AmigaInput
 
 final class AmigaMetalView: MTKView, MTKViewDelegate {
     private var commandQueue: MTLCommandQueue!
@@ -18,13 +19,19 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
     var warpMode: Bool = false
     var slomoEnabled: Bool = false
     var slomoFactor: Double = 0.475
-    var joystickMode: Bool = false
+    var joystickMode: Bool {
+        get { inputMapper.joystickMode }
+        set { inputMapper.joystickMode = newValue }
+    }
     var stretchWidescreen: Bool = false
     var crtScanlines: Bool = false
     var onMouseGrabChanged: ((Bool) -> Void)?
+    var onFilesDropped: (([URL], Bool) -> Void)?
+    var onVideoFrame: ((UnsafePointer<UInt32>, Int, Int) -> Void)?
     private var mouseEventMonitor: Any?
     var mouseGrabbed: Bool = false {
         didSet {
+            inputMapper.mouseGrabbed = mouseGrabbed
             guard mouseGrabbed != oldValue else { return }
             if mouseGrabbed {
                 if let src = CGEventSource(stateID: .hidSystemState) {
@@ -63,32 +70,19 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
         CGWarpMouseCursorPosition(centerQuartz)
     }
 
-    private var joyUp = false
-    private var joyDown = false
-    private var joyLeft = false
-    private var joyRight = false
-    private var joyFire = false
-    private var joyFire2 = false
+    private let inputMapper: JoystickInputMapper
     private var hwJoyState = AmigaGameControllerManager.JoyState()
     private var hwPort0State = AmigaGameControllerManager.JoyState()
     var onControllerStatusChanged: ((Int, String?) -> Void)?
     private let gameControllerManager = AmigaGameControllerManager()
-    private var mouseLeft = false
-    private var mouseRight = false
-    private var rightClickPhysical = false
-    private var rightClickCtrl = false
-    private var rightClickKey = false
-    private var rightClickOther = false
     private var rightClickDownAt: CFAbsoluteTime = 0
     private var rightClickReleaseWork: DispatchWorkItem?
 
     private func pushMouseButtons() {
-        mouseRight = rightClickPhysical || rightClickCtrl || rightClickKey || rightClickOther
-        amiga_mouse_buttons(machine, mouseLeft ? 1 : 0, mouseRight ? 1 : 0)
+        inputMapper.pushMouseButtons()
     }
     private var mouseAccX: Double = 0
     private var mouseAccY: Double = 0
-    private var prevModifiers: NSEvent.ModifierFlags = []
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -144,16 +138,16 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
             mouseGrabbed = true
         }
         if event.modifierFlags.contains(.control) {
-            rightClickCtrl = true
+            inputMapper.rightClickCtrl = true
         } else {
-            mouseLeft = true
+            inputMapper.mouseLeft = true
         }
         pushMouseButtons()
     }
 
     override func mouseUp(with event: NSEvent) {
-        mouseLeft = false
-        rightClickCtrl = false
+        inputMapper.mouseLeft = false
+        inputMapper.rightClickCtrl = false
         pushMouseButtons()
     }
 
@@ -162,7 +156,7 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
         rightClickReleaseWork?.cancel()
         rightClickReleaseWork = nil
         rightClickDownAt = CFAbsoluteTimeGetCurrent()
-        rightClickPhysical = true
+        inputMapper.rightClickPhysical = true
         pushMouseButtons()
     }
 
@@ -172,60 +166,35 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
         if elapsed < minHold {
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
-                self.rightClickPhysical = false
+                self.inputMapper.rightClickPhysical = false
                 self.rightClickReleaseWork = nil
                 self.pushMouseButtons()
             }
             rightClickReleaseWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + (minHold - elapsed), execute: work)
         } else {
-            rightClickPhysical = false
+            inputMapper.rightClickPhysical = false
             pushMouseButtons()
         }
     }
 
     override func otherMouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        rightClickOther = true
+        inputMapper.rightClickOther = true
         pushMouseButtons()
     }
 
     override func otherMouseUp(with event: NSEvent) {
-        rightClickOther = false
+        inputMapper.rightClickOther = false
         pushMouseButtons()
     }
 
     func resetJoystickState() {
-        joyUp = false
-        joyDown = false
-        joyLeft = false
-        joyRight = false
-        joyFire = false
-        joyFire2 = false
-        pushJoystickState()
+        inputMapper.resetJoystickState()
     }
 
     private func pushJoystickState() {
-        amiga_set_joystick_port(
-            machine,
-            1,
-            (joyUp || hwJoyState.up) ? 1 : 0,
-            (joyDown || hwJoyState.down) ? 1 : 0,
-            (joyLeft || hwJoyState.left) ? 1 : 0,
-            (joyRight || hwJoyState.right) ? 1 : 0,
-            (joyFire || hwJoyState.fire) ? 1 : 0,
-            (joyFire2 || hwJoyState.fire2) ? 1 : 0
-        )
-        amiga_set_joystick_port(
-            machine,
-            0,
-            hwPort0State.up ? 1 : 0,
-            hwPort0State.down ? 1 : 0,
-            hwPort0State.left ? 1 : 0,
-            hwPort0State.right ? 1 : 0,
-            hwPort0State.fire ? 1 : 0,
-            hwPort0State.fire2 ? 1 : 0
-        )
+        inputMapper.pushJoystickState()
     }
 
     private func macKeyCodeToAmigaRawKey(_ code: UInt16) -> UInt8? {
@@ -342,145 +311,40 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
     }
 
     override func keyDown(with event: NSEvent) {
-        if event.isARepeat { return }
-
-        if joystickMode {
-            switch event.keyCode {
-            case 126: joyUp = true; pushJoystickState(); return
-            case 125: joyDown = true; pushJoystickState(); return
-            case 123: joyLeft = true; pushJoystickState(); return
-            case 124: joyRight = true; pushJoystickState(); return
-            default: break
-            }
-        }
-        if let raw = macKeyCodeToAmigaRawKey(event.keyCode) {
-            amiga_key_event(machine, raw, 1)
-        }
+        _ = inputMapper.handleKeyDown(
+            keyCode: event.keyCode,
+            isRepeat: event.isARepeat,
+            controlHeld: event.modifierFlags.contains(.control),
+            mappedRawKey: macKeyCodeToAmigaRawKey(event.keyCode)
+        )
     }
 
     override func keyUp(with event: NSEvent) {
-        if joystickMode {
-            switch event.keyCode {
-            case 126: joyUp = false; pushJoystickState(); return
-            case 125: joyDown = false; pushJoystickState(); return
-            case 123: joyLeft = false; pushJoystickState(); return
-            case 124: joyRight = false; pushJoystickState(); return
-            default: break
-            }
-        }
-        if let raw = macKeyCodeToAmigaRawKey(event.keyCode) {
-            amiga_key_event(machine, raw, 0)
-        }
+        inputMapper.handleKeyUp(
+            keyCode: event.keyCode,
+            mappedRawKey: macKeyCodeToAmigaRawKey(event.keyCode)
+        )
     }
 
-    private var leftShiftDown = false
-    private var rightShiftDown = false
-    private var leftOptionDown = false
-    private var rightOptionDown = false
-    private var leftCommandDown = false
-    private var rightCommandDown = false
-    private var capsLockDown = false
-
     func releaseAllModifiers() {
-        if leftShiftDown { leftShiftDown = false; amiga_key_event(machine, 0x60, 0) }
-        if rightShiftDown { rightShiftDown = false; amiga_key_event(machine, 0x61, 0) }
-        if leftOptionDown { leftOptionDown = false; amiga_key_event(machine, 0x64, 0) }
-        if rightOptionDown { rightOptionDown = false; amiga_key_event(machine, 0x65, 0) }
-        if leftCommandDown { leftCommandDown = false; amiga_key_event(machine, 0x66, 0) }
-        if rightCommandDown { rightCommandDown = false; amiga_key_event(machine, 0x67, 0) }
-        if rightClickKey || rightClickCtrl {
-            rightClickKey = false
-            rightClickCtrl = false
-            pushMouseButtons()
-        }
-        prevModifiers = []
+        inputMapper.releaseAllModifiers()
     }
 
     override func flagsChanged(with event: NSEvent) {
         let flags = event.modifierFlags
-
-        // Shift -> Amiga Left Shift ($60) / Right Shift ($61) (or Joystick Fire in joystickMode)
-        let shiftNow = flags.contains(.shift)
-        let shiftPrev = prevModifiers.contains(.shift)
-        if shiftNow != shiftPrev {
-            if joystickMode {
-                joyFire = shiftNow
-                pushJoystickState()
-            } else if event.keyCode == 60 {
-                rightShiftDown = shiftNow
-                amiga_key_event(machine, 0x61, shiftNow ? 1 : 0) // Right Shift
-            } else {
-                leftShiftDown = shiftNow
-                amiga_key_event(machine, 0x60, shiftNow ? 1 : 0) // Left Shift
-            }
-            if !shiftNow {
-                if leftShiftDown { leftShiftDown = false; amiga_key_event(machine, 0x60, 0) }
-                if rightShiftDown { rightShiftDown = false; amiga_key_event(machine, 0x61, 0) }
-            }
-        }
-
-        // Caps Lock -> Amiga Caps Lock ($62)
-        let capsNow = flags.contains(.capsLock)
-        if capsNow != capsLockDown {
-            capsLockDown = capsNow
-            amiga_key_event(machine, 0x62, capsNow ? 1 : 0)
-        }
-
-        // Control -> Amiga Control ($63)
-        let ctrlNow = flags.contains(.control)
-        let ctrlPrev = prevModifiers.contains(.control)
-        if ctrlNow != ctrlPrev {
-            amiga_key_event(machine, 0x63, ctrlNow ? 1 : 0) // Control
-        }
-
-        // Option -> Amiga Left Alt ($64) / Right Alt ($65), or Right Option = RMB when mouse is grabbed
-        let optNow = flags.contains(.option)
-        let optPrev = prevModifiers.contains(.option)
-        if optNow != optPrev {
-            if event.keyCode == 61 && (mouseGrabbed || rightClickKey) {
-                rightClickKey = optNow
-                pushMouseButtons()
-            } else if event.keyCode == 61 {
-                rightOptionDown = optNow
-                amiga_key_event(machine, 0x65, optNow ? 1 : 0) // Right Alt
-            } else {
-                leftOptionDown = optNow
-                amiga_key_event(machine, 0x64, optNow ? 1 : 0) // Left Alt
-            }
-            if !optNow {
-                if leftOptionDown { leftOptionDown = false; amiga_key_event(machine, 0x64, 0) }
-                if rightOptionDown { rightOptionDown = false; amiga_key_event(machine, 0x65, 0) }
-                if rightClickKey { rightClickKey = false; pushMouseButtons() }
-            }
-        }
-
-        // Command (⌘) -> Amiga Left "A" ($66) / Right "A" ($67)
-        let cmdNow = flags.contains(.command)
-        let cmdPrev = prevModifiers.contains(.command)
-        if cmdNow != cmdPrev {
-            if event.keyCode == 54 {
-                rightCommandDown = cmdNow
-                amiga_key_event(machine, 0x67, cmdNow ? 1 : 0) // Right Amiga
-            } else {
-                leftCommandDown = cmdNow
-                amiga_key_event(machine, 0x66, cmdNow ? 1 : 0) // Left Amiga
-            }
-            if !cmdNow {
-                if leftCommandDown { leftCommandDown = false; amiga_key_event(machine, 0x66, 0) }
-                if rightCommandDown { rightCommandDown = false; amiga_key_event(machine, 0x67, 0) }
-            }
-        }
-
-        // Ctrl + Left Amiga + Right Amiga = classic 3-finger Amiga keyboard reset
-        if ctrlNow && ((leftCommandDown && rightCommandDown) || (cmdNow && event.keyCode == 54 && leftCommandDown) || (cmdNow && event.keyCode == 55 && rightCommandDown)) {
-            amiga_reset(machine)
-        }
-
-        prevModifiers = flags
+        inputMapper.handleFlagsChanged(
+            keyCode: event.keyCode,
+            shift: flags.contains(.shift),
+            capsLock: flags.contains(.capsLock),
+            control: flags.contains(.control),
+            option: flags.contains(.option),
+            command: flags.contains(.command)
+        )
     }
 
     init(frame: NSRect, machine: OpaquePointer) {
         self.machine = machine
+        self.inputMapper = JoystickInputMapper(sink: AmigaCoreInputSink(machine: machine))
         guard let device = MTLCreateSystemDefaultDevice() else {
             fatalError("Metal is not supported on this Mac.")
         }
@@ -489,13 +353,33 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
         self.preferredFramesPerSecond = 60
         self.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         self.delegate = self
+        self.wantsLayer = true
+        registerForDraggedTypes([.fileURL])
 
         setupMetal(device: device)
 
         gameControllerManager.onPortsChanged = { [weak self] port0, port1 in
-            self?.hwPort0State = port0
-            self?.hwJoyState = port1
-            self?.pushJoystickState()
+            guard let self = self else { return }
+            self.hwPort0State = port0
+            self.hwJoyState = port1
+            self.inputMapper.hwPort0State = ControllerPortState(
+                up: port0.up,
+                down: port0.down,
+                left: port0.left,
+                right: port0.right,
+                fire: port0.fire,
+                fire2: port0.fire2,
+                cd32Buttons: port0.cd32Buttons
+            )
+            self.inputMapper.hwPort1State = ControllerPortState(
+                up: port1.up,
+                down: port1.down,
+                left: port1.left,
+                right: port1.right,
+                fire: port1.fire,
+                fire2: port1.fire2,
+                cd32Buttons: port1.cd32Buttons
+            )
         }
         gameControllerManager.onControllersChanged = { [weak self] count, name in
             self?.onControllerStatusChanged?(count, name)
@@ -634,6 +518,9 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
         }
 
         if let fb = amiga_framebuffer(machine) {
+            if steps > 0 {
+                onVideoFrame?(fb, fbWidth, fbHeight)
+            }
             let region = MTLRegionMake2D(0, 0, fbWidth, fbHeight)
             screenTexture.replace(
                 region: region,
@@ -683,5 +570,42 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
 
         cmdBuf.present(drawable)
         cmdBuf.commit()
+    }
+
+    // MARK: - Drag & Drop
+
+    private static let supportedDropExts: Set<String> = [
+        "adf", "adz", "dms", "scp", "ipf", "arf", "lha", "lzh", "hdf"
+    ]
+
+    private func droppedURLs(from info: NSDraggingInfo) -> [URL] {
+        let opts: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: opts) as? [URL] ?? []
+        return urls.filter { Self.supportedDropExts.contains($0.pathExtension.lowercased()) }
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let urls = droppedURLs(from: sender)
+        guard !urls.isEmpty else { return [] }
+        layer?.borderWidth = 2
+        layer?.borderColor = NSColor.systemCyan.cgColor
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        return droppedURLs(from: sender).isEmpty ? [] : .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        layer?.borderWidth = 0
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        layer?.borderWidth = 0
+        let urls = droppedURLs(from: sender)
+        guard !urls.isEmpty else { return false }
+        let optionHeld = NSEvent.modifierFlags.contains(.option)
+        onFilesDropped?(urls, optionHeld)
+        return true
     }
 }

@@ -1,4 +1,7 @@
 #include "amiga/custom.hpp"
+#include "amiga/cd32_fmv.hpp"
+#include "amiga/floppy.hpp"
+#include "amiga/toccata.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -78,6 +81,10 @@ void CustomChips::reset() {
   mouse_right_ = false;
   joy0_fire2_ = false;
   joy1_fire2_ = false;
+  potgo_ = 0xFF00u;
+  cd32_pad_buttons_.fill(0);
+  cd32_shift_idx_.fill(0);
+  cd32_shift_mode_.fill(false);
 
   diwstrt_ = 0x2C81;
   diwstop_ = 0x2CC1;
@@ -156,6 +163,9 @@ void CustomChips::reset() {
   ser_rx_data_ = 0u;
   ser_rx_ready_ = false;
   ser_tx_cycles_ = 0u;
+  if (potgo_change_cb_) {
+    potgo_change_cb_();
+  }
 }
 
 uint16_t CustomChips::apply_set_clr(uint16_t current, uint16_t val) {
@@ -216,6 +226,24 @@ void CustomChips::set_joy0_fire2(bool pressed) { joy0_fire2_ = pressed; }
 
 void CustomChips::set_joy1_fire2(bool pressed) { joy1_fire2_ = pressed; }
 
+void CustomChips::set_cd32_pad(int port, uint16_t buttons) {
+  if (port < 0 || port > 1) return;
+  cd32_pad_buttons_[static_cast<size_t>(port)] = buttons;
+  if (port == 0) {
+    joy0_fire2_ = (buttons & 0x0001u) != 0u;
+  } else {
+    joy1_fire2_ = (buttons & 0x0001u) != 0u;
+  }
+}
+
+void CustomChips::clock_cd32_pad(int port) {
+  if (port < 0 || port > 1) return;
+  const size_t p = static_cast<size_t>(port);
+  if (cd32_shift_mode_[p] && cd32_shift_idx_[p] < 9u) {
+    ++cd32_shift_idx_[p];
+  }
+}
+
 uint16_t CustomChips::read16(uint16_t reg_offset) {
   const uint16_t reg = reg_offset & 0x1FEu;
   switch (reg) {
@@ -254,10 +282,26 @@ uint16_t CustomChips::read16(uint16_t reg_offset) {
     return adkcon_; // ADKCONR
   case 0x016: {
     uint16_t pot = 0xFF00u;
-    if (mouse_right_ || joy0_fire2_) {
+    if ((potgo_ & 0x0300u) == 0x0200u) pot &= static_cast<uint16_t>(~0x0100u);  // DATLX
+    if ((potgo_ & 0x0C00u) == 0x0800u) pot &= static_cast<uint16_t>(~0x0400u);  // DATLY
+    if ((potgo_ & 0x3000u) == 0x2000u) pot &= static_cast<uint16_t>(~0x1000u);  // DATRX
+    if ((potgo_ & 0xC000u) == 0x8000u) pot &= static_cast<uint16_t>(~0x4000u);  // DATRY
+    auto cd32_bit_high = [&](size_t p) -> bool {
+      const uint8_t idx = cd32_shift_idx_[p];
+      if (idx < 7u) {
+        return ((cd32_pad_buttons_[p] >> idx) & 1u) == 0u;  // active low
+      }
+      if (idx == 7u) return true;   // bit 7 = 1
+      return false;                 // bit 8 = 0 (CD32 pad ID)
+    };
+    if (cd32_shift_mode_[0]) {
+      if (!cd32_bit_high(0)) pot &= static_cast<uint16_t>(~0x0400u);
+    } else if (mouse_right_ || joy0_fire2_) {
       pot &= static_cast<uint16_t>(~0x0400u); // Bit 10 = Port 1 /DATLY (RMB / Fire 2)
     }
-    if (joy1_fire2_) {
+    if (cd32_shift_mode_[1]) {
+      if (!cd32_bit_high(1)) pot &= static_cast<uint16_t>(~0x4000u);
+    } else if (joy1_fire2_) {
       pot &= static_cast<uint16_t>(~0x4000u); // Bit 14 = Port 2 /DATRY (Fire 2)
     }
     return pot; // POTGOR
@@ -474,8 +518,15 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
   case 0x030: // SERDAT
     serdat_ = val;
     if (val != 0u) {
-      if (serial_tx_buf_.size() < 1024u * 1024u) {
-        serial_tx_buf_.push_back(static_cast<uint8_t>(val & 0xFFu));
+      const uint8_t b = static_cast<uint8_t>(val & 0xFFu);
+      const uint16_t baud_per = serper_ & 0x7FFFu;
+      if (midi_enabled_ && baud_per >= 95u && baud_per <= 135u) {
+        std::lock_guard<std::mutex> lk(midi_tx_mutex_);
+        if (midi_tx_queue_.size() < 4096u) {
+          midi_tx_queue_.push_back(b);
+        }
+      } else if (serial_tx_buf_.size() < 1024u * 1024u) {
+        serial_tx_buf_.push_back(b);
       }
       ser_tx_cycles_ = 32u;
     }
@@ -483,6 +534,19 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
   case 0x032: // SERPER
     serper_ = val;
     break;
+  case 0x034: { // POTGO
+    potgo_ = val;
+    const bool p0_shift = ((val & 0x0200u) != 0u) && ((val & 0x0100u) == 0u);
+    const bool p1_shift = ((val & 0x2000u) != 0u) && ((val & 0x1000u) == 0u);
+    if (p0_shift && !cd32_shift_mode_[0]) cd32_shift_idx_[0] = 0;
+    if (p1_shift && !cd32_shift_mode_[1]) cd32_shift_idx_[1] = 0;
+    cd32_shift_mode_[0] = p0_shift;
+    cd32_shift_mode_[1] = p1_shift;
+    if (potgo_change_cb_) {
+      potgo_change_cb_();
+    }
+    break;
+  }
   case 0x040:
     bltcon0_ = val;
     break;
@@ -1140,7 +1204,10 @@ void CustomChips::render_scanline(uint16_t line) {
 
   const bool brdrblnk = (aga_enabled_ || ecs_enabled_) && ((bplcon3_ & 0x0020u) != 0);
   if (dst) {
-    if (brdrblnk) {
+    if (cd32_fmv_ && cd32_fmv_->video_active()) {
+      cd32_fmv_->composite_scanline(dst, static_cast<int>(fb_row), FB_WIDTH, FB_HEIGHT);
+      apply_events(static_cast<int32_t>(FB_WIDTH));
+    } else if (brdrblnk) {
       std::fill_n(dst, FB_WIDTH, 0xFF000000u);
     } else if (has_midline_events) {
       rewind_events();
@@ -1199,8 +1266,9 @@ void CustomChips::render_scanline(uint16_t line) {
           : (hires
                  ? ((bpl_fmode == 3u) ? 16u : 8u)
                  : ((bpl_fmode == 3u) ? 32u : ((bpl_fmode != 0u) ? 16u : 8u)));
-  const uint16_t num_blocks =
-      static_cast<uint16_t>(((ddf_diff + fetch_step - 1u) / fetch_step) + 1u);
+  const uint16_t num_blocks = (bpl_fmode != 0u)
+      ? static_cast<uint16_t>(((ddf_diff + fetch_step - 1u) / fetch_step) + 1u)
+      : static_cast<uint16_t>((ddf_diff / fetch_step) + 1u);
   const uint16_t words_per_line =
       static_cast<uint16_t>(num_blocks * fetch_words);
 
@@ -2123,8 +2191,18 @@ void CustomChips::tick_audio(uint32_t cpu_cycles) {
 
     const float floppy_l = floppy_sample * (floppy_right_side_ ? 0.05f : 1.0f);
     const float floppy_r = floppy_sample * (floppy_right_side_ ? 1.45f : 1.0f);
-    const float out_l = std::clamp(filter_l_ + floppy_l, -1.0f, 1.0f);
-    const float out_r = std::clamp(filter_r_ + floppy_r, -1.0f, 1.0f);
+    float toc_l = 0.0f;
+    float toc_r = 0.0f;
+    if (toccata_) {
+      toccata_->next_stereo_sample(toc_l, toc_r);
+    }
+    float fmv_l = 0.0f;
+    float fmv_r = 0.0f;
+    if (cd32_fmv_) {
+      cd32_fmv_->next_stereo_sample(fmv_l, fmv_r);
+    }
+    const float out_l = std::clamp(filter_l_ + floppy_l + toc_l + fmv_l, -1.0f, 1.0f);
+    const float out_r = std::clamp(filter_r_ + floppy_r + toc_r + fmv_r, -1.0f, 1.0f);
 
     const size_t wpos = audio_write_pos_.load(std::memory_order_relaxed);
     const size_t next_w = (wpos + 1u) % AUDIO_RING_FRAMES;
@@ -2166,6 +2244,21 @@ bool CustomChips::tick_cpu_cycles(uint32_t cycles, bool cia_a_irq,
       intreq_ |= 0x0001u; // TBE (Serial Transmit Buffer Empty)
     } else {
       ser_tx_cycles_ -= cycles;
+    }
+  }
+  if (!ser_rx_ready_ && (intreq_ & (1u << 11)) == 0u) {
+    uint8_t rx_b = 0;
+    bool has_rx = false;
+    {
+      std::lock_guard<std::mutex> lk(midi_rx_mutex_);
+      if (!midi_rx_queue_.empty()) {
+        rx_b = midi_rx_queue_.front();
+        midi_rx_queue_.pop_front();
+        has_rx = true;
+      }
+    }
+    if (has_rx) {
+      receive_serial_byte(rx_b);
     }
   }
 
@@ -2416,6 +2509,24 @@ void CustomChips::receive_serial_byte(uint8_t val) {
     ser_rx_data_ = val;
     ser_rx_ready_ = true;
     intreq_ |= (1u << 11); // RBF (Serial Receive Buffer Full)
+}
+
+size_t CustomChips::consume_midi_tx(uint8_t* dst, size_t max_len) {
+    std::lock_guard<std::mutex> lk(midi_tx_mutex_);
+    if (!dst || max_len == 0u) return midi_tx_queue_.size();
+    const size_t n = std::min(max_len, midi_tx_queue_.size());
+    for (size_t i = 0; i < n; ++i) {
+        dst[i] = midi_tx_queue_.front();
+        midi_tx_queue_.pop_front();
+    }
+    return n;
+}
+
+void CustomChips::push_midi_rx(uint8_t byte) {
+    std::lock_guard<std::mutex> lk(midi_rx_mutex_);
+    if (midi_rx_queue_.size() < 4096u) {
+        midi_rx_queue_.push_back(byte);
+    }
 }
 
 } // namespace amiga

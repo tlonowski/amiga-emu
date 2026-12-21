@@ -18,11 +18,19 @@ let package = Package(
             cxxSettings: [
                 .headerSearchPath("include"),
                 .unsafeFlags(["-std=c++20", "-O2"])
+            ],
+            linkerSettings: [
+                .linkedLibrary("z")
             ]
+        ),
+        .target(
+            name: "AmigaInput",
+            dependencies: ["AmigaCore"],
+            path: "macos/Input"
         ),
         .executableTarget(
             name: "AmigaEmuApp",
-            dependencies: ["AmigaCore"],
+            dependencies: ["AmigaCore", "AmigaInput"],
             path: "macos/Sources",
             exclude: ["Shaders.metal"],
             linkerSettings: [
@@ -32,8 +40,13 @@ let package = Package(
                 .linkedFramework("IOKit"),
                 .linkedFramework("Metal"),
                 .linkedFramework("MetalKit"),
-                .linkedLibrary("z")
+                .linkedFramework("CoreMIDI")
             ]
+        ),
+        .testTarget(
+            name: "AmigaEmuTests",
+            dependencies: ["AmigaInput", "AmigaCore"],
+            path: "tests/swift"
         )
     ],
     cxxLanguageStandard: .cxx20

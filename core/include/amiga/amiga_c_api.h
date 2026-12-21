@@ -39,6 +39,10 @@ void amiga_set_whd_folder_bootable(AmigaMachine* machine, const char* path, cons
 const char* amiga_get_whd_folder_path(const AmigaMachine* machine);
 void amiga_set_cd_folder_path(AmigaMachine* machine, const char* path, const char* volume_name);
 const char* amiga_get_cd_folder_path(const AmigaMachine* machine);
+int amiga_attach_cdrom_path(AmigaMachine* machine, const char* path);
+void amiga_detach_cdrom(AmigaMachine* machine);
+const char* amiga_get_cdrom_path(const AmigaMachine* machine);
+void amiga_set_cd32_nvram_path(AmigaMachine* machine, const char* path);
 int amiga_create_blank_adf_path(const char* path, const char* volume_name);
 int amiga_create_blank_hdf_path(const char* path, uint32_t size_mb, const char* volume_name);
 void amiga_reset(AmigaMachine* machine);
@@ -64,6 +68,7 @@ void amiga_type_text(AmigaMachine* machine, const char* utf8_text);
 size_t amiga_read_clipboard_text(const AmigaMachine* machine, char* out_buf, size_t max_len);
 void amiga_set_joystick(AmigaMachine* machine, int up, int down, int left, int right, int fire);
 void amiga_set_joystick_port(AmigaMachine* machine, int port, int up, int down, int left, int right, int fire, int fire2);
+void amiga_set_cd32_pad(AmigaMachine* machine, int port, uint16_t buttons);
 void amiga_mouse_move(AmigaMachine* machine, int32_t dx, int32_t dy);
 void amiga_mouse_buttons(AmigaMachine* machine, int left, int right);
 size_t amiga_read_parallel_output(AmigaMachine* machine, uint8_t* out_buf, size_t max_len);
@@ -110,6 +115,13 @@ void amiga_set_pcmcia_nic_inserted(AmigaMachine* machine, int inserted);
 int amiga_get_pcmcia_nic_inserted(const AmigaMachine* machine);
 void amiga_set_a2065_inserted(AmigaMachine* machine, int inserted);
 int amiga_get_a2065_inserted(const AmigaMachine* machine);
+void amiga_set_toccata_enabled(AmigaMachine* machine, int enabled);
+int amiga_get_toccata_enabled(const AmigaMachine* machine);
+void amiga_set_cd32_fmv_enabled(AmigaMachine* machine, int enabled);
+int amiga_get_cd32_fmv_enabled(const AmigaMachine* machine);
+int amiga_load_cd32_fmv_rom_path(AmigaMachine* machine, const char* path);
+size_t amiga_consume_midi_tx(AmigaMachine* machine, uint8_t* dst, size_t max_len);
+void amiga_push_midi_rx(AmigaMachine* machine, uint8_t byte);
 
 #ifdef __cplusplus
 }

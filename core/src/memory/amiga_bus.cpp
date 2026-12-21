@@ -20,6 +20,7 @@ AmigaBus::AmigaBus(Cia8520& cia_a, Cia8520& cia_b, CustomChips& custom)
 void AmigaBus::set_model(AmigaModel model) {
     model_ = model;
     const size_t chip_sz = (model == AmigaModel::A1200 || model == AmigaModel::A4000 ||
+                            model == AmigaModel::CD32 ||
                             (model == AmigaModel::A600 && a600_chip_2mb_))
                                ? A1200_CHIP_RAM_SIZE
                                : ((model == AmigaModel::A500 && a500_chip_512k_)
@@ -30,13 +31,21 @@ void AmigaBus::set_model(AmigaModel model) {
     chip_ram_.assign(chip_sz, 0);
     slow_ram_.assign(slow_sz, 0);
     mb_fast_ram_.assign(mb_fast_sz, 0);
+    if (model == AmigaModel::CD32) {
+        fast_ram_.clear();
+        fast_ram_base_ = 0;
+        fast_ram_configured_ = false;
+        fast_ram_shut_up_ = false;
+    }
     custom_.set_chip_ram(chip_ram_.data(), chip_ram_.size());
+    if (akiko_) akiko_->set_chip_ram(chip_ram_.data(), chip_ram_.size());
     gayle_id_shift_ = 0;
     gayle_status_ = 0;
     gayle_intreq_ = 0;
     gayle_intena_ = 0;
     gayle_cfg_ = 0;
     ramsey_ctrl_ = 0x08u;
+    cd32_ovl_ = true;
     gary_coldstart_ = 0x80u;
     gary_toenb_ = 0x80u;
     gary_timeout_ = 0x00u;
@@ -63,7 +72,9 @@ void AmigaBus::set_a600_chip_ram_2mb(bool enabled) {
 
 void AmigaBus::set_fast_ram_mb(uint32_t mb) {
     uint32_t clamped = 0;
-    if (model_ == AmigaModel::A4000) {
+    if (model_ == AmigaModel::CD32) {
+        clamped = 0;
+    } else if (model_ == AmigaModel::A4000) {
         if (mb >= 128u) clamped = 128u;
         else if (mb >= 64u) clamped = 64u;
         else if (mb >= 32u) clamped = 32u;
@@ -95,6 +106,7 @@ void AmigaBus::reset() {
     gayle_intena_ = 0;
     gayle_cfg_ = 0;
     ramsey_ctrl_ = 0x08u;
+    cd32_ovl_ = true;
     gary_coldstart_ = 0x80u;
     gary_toenb_ = 0x80u;
     gary_timeout_ = 0x00u;
@@ -104,6 +116,7 @@ void AmigaBus::reset() {
 void AmigaBus::reset_peripherals() {
     cia_a_.reset();
     cia_b_.reset();
+    cd32_ovl_ = true;
     custom_.reset();
     if (hd_) {
         hd_->reset();
@@ -123,6 +136,12 @@ void AmigaBus::reset_peripherals() {
     if (a2065_) {
         a2065_->reset();
     }
+    if (toccata_) {
+        toccata_->reset();
+    }
+    if (cd32_fmv_) {
+        cd32_fmv_->reset();
+    }
     fast_ram_base_ = 0;
     fast_ram_configured_ = false;
     fast_ram_shut_up_ = false;
@@ -131,6 +150,7 @@ void AmigaBus::reset_peripherals() {
     gayle_intena_ = 0;
     gayle_cfg_ = 0;
     ramsey_ctrl_ = 0x08u;
+    cd32_ovl_ = true;
 }
 
 uint8_t AmigaBus::read_fast_autoconfig8(uint32_t offset) const {
@@ -263,7 +283,7 @@ void AmigaBus::account_chip_wait(uint32_t a, bool is_32bit) {
     if (suppress_wait_) return;
     if ((a < chip_ram_.size() && !ovl_active()) || (a >= 0xDF0000u && a < 0xE00000u)) {
         uint32_t wait = custom_.cpu_chip_wait_cycles(is_32bit);
-        if (model_ == AmigaModel::A1200) {
+        if (model_ == AmigaModel::A1200 || model_ == AmigaModel::CD32) {
             // 68EC020 (14 MHz) accesses to 7 MHz Chip RAM / Custom synchronize to the 7 MHz bus (~4 clocks).
             wait += is_32bit ? 0u : 2u;
         } else if (model_ == AmigaModel::A4000) {
@@ -387,8 +407,30 @@ uint8_t AmigaBus::read8(uint32_t addr) {
         return a2065_->read8(a);
     }
 
+    if (expansion_diag_supported() && toccata_ && toccata_->autoconfig_active() &&
+        a >= 0x00E80000u && a < 0x00E90000u) {
+        return toccata_->read_autoconfig8(a - 0x00E80000u);
+    }
+
+    if (expansion_diag_supported() && cd32_fmv_ && cd32_fmv_->autoconfig_active() &&
+        a >= 0x00E80000u && a < 0x00E90000u) {
+        return cd32_fmv_->read_autoconfig8(a - 0x00E80000u);
+    }
+
+    if (toccata_ && toccata_->handles_read(a)) {
+        return toccata_->read8(a);
+    }
+
+    if (cd32_fmv_ && cd32_fmv_->handles_read(a)) {
+        return cd32_fmv_->read8(a);
+    }
+
     if (picasso_ && picasso_->handles_read(a)) {
         return picasso_->read8(a);
+    }
+
+    if (model_ == AmigaModel::CD32 && akiko_ && a >= 0x00B80000u && a < 0x00B90000u) {
+        return akiko_->read8(a - 0x00B80000u);
     }
 
     if (a >= 0x00DC0000u && a < 0x00DD0000u) {
@@ -493,6 +535,15 @@ uint16_t AmigaBus::read16(uint32_t addr) {
     if (a2065_ && a2065_->handles_read(a)) {
         return a2065_->read16(a);
     }
+    if (toccata_ && toccata_->handles_read(a)) {
+        return toccata_->read16(a);
+    }
+    if (cd32_fmv_ && cd32_fmv_->handles_read(a)) {
+        return cd32_fmv_->read16(a);
+    }
+    if (model_ == AmigaModel::CD32 && akiko_ && a >= 0x00B80000u && a < 0x00B90000u) {
+        return akiko_->read16(a - 0x00B80000u);
+    }
     const bool prev = suppress_wait_;
     suppress_wait_ = true;
     const uint16_t hi = read8(a);
@@ -506,6 +557,9 @@ uint32_t AmigaBus::read32(uint32_t addr) {
     account_chip_wait(a, true);
     if (picasso_ && picasso_->handles_read(a)) {
         return picasso_->read32(a);
+    }
+    if (model_ == AmigaModel::CD32 && akiko_ && a >= 0x00B80000u && a < 0x00B90000u) {
+        return akiko_->read32(a - 0x00B80000u);
     }
     const bool prev = suppress_wait_;
     suppress_wait_ = true;
@@ -541,7 +595,31 @@ void AmigaBus::write8(uint32_t addr, uint8_t val) {
 
     if (a >= 0xBFE000u && a < 0xBFF000u) {
         account_cia_wait(a);
-        cia_a_.write(static_cast<uint8_t>((a >> 8) & 0x0Fu), val);
+        const uint8_t reg = static_cast<uint8_t>((a >> 8) & 0x0Fu);
+        const uint8_t prev_ddra = cia_a_.read(2u);
+        const uint8_t prev_pra = cia_a_.port_a();
+        cia_a_.write(reg, val);
+        if ((reg == 0u || reg == 2u) && model_ == AmigaModel::CD32) {
+            const uint8_t cur_ddra = cia_a_.read(2u);
+            const uint8_t cur_pra = cia_a_.port_a();
+            if ((cur_pra & 0x01u) == 0u) {
+                cd32_ovl_ = false;
+            }
+            auto effective_pin6 = [&](uint8_t pra, uint8_t ddra) -> uint8_t {
+                uint8_t eff = pra;
+                if (custom_.cd32_shift_mode(0) && (ddra & 0x40u) == 0u) {
+                    eff |= 0x40u;
+                }
+                if (custom_.cd32_shift_mode(1) && (ddra & 0x80u) == 0u) {
+                    eff |= 0x80u;
+                }
+                return eff;
+            };
+            const uint8_t prev_eff = effective_pin6(prev_pra, prev_ddra);
+            const uint8_t cur_eff = effective_pin6(cur_pra, cur_ddra);
+            if (((prev_eff & 0x40u) == 0u) && ((cur_eff & 0x40u) != 0u)) custom_.clock_cd32_pad(0);
+            if (((prev_eff & 0x80u) == 0u) && ((cur_eff & 0x80u) != 0u)) custom_.clock_cd32_pad(1);
+        }
         return;
     }
 
@@ -552,7 +630,15 @@ void AmigaBus::write8(uint32_t addr, uint8_t val) {
     }
 
     if (a >= 0xDF0000u && a < 0xE00000u) {
-        custom_.write16(static_cast<uint16_t>(a & 0x1FEu), static_cast<uint16_t>(val));
+        const uint16_t reg = static_cast<uint16_t>(a & 0x1FEu);
+        if (reg == 0x034u) {
+            const uint16_t merged = ((a & 1u) == 0u)
+                ? static_cast<uint16_t>((static_cast<uint16_t>(val) << 8) | (custom_.potgo() & 0x00FFu))
+                : static_cast<uint16_t>((custom_.potgo() & 0xFF00u) | static_cast<uint16_t>(val));
+            custom_.write16(0x034u, merged);
+        } else {
+            custom_.write16(reg, static_cast<uint16_t>(val));
+        }
         return;
     }
 
@@ -618,8 +704,35 @@ void AmigaBus::write8(uint32_t addr, uint8_t val) {
         return;
     }
 
+    if (expansion_diag_supported() && toccata_ && toccata_->autoconfig_active() &&
+        a >= 0x00E80000u && a < 0x00E90000u) {
+        toccata_->write_autoconfig8(a - 0x00E80000u, val);
+        return;
+    }
+
+    if (expansion_diag_supported() && cd32_fmv_ && cd32_fmv_->autoconfig_active() &&
+        a >= 0x00E80000u && a < 0x00E90000u) {
+        cd32_fmv_->write_autoconfig8(a - 0x00E80000u, val);
+        return;
+    }
+
+    if (toccata_ && toccata_->handles_write(a)) {
+        toccata_->write8(a, val);
+        return;
+    }
+
+    if (cd32_fmv_ && cd32_fmv_->handles_write(a)) {
+        cd32_fmv_->write8(a, val);
+        return;
+    }
+
     if (picasso_ && picasso_->handles_write(a)) {
         picasso_->write8(a, val, *this);
+        return;
+    }
+
+    if (model_ == AmigaModel::CD32 && akiko_ && a >= 0x00B80000u && a < 0x00B90000u) {
+        akiko_->write8(a - 0x00B80000u, val);
         return;
     }
 
@@ -629,7 +742,15 @@ void AmigaBus::write8(uint32_t addr, uint8_t val) {
     }
 
     if (model_ == AmigaModel::A500 && a >= 0x00C00000u + slow_ram_.size() && a < 0x00E00000u) {
-        custom_.write16(static_cast<uint16_t>(a & 0x1FEu), static_cast<uint16_t>(val));
+        const uint16_t reg = static_cast<uint16_t>(a & 0x1FEu);
+        if (reg == 0x034u) {
+            const uint16_t merged = ((a & 1u) == 0u)
+                ? static_cast<uint16_t>((static_cast<uint16_t>(val) << 8) | (custom_.potgo() & 0x00FFu))
+                : static_cast<uint16_t>((custom_.potgo() & 0xFF00u) | static_cast<uint16_t>(val));
+            custom_.write16(0x034u, merged);
+        } else {
+            custom_.write16(reg, static_cast<uint16_t>(val));
+        }
         return;
     }
 
@@ -726,6 +847,18 @@ void AmigaBus::write16(uint32_t addr, uint16_t val) {
         a2065_->write16(a, val);
         return;
     }
+    if (toccata_ && toccata_->handles_write(a)) {
+        toccata_->write16(a, val);
+        return;
+    }
+    if (cd32_fmv_ && cd32_fmv_->handles_write(a)) {
+        cd32_fmv_->write16(a, val);
+        return;
+    }
+    if (model_ == AmigaModel::CD32 && akiko_ && a >= 0x00B80000u && a < 0x00B90000u) {
+        akiko_->write16(a - 0x00B80000u, val);
+        return;
+    }
     const bool prev = suppress_wait_;
     suppress_wait_ = true;
     write8(a, static_cast<uint8_t>(val >> 8));
@@ -756,8 +889,21 @@ void AmigaBus::write32(uint32_t addr, uint32_t val) {
         return;
     }
 
+    if (model_ == AmigaModel::CD32 && akiko_ && a >= 0x00B80000u && a < 0x00B90000u) {
+        akiko_->write32(a - 0x00B80000u, val);
+        return;
+    }
+
     if (picasso_ && picasso_->handles_write(a)) {
         picasso_->write32(a, val, *this);
+        return;
+    }
+    if (toccata_ && toccata_->handles_write(a)) {
+        toccata_->write32(a, val);
+        return;
+    }
+    if (cd32_fmv_ && cd32_fmv_->handles_write(a)) {
+        cd32_fmv_->write32(a, val);
         return;
     }
     const bool prev = suppress_wait_;

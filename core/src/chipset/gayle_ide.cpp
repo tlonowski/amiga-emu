@@ -61,6 +61,28 @@ void GayleIde::detach() {
     reset();
 }
 
+bool GayleIde::attach_cdrom(const std::string& path) {
+    const bool ok = cdrom_.attach_disc(path);
+    if (ok) {
+        atapi_phase_ = AtapiPhase::Idle;
+        atapi_cdb_pos_ = 0;
+        atapi_data_.clear();
+        atapi_data_pos_ = 0;
+        if (!hdf_attached()) {
+            reset();
+        }
+    }
+    return ok;
+}
+
+void GayleIde::detach_cdrom() {
+    cdrom_.detach();
+    atapi_phase_ = AtapiPhase::Idle;
+    atapi_cdb_pos_ = 0;
+    atapi_data_.clear();
+    atapi_data_pos_ = 0;
+}
+
 void GayleIde::reset() {
     error_ = 0x01u;
     features_ = 0;
@@ -76,6 +98,11 @@ void GayleIde::reset() {
     sectors_left_ = 0;
     cur_lba_ = 0;
     writing_sector_ = false;
+    atapi_phase_ = AtapiPhase::Idle;
+    atapi_cdb_pos_ = 0;
+    atapi_data_.clear();
+    atapi_data_pos_ = 0;
+    cdrom_.reset();
 }
 
 uint64_t GayleIde::current_lba() const {
@@ -113,7 +140,7 @@ void GayleIde::prepare_identify() {
 }
 
 bool GayleIde::load_next_sector() {
-    if (!attached() || cur_lba_ >= total_sectors_) {
+    if (!hdf_attached() || cur_lba_ >= total_sectors_) {
         error_ = 0x10u;  // IDNF
         status_ = ATA_SR_DRDY | ATA_SR_ERR;
         sectors_left_ = 0;
@@ -136,7 +163,7 @@ bool GayleIde::load_next_sector() {
 }
 
 bool GayleIde::commit_current_sector() {
-    if (!attached() || cur_lba_ >= total_sectors_) {
+    if (!hdf_attached() || cur_lba_ >= total_sectors_) {
         error_ = 0x10u;
         status_ = ATA_SR_DRDY | ATA_SR_ERR;
         sectors_left_ = 0;
@@ -155,13 +182,87 @@ bool GayleIde::commit_current_sector() {
     return true;
 }
 
+void GayleIde::prepare_atapi_identify() {
+    std::array<uint8_t, 512> id{};
+    set_ata_word(id, 0, 0x8580u);  // ATAPI, CD-ROM, removable, 12-byte packet
+    set_ata_string(id, 10, 10, "AECD0001");
+    set_ata_string(id, 23, 4, "1.0");
+    set_ata_string(id, 27, 20, "AmigaEmu ATAPI CD");
+    set_ata_word(id, 49, 0x0200u);  // LBA supported
+    set_ata_word(id, 53, 0x0003u);
+    atapi_data_.assign(id.begin(), id.end());
+    atapi_data_pos_ = 0;
+    atapi_phase_ = AtapiPhase::DataIn;
+    sector_count_ = 0x02u;
+    cyl_low_ = 0x00u;
+    cyl_high_ = 0x02u;
+    status_ = ATA_SR_DRDY | ATA_SR_DSC | ATA_SR_DRQ;
+    irq_pending_ = true;
+}
+
+void GayleIde::execute_atapi_command(uint8_t cmd) {
+    if (!cdrom_attached()) {
+        error_ = 0x04u;  // ABRT
+        status_ = ATA_SR_DRDY | ATA_SR_ERR;
+        return;
+    }
+    error_ = 0;
+    switch (cmd) {
+        case 0x08u:  // ATAPI DEVICE RESET
+        case 0x90u:  // EXECUTE DEVICE DIAGNOSTIC
+            atapi_phase_ = AtapiPhase::Idle;
+            error_ = 0x01u;
+            sector_count_ = 0x01u;
+            sector_num_ = 0x01u;
+            cyl_low_ = 0x14u;
+            cyl_high_ = 0xEBu;
+            status_ = ATA_SR_DRDY | ATA_SR_DSC;
+            irq_pending_ = true;
+            break;
+        case 0xECu:  // ATA IDENTIFY DEVICE -> abort with ATAPI signature
+            atapi_phase_ = AtapiPhase::Idle;
+            error_ = 0x04u;
+            sector_count_ = 0x01u;
+            sector_num_ = 0x01u;
+            cyl_low_ = 0x14u;
+            cyl_high_ = 0xEBu;
+            status_ = ATA_SR_DRDY | ATA_SR_ERR;
+            irq_pending_ = true;
+            break;
+        case 0xA1u:  // ATAPI IDENTIFY PACKET DEVICE
+            prepare_atapi_identify();
+            break;
+        case 0xA0u:  // ATAPI PACKET
+            atapi_phase_ = AtapiPhase::PacketCdb;
+            atapi_cdb_pos_ = 0;
+            sector_count_ = 0x01u;  // CoD=1, IO=0 (expecting 12-byte CDB)
+            cyl_low_ = 12u;
+            cyl_high_ = 0u;
+            status_ = ATA_SR_DRDY | ATA_SR_DSC | ATA_SR_DRQ;
+            irq_pending_ = false;
+            break;
+        case 0xEFu:  // SET FEATURES
+            status_ = ATA_SR_DRDY | ATA_SR_DSC;
+            irq_pending_ = true;
+            break;
+        default:
+            error_ = 0x04u;
+            status_ = ATA_SR_DRDY | ATA_SR_ERR;
+            irq_pending_ = true;
+            break;
+    }
+}
+
 void GayleIde::execute_command(uint8_t cmd) {
     if (!attached()) {
         status_ = 0xFFu;
         return;
     }
     if ((drive_head_ & 0x10u) != 0u) {
-        // Only primary master (unit 0) is attached.
+        execute_atapi_command(cmd);
+        return;
+    }
+    if (!hdf_attached()) {
         error_ = 0x04u;  // ABRT
         status_ = ATA_SR_DRDY | ATA_SR_ERR;
         return;
@@ -219,8 +320,23 @@ uint16_t GayleIde::read16(uint32_t addr24) {
         const uint8_t irq = irq_pending_ ? 0x80u : 0x00u;
         return static_cast<uint16_t>((irq << 8) | irq);
     }
-    const uint32_t off = addr24 & 0x101Eu;
-    if (off == 0x0000u) {
+    if ((addr24 & 0x101Cu) == 0x0000u) {
+        if ((drive_head_ & 0x10u) != 0u && atapi_phase_ == AtapiPhase::DataIn) {
+            if ((status_ & ATA_SR_DRQ) == 0u || atapi_data_pos_ >= atapi_data_.size()) {
+                return 0xFFFFu;
+            }
+            const uint8_t b0 = atapi_data_[atapi_data_pos_];
+            const uint8_t b1 = (atapi_data_pos_ + 1u < atapi_data_.size()) ? atapi_data_[atapi_data_pos_ + 1u] : 0u;
+            const uint16_t word = static_cast<uint16_t>((static_cast<uint16_t>(b0) << 8) | b1);
+            atapi_data_pos_ += 2u;
+            if (atapi_data_pos_ >= atapi_data_.size()) {
+                atapi_phase_ = AtapiPhase::Idle;
+                sector_count_ = 0x03u;  // CoD=1, IO=1 (status phase)
+                status_ = ATA_SR_DRDY | ATA_SR_DSC;
+                irq_pending_ = true;
+            }
+            return word;
+        }
         if ((status_ & ATA_SR_DRQ) == 0u || writing_sector_) {
             return 0xFFFFu;
         }
@@ -251,7 +367,11 @@ uint8_t GayleIde::read8(uint32_t addr24) {
     }
     const uint32_t reg = (addr24 >> 2) & 0x07u;
     switch (reg) {
-        case 0: return static_cast<uint8_t>(read16(addr24) >> 8);
+        case 0:
+            if ((addr24 & 0x101Cu) == 0x0000u) {
+                return static_cast<uint8_t>(read16(addr24) >> 8);
+            }
+            return 0xFFu;
         case 1: return error_;
         case 2: return sector_count_;
         case 3: return sector_num_;
@@ -268,8 +388,39 @@ uint8_t GayleIde::read8(uint32_t addr24) {
 void GayleIde::write16(uint32_t addr24, uint16_t val) {
     if (!attached()) return;
     if ((addr24 & 0x0FFFu) == 0x003Au) return;
-    const uint32_t off = addr24 & 0x101Eu;
-    if (off == 0x0000u) {
+    if ((addr24 & 0x101Cu) == 0x0000u) {
+        if ((drive_head_ & 0x10u) != 0u && atapi_phase_ == AtapiPhase::PacketCdb) {
+            if ((status_ & ATA_SR_DRQ) == 0u || atapi_cdb_pos_ >= 12u) {
+                return;
+            }
+            atapi_cdb_[atapi_cdb_pos_++] = static_cast<uint8_t>(val >> 8);
+            atapi_cdb_[atapi_cdb_pos_++] = static_cast<uint8_t>(val & 0xFFu);
+            if (atapi_cdb_pos_ >= 12u) {
+                const bool ok = cdrom_.execute_cdb(atapi_cdb_.data(), atapi_data_);
+                if (!ok) {
+                    atapi_phase_ = AtapiPhase::Idle;
+                    error_ = static_cast<uint8_t>(cdrom_.sense_key() << 4);
+                    sector_count_ = 0x03u;
+                    status_ = ATA_SR_DRDY | ATA_SR_ERR;
+                    irq_pending_ = true;
+                } else if (!atapi_data_.empty()) {
+                    atapi_phase_ = AtapiPhase::DataIn;
+                    atapi_data_pos_ = 0;
+                    const uint16_t bcount = static_cast<uint16_t>(std::min<size_t>(atapi_data_.size(), 0xFFFEu));
+                    cyl_low_ = static_cast<uint8_t>(bcount & 0xFFu);
+                    cyl_high_ = static_cast<uint8_t>(bcount >> 8);
+                    sector_count_ = 0x02u;  // CoD=0, IO=1 (data-in)
+                    status_ = ATA_SR_DRDY | ATA_SR_DSC | ATA_SR_DRQ;
+                    irq_pending_ = true;
+                } else {
+                    atapi_phase_ = AtapiPhase::Idle;
+                    sector_count_ = 0x03u;
+                    status_ = ATA_SR_DRDY | ATA_SR_DSC;
+                    irq_pending_ = true;
+                }
+            }
+            return;
+        }
         if ((status_ & ATA_SR_DRQ) == 0u || !writing_sector_) {
             return;
         }
@@ -308,13 +459,24 @@ void GayleIde::write8(uint32_t addr24, uint8_t val) {
     }
     const uint32_t reg = (addr24 >> 2) & 0x07u;
     switch (reg) {
-        case 0: write16(addr24, static_cast<uint16_t>(val) << 8); break;
+        case 0:
+            if ((addr24 & 0x101Cu) == 0x0000u) {
+                write16(addr24, static_cast<uint16_t>(val) << 8);
+            }
+            break;
         case 1: features_ = val; break;
         case 2: sector_count_ = val; break;
         case 3: sector_num_ = val; break;
         case 4: cyl_low_ = val; break;
         case 5: cyl_high_ = val; break;
-        case 6: drive_head_ = val; break;
+        case 6:
+            drive_head_ = val;
+            if (atapi_phase_ == AtapiPhase::Idle) {
+                const bool slave = (drive_head_ & 0x10u) != 0u;
+                const bool present = slave ? cdrom_attached() : hdf_attached();
+                status_ = present ? (ATA_SR_DRDY | ATA_SR_DSC) : 0x00u;
+            }
+            break;
         case 7: execute_command(val); break;
         default: break;
     }

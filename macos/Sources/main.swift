@@ -1,5 +1,6 @@
 import AppKit
 import AmigaCore
+import UniformTypeIdentifiers
 
 private final class AmigaSlotLedView: NSView {
     private let coreLayer = CAGradientLayer()
@@ -100,7 +101,7 @@ private final class AmigaLedBarView: NSView {
         hdDot.translatesAutoresizingMaskIntoConstraints = false
         pwrDot.toolTip = "POWER"
         dfDot.toolTip = "F. DISK"
-        hdDot.toolTip = "H. DISK"
+        hdDot.toolTip = "H. DISK / CD"
 
         stack.addArrangedSubview(pwrDot)
         stack.addArrangedSubview(dfDot)
@@ -210,7 +211,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var rightVC: RightDiskBrowserViewController!
     private var metalView: AmigaMetalView!
     private var audioOutput: AmigaAudioOutput!
+    private var midiBridge: AmigaMidiBridge!
+    private let videoRecorder = AmigaVideoRecorder()
     private var machine: OpaquePointer!
+    private var isTerminating = false
     private var mouseMenuItem: NSMenuItem?
     private var warpMenuItem: NSMenuItem?
     private var slomoMenuItem: NSMenuItem?
@@ -227,13 +231,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         .a500: AmigaProfileConfig(model: .a500),
         .a600: AmigaProfileConfig(model: .a600),
         .a1200: AmigaProfileConfig(model: .a1200),
-        .a4000: AmigaProfileConfig(model: .a4000)
+        .a4000: AmigaProfileConfig(model: .a4000),
+        .cd32: AmigaProfileConfig(model: .cd32)
     ]
     private var activeModel: AmigaModelType = .a600
 
     private let tbLeftSidebar = NSToolbarItem.Identifier("toggleLeftSidebar")
     private let tbLeds = NSToolbarItem.Identifier("amigaLeds")
+    private let tbScreenshot = NSToolbarItem.Identifier("takeScreenshot")
+    private let tbRecord = NSToolbarItem.Identifier("recordVideo")
     private let tbRightSidebar = NSToolbarItem.Identifier("toggleRightSidebar")
+    private var recordToolbarBtn: NSButton?
+    private var recordMenuItem: NSMenuItem?
     private let titleBarLabel = NSTextField(labelWithString: "")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -244,6 +253,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         profiles = loaded.profiles
 
         machine = amiga_create()
+        amiga_set_cd32_nvram_path(machine, AmigaPaths.appRoot + "/cd32_nvram.bin")
         amiga_set_floppy_sound_enabled(machine, floppySoundEnabled ? 1 : 0)
         amiga_set_smart_stereo_enabled(machine, smartStereoEnabled ? 1 : 0)
         amiga_set_pcmcia_nic_inserted(machine, pcmciaNetEnabled ? 1 : 0)
@@ -255,6 +265,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
 
         metalView = AmigaMetalView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), machine: machine)
+        metalView.onFilesDropped = { [weak self] urls, optionHeld in
+            self?.handleDroppedFiles(urls, noReset: optionHeld)
+        }
+        metalView.onVideoFrame = { [weak self] ptr, w, h in
+            self?.videoRecorder.appendVideoFrame(bytes: ptr, srcWidth: w, srcHeight: h)
+        }
         metalView.onMouseGrabChanged = { [weak self] grabbed in
             self?.mouseMenuItem?.state = grabbed ? .on : .off
             self?.updateWindowTitle()
@@ -326,6 +342,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         window.makeKeyAndOrderFront(nil)
 
         audioOutput = AmigaAudioOutput(machine: machine)
+        audioOutput.onAudioSamples = { [weak self] ptr, count in
+            self?.videoRecorder.appendAudioSamples(ptr, frameCount: count)
+        }
+        midiBridge = AmigaMidiBridge(machine: machine)
 
         setupMenu()
         sleepAssertionActivity = ProcessInfo.processInfo.beginActivity(
@@ -337,6 +357,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             let ledState = amiga_get_led_state(m)
             self.ledBarView.update(state: ledState)
             self.leftVC.updateDriveActivity(state: ledState)
+            self.rightVC.updateCDActivity(active: (ledState & 0x04) != 0)
+            self.midiBridge?.pollTx()
             var ioBuf = [UInt8](repeating: 0, count: 4096)
             while true {
                 let n = amiga_read_parallel_output(m, &ioBuf, ioBuf.count)
@@ -354,6 +376,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        isTerminating = true
+        metalView?.isPaused = true
         if let activity = sleepAssertionActivity {
             ProcessInfo.processInfo.endActivity(activity)
             sleepAssertionActivity = nil
@@ -362,8 +386,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         ledTimer = nil
         ConfigStore.save(activeModel: activeModel, profiles: profiles)
         audioOutput?.stop()
-        if let machine = machine {
-            amiga_destroy(machine)
+        if let m = machine {
+            machine = nil
+            amiga_destroy(m)
         }
     }
 
@@ -399,13 +424,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         return nil
     }
 
+    private static func findCd32FmvRom() -> String? {
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+        let dirs = [
+            home + "/AmigaEmu/Kickstart",
+            home + "/AmigaEmu/Kickstart/_Inne",
+            home + "/AmigaEmu/ROM",
+            Bundle.main.resourcePath ?? ""
+        ]
+        let preferred = ["amiga-crt-310-cd32-fmv.rom", "cd32-fmv.rom", "cd32_fmv.rom"]
+        for dir in dirs where !dir.isEmpty {
+            for name in preferred {
+                let candidate = (dir as NSString).appendingPathComponent(name)
+                if fm.fileExists(atPath: candidate) { return candidate }
+            }
+            if let entries = try? fm.contentsOfDirectory(atPath: dir) {
+                for entry in entries.sorted() {
+                    let lower = entry.lowercased()
+                    if lower.contains("cd32") && lower.contains("fmv") && lower.hasSuffix(".rom") {
+                        return (dir as NSString).appendingPathComponent(entry)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     private func applyProfileToMachine(_ profile: AmigaProfileConfig) {
         amiga_set_a500_chip_ram_512k(machine, profile.a500Chip512KB ? 1 : 0)
         amiga_set_a600_chip_ram_2mb(machine, profile.a600Chip2MB ? 1 : 0)
         amiga_set_model(machine, profile.model.modelCode)
+        amiga_set_toccata_enabled(machine, profile.model == .a4000 ? 1 : 0)
+        if profile.model == .cd32, let fmvRom = Self.findCd32FmvRom(),
+           amiga_load_cd32_fmv_rom_path(machine, fmvRom) == 1 {
+            amiga_set_cd32_fmv_enabled(machine, 1)
+        } else {
+            amiga_set_cd32_fmv_enabled(machine, 0)
+        }
         if pcmciaNetEnabled && (profile.model == .a600 || profile.model == .a1200) &&
             profile.fastRamMB != 0 && profile.fastRamMB != 4 {
             profile.fastRamMB = 4
+            saveConfig()
+        }
+        if profile.model == .cd32 && profile.fastRamMB != 0 {
+            profile.fastRamMB = 0
             saveConfig()
         }
         amiga_set_fast_ram_mb(machine, UInt32(profile.fastRamMB))
@@ -463,7 +526,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         for hd in profile.hardDrives {
             _ = amiga_add_hdf_path(machine, hd.imagePath)
         }
-        if let sharedPath = UserDefaults.standard.string(forKey: "sharedFolderPath"),
+        if profile.model != .cd32,
+           let sharedPath = UserDefaults.standard.string(forKey: "sharedFolderPath"),
            !sharedPath.isEmpty,
            FileManager.default.fileExists(atPath: sharedPath) {
             amiga_set_shared_folder_path(machine, sharedPath, "Mac")
@@ -471,6 +535,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             amiga_set_shared_folder_path(machine, "", "Mac")
         }
         amiga_reset(machine)
+        metalView?.resetJoystickState()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -485,6 +550,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             tbLeftSidebar,
             .flexibleSpace,
             tbLeds,
+            tbScreenshot,
+            tbRecord,
             tbRightSidebar
         ]
     }
@@ -529,6 +596,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             item.label = L10n.t("Diody Amigi", "Amiga LEDs")
             item.toolTip = L10n.t("PWR (zasilanie) • DF (stacja dyskietek + ścieżka) • HD (dysk twardy)", "PWR (power) • DF (floppy + track) • HD (hard drive)")
             item.view = ledBarView
+        case tbScreenshot:
+            item.label = L10n.t("Zrzut ekranu", "Screenshot")
+            item.toolTip = L10n.t("Zapisz zrzut ekranu .png na Biurku (Ctrl+Shift+P)", "Save .png screenshot to Desktop (Ctrl+Shift+P)")
+            item.image = NSImage(systemSymbolName: "camera", accessibilityDescription: item.label)
+            item.action = #selector(takeScreenshot)
+        case tbRecord:
+            let btn = NSButton(
+                image: NSImage(systemSymbolName: "record.circle", accessibilityDescription: L10n.t("Nagrywaj MP4", "Record MP4")) ?? NSImage(),
+                target: self,
+                action: #selector(toggleVideoRecording)
+            )
+            btn.bezelStyle = .texturedRounded
+            btn.isBordered = false
+            btn.imagePosition = .imageOnly
+            btn.toolTip = L10n.t("Nagrywaj wideo .mp4 (obraz + dźwięk) na Biurko (Ctrl+Shift+R)", "Record .mp4 video (with audio) to Desktop (Ctrl+Shift+R)")
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            btn.widthAnchor.constraint(equalToConstant: 28).isActive = true
+            btn.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            recordToolbarBtn = btn
+            item.label = L10n.t("Nagrywaj MP4", "Record MP4")
+            item.view = btn
         case tbRightSidebar:
             item.label = L10n.t("Obrazy dysków", "Disk Images")
             item.toolTip = L10n.t("Pokaż/ukryj panel obrazów dysków (Ctrl+2)", "Show/hide disk images panel (Ctrl+2)")
@@ -593,6 +681,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         appMenu.addItem(NSMenuItem.separator())
         addCtrlItem(L10n.t("Kopiuj z Amigi do macOS", "Copy from Amiga to macOS"), action: #selector(copyAmigaClipboardToMac), key: "c", extraModifiers: [.shift])
         addCtrlItem(L10n.t("Wklej z macOS do Amigi", "Paste from macOS to Amiga"), action: #selector(pasteMacClipboardToAmiga), key: "v", extraModifiers: [.shift])
+        appMenu.addItem(NSMenuItem.separator())
+        addCtrlItem(L10n.t("Zrzut ekranu (.png) na Biurko", "Screenshot (.png) to Desktop"), action: #selector(takeScreenshot), key: "p", extraModifiers: [.shift])
+        recordMenuItem = addCtrlItem(L10n.t("Nagrywaj wideo (.mp4)...", "Record Video (.mp4)..."), action: #selector(toggleVideoRecording), key: "r", extraModifiers: [.shift])
         appMenu.addItem(NSMenuItem.separator())
         addCtrlItem(L10n.t("Drukuj z Amigi (PRT: / PAR: / SER:)...", "Print from Amiga (PRT: / PAR: / SER:)..."), action: #selector(printAmigaOutput), key: "p")
         let autoPrintItem = addCtrlItem(L10n.t("Automatyczny wydruk z Amigi na macOS", "Auto-Print from Amiga to macOS"), action: #selector(toggleAutoPrint(_:)), key: "")
@@ -662,6 +753,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             }
         }
         amiga_reset(machine)
+        metalView?.resetJoystickState()
         window.makeFirstResponder(metalView)
     }
 
@@ -677,6 +769,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             UserDefaults.standard.set(url.path, forKey: "sharedFolderPath")
             amiga_set_shared_folder_path(machine, url.path, "Mac")
             amiga_reset(machine)
+            self?.metalView?.resetJoystickState()
             self?.updateWindowTitle()
         }
     }
@@ -686,6 +779,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         UserDefaults.standard.removeObject(forKey: "sharedFolderPath")
         amiga_set_shared_folder_path(machine, "", "Mac")
         amiga_reset(machine)
+        metalView?.resetJoystickState()
         updateWindowTitle()
     }
 
@@ -731,6 +825,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        guard !isTerminating, machine != nil else { return }
         metalView.mouseGrabbed = false
         metalView.releaseAllModifiers()
     }
@@ -851,6 +946,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         sender.state = metalView.joystickMode ? .on : .off
         metalView.resetJoystickState()
         updateWindowTitle()
+        window.makeFirstResponder(metalView)
     }
 
     @objc private func toggleJoystickToolbar() {
@@ -1092,6 +1188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                     _ = amiga_add_hdf_path(machine, hd.imagePath)
                 }
                 amiga_reset(machine)
+                metalView?.resetJoystickState()
                 window.makeFirstResponder(metalView)
             }
         }
@@ -1115,6 +1212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 _ = amiga_add_hdf_path(machine, hd.imagePath)
             }
             amiga_reset(machine)
+            metalView?.resetJoystickState()
             window.makeFirstResponder(metalView)
         }
     }
@@ -1304,18 +1402,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
-    func sidebarDidSelectMountedISO(path: String?, volumeName: String?) {
+    func diskBrowserDidSelectMountedISO(path: String?, volumeName: String?) {
         guard let machine = machine else { return }
         if let p = path, !p.isEmpty {
             let vol = (volumeName?.isEmpty == false) ? volumeName! : URL(fileURLWithPath: p).lastPathComponent
             amiga_set_cd_folder_path(machine, p, vol)
-            leftVC?.setMountedCDPath(p)
+            rightVC?.setMountedCDPath(p)
         } else {
             amiga_set_cd_folder_path(machine, "", "CD0")
-            leftVC?.setMountedCDPath("")
+            rightVC?.setMountedCDPath("")
         }
         amiga_reset(machine)
+        metalView?.resetJoystickState()
         window.makeFirstResponder(metalView)
+    }
+
+    func attachAtapiCD(path: String?) {
+        guard let machine = machine else { return }
+        if let p = path, !p.isEmpty {
+            if amiga_attach_cdrom_path(machine, p) != 0 {
+                rightVC?.setAtapiCDPath(p)
+            } else {
+                rightVC?.setAtapiCDPath("")
+                let alert = NSAlert()
+                alert.messageText = L10n.t("Nie można otworzyć nośnika CD-ROM", "Cannot open CD-ROM medium")
+                alert.informativeText = p.hasPrefix("/dev/")
+                    ? L10n.t("Brak dostępu do urządzenia \(p). Jeśli płyta ma dane, możesz zamontować ją w Finderze i użyć listy Napędy.", "Cannot access device \(p). If it is a data disc, you can mount it in Finder and use the Drives menu.")
+                    : L10n.t("Plik \(URL(fileURLWithPath: p).lastPathComponent) jest nieprawidłowy lub uszkodzony.", "File \(URL(fileURLWithPath: p).lastPathComponent) is invalid or unreadable.")
+                alert.runModal()
+            }
+        } else {
+            amiga_detach_cdrom(machine)
+            rightVC?.setAtapiCDPath("")
+        }
+        window.makeFirstResponder(metalView)
+    }
+
+    func diskBrowserDidRequestPickCD() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = AmigaPaths.preferredDirectory(subpath: "CD")
+        var types: [UTType] = []
+        if let isoType = UTType(filenameExtension: "iso") { types.append(isoType) }
+        if let cueType = UTType(filenameExtension: "cue") { types.append(cueType) }
+        if !types.isEmpty { panel.allowedContentTypes = types }
+        if panel.runModal() == .OK, let url = panel.url {
+            diskBrowserDidSelectCDImage(url.path)
+        }
+    }
+
+    func diskBrowserDidEjectCD() {
+        attachAtapiCD(path: nil)
+    }
+
+    func diskBrowserDidSelectCDImage(_ path: String) {
+        attachAtapiCD(path: path)
+        if let machine = machine {
+            amiga_reset(machine)
+            metalView?.resetJoystickState()
+        }
     }
 
     func sidebarDidRequestApplyAndReset(profile: AmigaProfileConfig) {
@@ -1347,6 +1494,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             if pkg.slaveName == nil {
                 amiga_set_whd_folder_bootable(machine, pkg.gameDirPath, "WHD", 0)
                 amiga_reset(machine)
+                metalView?.resetJoystickState()
                 window.makeFirstResponder(metalView)
                 return
             }
@@ -1367,6 +1515,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             }
             amiga_set_whd_folder_bootable(machine, pkg.gameDirPath, "WHD", 1)
             amiga_reset(machine)
+            metalView?.resetJoystickState()
             window.makeFirstResponder(metalView)
         } catch {
             let alert = NSAlert()
@@ -1409,6 +1558,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 _ = amiga_add_hdf_path(machine, hd.imagePath)
             }
             amiga_reset(machine)
+            metalView?.resetJoystickState()
         }
         window.makeFirstResponder(metalView)
     }
@@ -1432,6 +1582,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
+    @objc private func takeScreenshot() {
+        guard let machine = machine else { return }
+        if let url = AmigaMediaCapture.savePngScreenshot(machine: machine) {
+            titleBarLabel.stringValue = L10n.t("Zapisano zrzut: \(url.lastPathComponent)", "Saved screenshot: \(url.lastPathComponent)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                self?.updateWindowTitle()
+            }
+        }
+    }
+
+    @objc private func toggleVideoRecording() {
+        guard let machine = machine else { return }
+        if videoRecorder.recording {
+            videoRecorder.stop { [weak self] url in
+                guard let self = self else { return }
+                self.recordToolbarBtn?.contentTintColor = nil
+                self.recordMenuItem?.state = .off
+                if let url = url {
+                    self.titleBarLabel.stringValue = L10n.t("Zapisano wideo: \(url.lastPathComponent)", "Saved video: \(url.lastPathComponent)")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                        self?.updateWindowTitle()
+                    }
+                } else {
+                    self.updateWindowTitle()
+                }
+            }
+        } else {
+            let w = max(1, Int(amiga_active_fb_width(machine)))
+            let h = max(1, Int(amiga_active_fb_height(machine)))
+            if videoRecorder.start(width: w, height: h) != nil {
+                recordToolbarBtn?.contentTintColor = .systemRed
+                recordMenuItem?.state = .on
+                titleBarLabel.stringValue = L10n.t("REC • Nagrywanie MP4...", "REC • Recording MP4...")
+            }
+        }
+    }
+
+    private func handleDroppedFiles(_ urls: [URL], noReset: Bool) {
+        guard let profile = profiles[activeModel] else { return }
+        let sorted = urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        if let first = sorted.first {
+            let ext = first.pathExtension.lowercased()
+            if ext == "arf" {
+                diskBrowserDidSelectSnapshot(first.path)
+                return
+            }
+            if ext == "lha" || ext == "lzh" {
+                diskBrowserDidSelectWHDLoad(first.path)
+                return
+            }
+            if ext == "hdf" {
+                let unit = profile.hardDrives.count
+                profile.hardDrives.append(HardDriveSlot(unit: unit, imagePath: first.path))
+                leftVC.reloadUI()
+                saveConfig()
+                if profile.model == activeModel {
+                    _ = amiga_add_hdf_path(machine, first.path)
+                    if !noReset {
+                        amiga_reset(machine)
+                        metalView?.resetJoystickState()
+                    }
+                }
+                window.makeFirstResponder(metalView)
+                return
+            }
+        }
+        let floppyExts: Set<String> = ["adf", "adz", "dms", "scp", "ipf"]
+        let floppies = sorted.filter { floppyExts.contains($0.pathExtension.lowercased()) }.map { $0.path }
+        guard !floppies.isEmpty else { return }
+        if floppies.count == 1 {
+            diskBrowserDidSelectDisk(floppies[0], unit: 0, resetMachine: !noReset)
+        } else {
+            diskBrowserDidSelectDiskSet(Array(floppies.prefix(4)), resetMachine: !noReset)
+        }
+    }
+
     private func mountFloppy(path: String, unit: Int, in profile: AmigaProfileConfig, resetMachine: Bool) {
         if let idx = profile.floppies.firstIndex(where: { $0.unit == unit }) {
             profile.floppies[idx].diskPath = path
@@ -1447,6 +1673,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                     _ = amiga_add_hdf_path(machine, hd.imagePath)
                 }
                 amiga_reset(machine)
+                metalView?.resetJoystickState()
             }
             window.makeFirstResponder(metalView)
         }

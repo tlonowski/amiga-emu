@@ -23,8 +23,15 @@ Amiga500::Amiga500()
     cd_folder_.set_identity(4, "CD0", true);
     bus_.set_cd_folder(&cd_folder_);
     bus_.set_gayle_ide(&gayle_ide_);
+    akiko_.set_cdrom(&gayle_ide_.cdrom());
+    bus_.set_akiko(&akiko_);
     bus_.set_pcmcia_nic(&pcmcia_nic_);
     bus_.set_a2065(&a2065_);
+    bus_.set_toccata(&toccata_);
+    custom_.set_toccata(&toccata_);
+    bus_.set_cd32_fmv(&cd32_fmv_);
+    custom_.set_cd32_fmv(&cd32_fmv_);
+    custom_.set_potgo_change_callback([this]() { sync_cia_a_inputs(); });
     bus_.set_cpu(&cpu_);
     bus_.set_bus_access_callback([this](uint32_t access_cpu_cycles) {
         if (!step_in_progress_) return;
@@ -86,13 +93,13 @@ const uint32_t* Amiga500::rtg_framebuffer() const {
 void Amiga500::set_model(AmigaModel model) {
     model_ = model;
     bus_.set_model(model);
-    custom_.set_ecs(model == AmigaModel::A600 || model == AmigaModel::A1200 || model == AmigaModel::A4000);
-    custom_.set_aga(model == AmigaModel::A1200 || model == AmigaModel::A4000);
+    custom_.set_ecs(model == AmigaModel::A600 || model == AmigaModel::A1200 || model == AmigaModel::A4000 || model == AmigaModel::CD32);
+    custom_.set_aga(model == AmigaModel::A1200 || model == AmigaModel::A4000 || model == AmigaModel::CD32);
     custom_.set_floppy_sound_right_side(model != AmigaModel::A4000);
     if (model == AmigaModel::A4000) {
         cpu_.set_cpu_model(M68k::CpuModel::M68030);
         rtg_enabled_ = true;
-    } else if (model == AmigaModel::A1200) {
+    } else if (model == AmigaModel::A1200 || model == AmigaModel::CD32) {
         cpu_.set_cpu_model(M68k::CpuModel::M68EC020);
         rtg_enabled_ = false;
     } else {
@@ -159,7 +166,7 @@ void Amiga500::clear_hdfs() {
 size_t Amiga500::add_hdf(const std::string& path) {
     const bool use_ide = native_ide_enabled_ &&
         (model_ == AmigaModel::A600 || model_ == AmigaModel::A1200 || model_ == AmigaModel::A4000);
-    if (use_ide && !gayle_ide_.attached()) {
+    if (use_ide && !gayle_ide_.hdf_attached()) {
         if (gayle_ide_.attach_hdf(path)) {
             hdf_paths_.push_back(path);
             return 0u;
@@ -177,7 +184,7 @@ void Amiga500::remove_hdf(size_t index) {
     if (index < hdf_paths_.size()) {
         hdf_paths_.erase(hdf_paths_.begin() + static_cast<std::ptrdiff_t>(index));
     }
-    if (native_ide_enabled_ && index == 0u && gayle_ide_.attached()) {
+    if (native_ide_enabled_ && index == 0u && gayle_ide_.hdf_attached()) {
         gayle_ide_.detach();
         return;
     }
@@ -208,6 +215,7 @@ void Amiga500::reset() {
     whd_folder_.reset();
     cd_folder_.reset();
     gayle_ide_.reset();
+    akiko_.reset();
     pcmcia_nic_.reset();
     picasso_.reset();
     bus_.reset();
@@ -227,6 +235,9 @@ void Amiga500::reset() {
     custom_.set_joy1(false, false, false, false);
     custom_.set_joy0_fire2(false);
     custom_.set_joy1_fire2(false);
+    custom_.set_cd32_pad(0, 0);
+    custom_.set_cd32_pad(1, 0);
+    sync_cia_a_inputs();
 }
 
 void Amiga500::key_event(uint8_t rawkey, bool pressed) {
@@ -389,7 +400,8 @@ void Amiga500::set_joystick(bool up, bool down, bool left, bool right, bool fire
 }
 
 void Amiga500::set_joystick_port(int port, bool up, bool down, bool left, bool right, bool fire, bool fire2) {
-    if (port == 0) {
+    const int p = (port == 0) ? 0 : 1;
+    if (p == 0) {
         joy0_fire_ = fire;
         custom_.set_joy0(up, down, left, right);
         custom_.set_joy0_fire2(fire2);
@@ -398,6 +410,40 @@ void Amiga500::set_joystick_port(int port, bool up, bool down, bool left, bool r
         custom_.set_joy1(up, down, left, right);
         custom_.set_joy1_fire2(fire2);
     }
+    const uint16_t merged_cd32 = static_cast<uint16_t>(
+        (custom_.cd32_pad_buttons(p) & ~0x0003u) |
+        (fire2 ? 0x0001u : 0u) |
+        (fire ? 0x0002u : 0u));
+    custom_.set_cd32_pad(p, merged_cd32);
+    sync_cia_a_inputs();
+}
+
+void Amiga500::set_cd32_pad(int port, uint16_t buttons) {
+    if (port < 0 || port > 1) return;
+    custom_.set_cd32_pad(port, buttons);
+    if (port == 0) {
+        joy0_fire_ = (buttons & 0x0002u) != 0u;
+    } else {
+        joy_fire_ = (buttons & 0x0002u) != 0u;
+    }
+    sync_cia_a_inputs();
+}
+
+void Amiga500::sync_cia_a_inputs() {
+    uint8_t button_bits = 0xC1u;
+    if (!custom_.cd32_shift_mode(0) &&
+        (mouse_left_ || joy0_fire_ || ((custom_.cd32_pad_buttons(0) & 0x0002u) != 0u))) {
+        button_bits &= static_cast<uint8_t>(~0x40u);  // /FIR0
+    }
+    if (!custom_.cd32_shift_mode(1) &&
+        (joy_fire_ || ((custom_.cd32_pad_buttons(1) & 0x0002u) != 0u))) {
+        button_bits &= static_cast<uint8_t>(~0x80u);  // /FIR1
+    }
+    uint8_t status = 0x3Cu;
+    for (const auto& f : floppies_) {
+        status &= f.cia_a_status_bits();
+    }
+    cia_a_.set_pra_input_mask(static_cast<uint8_t>(button_bits | status));
 }
 
 void Amiga500::mouse_move(int32_t dx, int32_t dy) {
@@ -416,11 +462,12 @@ void Amiga500::set_mouse_buttons(bool left, bool right) {
     }
     mouse_right_physical_ = right;
     custom_.set_mouse_right(right || (mouse_right_hold_ > 0));
+    sync_cia_a_inputs();
 }
 
 uint32_t Amiga500::scale_cpu_cycles(uint32_t cpu_cycles) {
     if (cpu_cycles == 0u) return 0u;
-    if (model_ == AmigaModel::A1200) {
+    if (model_ == AmigaModel::A1200 || model_ == AmigaModel::CD32) {
         const uint32_t tot = cpu_cycles + cpu_cycle_rem_;
         cpu_cycle_rem_ = tot % 2u;
         return tot / 2u;
@@ -464,9 +511,16 @@ uint32_t Amiga500::advance_chipset_cycles(uint32_t cycles) {
     const uint16_t prev_vpos = custom_.vpos();
     custom_.set_led_filter((cia_a_.port_a() & 0x02u) == 0);
     bool disk_index = false;
+    if (model_ == AmigaModel::CD32) {
+        akiko_.tick(cycles);
+        cd32_fmv_.tick(cycles);
+    }
     const bool frame_done = custom_.tick_cpu_cycles(
-        cycles, cia_a_.irq_active() || bus_.gayle_irq_active() || picasso_.irq_active() || a2065_.irq_pending(),
-        cia_b_.irq_active(), disk_index);
+        cycles, cia_a_.irq_active() || bus_.gayle_irq_active() || picasso_.irq_active() || a2065_.irq_pending() ||
+                (model_ == AmigaModel::CD32 && akiko_.irq_pending()),
+        cia_b_.irq_active() || toccata_.irq_pending() ||
+                (model_ == AmigaModel::CD32 && cd32_fmv_.irq_pending()),
+        disk_index);
     if (frame_done) {
         picasso_.on_vblank();
     }
@@ -482,11 +536,14 @@ uint32_t Amiga500::advance_chipset_cycles(uint32_t cycles) {
         shared_folder_.tick_frame();
         whd_folder_.tick_frame();
         cd_folder_.tick_frame();
+        gayle_ide_.cdrom().tick_frame();
+        akiko_.tick_frame();
         a2065_.poll();
         if (mouse_left_hold_ > 0) {
             --mouse_left_hold_;
             if (mouse_left_hold_ == 0 && !mouse_left_physical_) {
                 mouse_left_ = false;
+                sync_cia_a_inputs();
             }
         }
         if (mouse_right_hold_ > 0) {
@@ -500,17 +557,12 @@ uint32_t Amiga500::advance_chipset_cycles(uint32_t cycles) {
 }
 
 uint32_t Amiga500::step_instruction() {
-    uint8_t button_bits = 0xC1u;
-    if (mouse_left_ || joy0_fire_) button_bits &= static_cast<uint8_t>(~0x40u);  // /FIR0
-    if (joy_fire_) button_bits &= static_cast<uint8_t>(~0x80u);                  // /FIR1
     auto update_floppies = [&]() {
         const uint8_t prb = cia_b_.port_b();
-        uint8_t status = 0x3Cu;
         for (auto& f : floppies_) {
             f.write_cia_b_prb(prb);
-            status &= f.cia_a_status_bits();
         }
-        cia_a_.set_pra_input_mask(static_cast<uint8_t>(button_bits | status));
+        sync_cia_a_inputs();
     };
 
     update_floppies();
@@ -577,8 +629,9 @@ uint32_t Amiga500::led_state() const {
         }
     }
     state |= (sel_motor_mask != 0u) ? sel_motor_mask : any_motor_mask;
-    if (hd_.active() || shared_folder_.active() || whd_folder_.active() || cd_folder_.active()) {
-        state |= 0x04u;      // Bit 2: HD LED
+    if (hd_.active() || shared_folder_.active() || whd_folder_.active() || cd_folder_.active() ||
+        gayle_ide_.cdrom().active() || (model_ == AmigaModel::CD32 && akiko_.cd_active())) {
+        state |= 0x04u;      // Bit 2: HD / CD LED
     }
     state |= (static_cast<uint32_t>(active_cyl) << 8);
     return state;
@@ -642,7 +695,7 @@ bool Amiga500::save_arf_file(const std::string& path) const {
 
     const char magic[4] = {'A', 'R', 'F', '1'};
     out.write(magic, 4);
-    const uint32_t version = 1u;
+    const uint32_t version = 2u;
     if (!write_pod(out, version)) return false;
 
     // 1. Machine model and RAM sizes
@@ -694,6 +747,14 @@ bool Amiga500::save_arf_file(const std::string& path) const {
         return false;
     }
 
+    // 6. CD32 / Akiko state (v2)
+    if (!write_string(out, gayle_ide_.cdrom().disc_path())) return false;
+    const uint8_t cd32_ovl = bus_.cd32_ovl() ? 1u : 0u;
+    const auto akiko_state = akiko_.capture_state();
+    if (!write_pod(out, cd32_ovl) || !write_pod(out, akiko_state)) {
+        return false;
+    }
+
     return out.good();
 }
 
@@ -707,7 +768,7 @@ bool Amiga500::load_arf_file(const std::string& path) {
         return false;
     }
     uint32_t version = 0;
-    if (!read_pod(in, version) || version != 1u) return false;
+    if (!read_pod(in, version) || (version != 1u && version != 2u)) return false;
 
     uint8_t model_u8 = 0;
     uint8_t chip512 = 0;
@@ -757,8 +818,19 @@ bool Amiga500::load_arf_file(const std::string& path) {
         return false;
     }
 
+    std::string cd_path;
+    uint8_t cd32_ovl = 1u;
+    Akiko::StateSnapshot akiko_state;
+    if (version >= 2u) {
+        if (!read_string(in, cd_path) ||
+            !read_pod(in, cd32_ovl) ||
+            !read_pod(in, akiko_state)) {
+            return false;
+        }
+    }
+
     // Apply model and memory config
-    set_model(static_cast<AmigaModel>(model_u8 <= 3 ? model_u8 : 0));
+    set_model(static_cast<AmigaModel>(model_u8 <= 4 ? model_u8 : 0));
     set_a500_chip_ram_512k(chip512 != 0);
     set_a600_chip_ram_2mb(chip2m != 0);
     set_fast_ram_mb(fast_mb);
@@ -792,6 +864,15 @@ bool Amiga500::load_arf_file(const std::string& path) {
 
     // Restore component states
     bus_.restore_config_state(bus_cfg);
+    if (version >= 2u) {
+        if (!cd_path.empty()) {
+            gayle_ide_.attach_cdrom(cd_path);
+        } else {
+            gayle_ide_.detach_cdrom();
+        }
+        bus_.set_cd32_ovl(cd32_ovl != 0);
+        akiko_.restore_state(akiko_state);
+    }
     cia_a_.restore_state(cia_a_state);
     cia_b_.restore_state(cia_b_state);
     custom_.restore_state(custom_state);
