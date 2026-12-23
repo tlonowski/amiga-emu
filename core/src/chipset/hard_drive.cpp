@@ -133,7 +133,8 @@ void HardDriveController::clear_units() {
 }
 
 bool HardDriveController::read_virtual(Unit& u, uint64_t off, uint8_t* dst, uint32_t len) {
-    if (off + len > u.size_bytes) return false;
+    // Overflow-safe bounds check (off + len could wrap on 64-bit).
+    if (off > u.size_bytes || len > u.size_bytes - off) return false;
     if (u.raw_fd >= 0) {
         const uint32_t blk = std::max<uint32_t>(512u, u.raw_block_size);
         if ((off % blk) == 0 && (len % blk) == 0) {
@@ -190,7 +191,7 @@ bool HardDriveController::read_virtual(Unit& u, uint64_t off, uint8_t* dst, uint
 }
 
 bool HardDriveController::write_virtual(Unit& u, uint64_t off, const uint8_t* src, uint32_t len) {
-    if (off + len > u.size_bytes) return false;
+    if (off > u.size_bytes || len > u.size_bytes - off) return false;
     if (u.raw_fd >= 0) {
         const uint32_t blk = std::max<uint32_t>(512u, u.raw_block_size);
         if ((off % blk) == 0 && (len % blk) == 0) {
@@ -335,7 +336,7 @@ size_t HardDriveController::add_hdf(const std::string& path) {
         uint8_t dyn[1024]{};
         u->file.seekg(static_cast<std::streamoff>(data_off), std::ios::beg);
         u->file.read(reinterpret_cast<char*>(dyn), 1024);
-        if (std::memcmp(dyn, "cxsparse", 8) != 0) {
+        if (!u->file || std::memcmp(dyn, "cxsparse", 8) != 0) {
             return static_cast<size_t>(-1);
         }
         u->vhd_bat_off = be64(dyn + 16);
@@ -346,9 +347,17 @@ size_t HardDriveController::add_hdf(const std::string& path) {
         }
         u->vhd_sec_per_blk = u->vhd_block_size / 512u;
         u->vhd_bm_secs = ((u->vhd_sec_per_blk + 7u) / 8u + 511u) / 512u;
+        // Sanity-cap VHD BAT allocation against corrupt or crafted headers.
+        const uint64_t max_sane = std::max<uint64_t>(1048576ull, (u->size_bytes / u->vhd_block_size) + 16ull);
+        if (max_entries > max_sane) {
+            return static_cast<size_t>(-1);
+        }
         std::vector<uint8_t> bat_raw(static_cast<size_t>(max_entries) * 4u);
         u->file.seekg(static_cast<std::streamoff>(u->vhd_bat_off), std::ios::beg);
         u->file.read(reinterpret_cast<char*>(bat_raw.data()), static_cast<std::streamsize>(bat_raw.size()));
+        if (!u->file) {
+            return static_cast<size_t>(-1);
+        }
         u->vhd_bat.resize(max_entries);
         for (uint32_t i = 0; i < max_entries; ++i) {
             u->vhd_bat[i] = be32(bat_raw.data() + i * 4u);
@@ -461,15 +470,19 @@ bool HardDriveController::install_filesystem(const Unit& u, uint32_t mem_addr, B
     const uint32_t first_h = be32(bin.data() + pos);
     const uint32_t last_h = be32(bin.data() + pos + 4);
     pos += 8;
+    if (last_h < first_h) return false;
     const uint32_t count = last_h - first_h + 1u;
+    if (count > 1024u || pos + static_cast<uint64_t>(count) * 4u > bin.size()) return false;
 
     std::vector<uint32_t> hunk_addrs(count, 0);
+    std::vector<uint32_t> hunk_bytes(count, 0);
     uint32_t cur_addr = mem_addr + 64u;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t sz_longs = be32(bin.data() + pos + i * 4u) & 0x3FFFFFFFu;
         const uint32_t seg_bytes = 8u + sz_longs * 4u;
         write_be32_bus(bus, cur_addr, seg_bytes);
         hunk_addrs[i] = cur_addr + 4u;  // points to BPTR next_seg
+        hunk_bytes[i] = sz_longs * 4u;
         if (i > 0) {
             write_be32_bus(bus, hunk_addrs[i - 1], hunk_addrs[i] >> 2);
         }
@@ -482,20 +495,26 @@ bool HardDriveController::install_filesystem(const Unit& u, uint32_t mem_addr, B
         const uint32_t ht = be32(bin.data() + pos) & 0x3FFFFFFFu;
         pos += 4u;
         if (ht == 0x3E9u || ht == 0x3EAu) {  // HUNK_CODE / HUNK_DATA
+            if (pos + 4u > bin.size()) break;
             const uint32_t n = be32(bin.data() + pos);
             pos += 4u;
+            const uint64_t nbytes64 = static_cast<uint64_t>(n) * 4u;
+            const uint32_t copy_bytes = static_cast<uint32_t>(std::min<uint64_t>(nbytes64, hunk_bytes[cur_hunk]));
             const uint32_t dst = hunk_addrs[cur_hunk] + 4u;
-            for (uint32_t i = 0; i < n * 4u && pos + i < bin.size(); ++i) {
+            for (uint32_t i = 0; i < copy_bytes && pos + i < bin.size(); ++i) {
                 bus.write8(dst + i, bin[pos + i]);
             }
-            pos += n * 4u;
+            if (nbytes64 > bin.size() - pos) break;
+            pos += static_cast<uint32_t>(nbytes64);
         } else if (ht == 0x3EBu) {  // HUNK_BSS
+            if (pos + 4u > bin.size()) break;
             pos += 4u;
         } else if (ht == 0x3ECu) {  // HUNK_RELOC32
             while (pos + 4u <= bin.size()) {
                 const uint32_t rcount = be32(bin.data() + pos);
                 pos += 4u;
                 if (rcount == 0) break;
+                if (pos + 4u > bin.size()) break;
                 const uint32_t target_hunk = be32(bin.data() + pos);
                 pos += 4u;
                 const uint32_t target_base = (target_hunk < count) ? (hunk_addrs[target_hunk] + 4u) : 0u;
@@ -503,8 +522,10 @@ bool HardDriveController::install_filesystem(const Unit& u, uint32_t mem_addr, B
                 for (uint32_t r = 0; r < rcount && pos + 4u <= bin.size(); ++r) {
                     const uint32_t off = be32(bin.data() + pos);
                     pos += 4u;
-                    const uint32_t cur_val = read_be32_bus(bus, src_base + off);
-                    write_be32_bus(bus, src_base + off, cur_val + target_base);
+                    if (hunk_bytes[cur_hunk] >= 4u && off <= hunk_bytes[cur_hunk] - 4u) {
+                        const uint32_t cur_val = read_be32_bus(bus, src_base + off);
+                        write_be32_bus(bus, src_base + off, cur_val + target_base);
+                    }
                 }
             }
         } else if (ht == 0x3F0u) {  // HUNK_SYMBOL
@@ -512,11 +533,20 @@ bool HardDriveController::install_filesystem(const Unit& u, uint32_t mem_addr, B
                 const uint32_t nl = be32(bin.data() + pos);
                 pos += 4u;
                 if (nl == 0) break;
-                pos += nl * 4u + 4u;
+                const uint64_t skip = static_cast<uint64_t>(nl) * 4u + 4u;
+                if (skip > bin.size() - pos) {
+                    pos = static_cast<uint32_t>(bin.size());
+                    break;
+                }
+                pos += static_cast<uint32_t>(skip);
             }
         } else if (ht == 0x3F1u) {  // HUNK_DEBUG
+            if (pos + 4u > bin.size()) break;
             const uint32_t n = be32(bin.data() + pos);
-            pos += 4u + n * 4u;
+            pos += 4u;
+            const uint64_t skip = static_cast<uint64_t>(n) * 4u;
+            if (skip > bin.size() - pos) break;
+            pos += static_cast<uint32_t>(skip);
         } else if (ht == 0x3F2u) {  // HUNK_END
             ++cur_hunk;
         } else {
@@ -940,17 +970,27 @@ void HardDriveController::handle_begin_io(uint32_t io_addr, Bus& bus) {
                 const uint32_t hi = read_be32_bus(bus, io_addr + 0x20u);
                 off64 |= (static_cast<uint64_t>(hi) << 32);
             }
-            if (off64 + length <= u.size_bytes) {
-                std::vector<uint8_t> buf(length);
-                if (read_virtual(u, off64, buf.data(), length)) {
-                    uint32_t phys_page = 0;
-                    for (uint32_t i = 0; i < length; ++i) {
-                        const uint32_t la = data_ptr + i;
-                        if (i == 0u || (la & 0xFFFu) == 0u) {
+            if (off64 <= u.size_bytes && length <= u.size_bytes - off64) {
+                uint8_t buf[65536];
+                uint32_t done = 0;
+                uint32_t phys_page = 0;
+                bool ok = true;
+                while (done < length) {
+                    const uint32_t chunk = std::min<uint32_t>(length - done, sizeof(buf));
+                    if (!read_virtual(u, off64 + done, buf, chunk)) {
+                        ok = false;
+                        break;
+                    }
+                    for (uint32_t i = 0; i < chunk; ++i) {
+                        const uint32_t la = data_ptr + done + i;
+                        if ((done + i) == 0u || (la & 0xFFFu) == 0u) {
                             phys_page = bus.translate_dma_addr(la & ~0xFFFu, true);
                         }
                         bus.write8(phys_page | (la & 0xFFFu), buf[i]);
                     }
+                    done += chunk;
+                }
+                if (ok) {
                     actual = length;
                     activity_frames_ = 8;
                 } else {
@@ -973,17 +1013,27 @@ void HardDriveController::handle_begin_io(uint32_t io_addr, Bus& bus) {
                 const uint32_t hi = read_be32_bus(bus, io_addr + 0x20u);
                 off64 |= (static_cast<uint64_t>(hi) << 32);
             }
-            if (off64 + length <= u.size_bytes) {
-                std::vector<uint8_t> buf(length);
+            if (off64 <= u.size_bytes && length <= u.size_bytes - off64) {
+                uint8_t buf[65536];
+                uint32_t done = 0;
                 uint32_t phys_page = 0;
-                for (uint32_t i = 0; i < length; ++i) {
-                    const uint32_t la = data_ptr + i;
-                    if (i == 0u || (la & 0xFFFu) == 0u) {
-                        phys_page = bus.translate_dma_addr(la & ~0xFFFu, false);
+                bool ok = true;
+                while (done < length) {
+                    const uint32_t chunk = std::min<uint32_t>(length - done, sizeof(buf));
+                    for (uint32_t i = 0; i < chunk; ++i) {
+                        const uint32_t la = data_ptr + done + i;
+                        if ((done + i) == 0u || (la & 0xFFFu) == 0u) {
+                            phys_page = bus.translate_dma_addr(la & ~0xFFFu, false);
+                        }
+                        buf[i] = bus.read8(phys_page | (la & 0xFFFu));
                     }
-                    buf[i] = bus.read8(phys_page | (la & 0xFFFu));
+                    if (!write_virtual(u, off64 + done, buf, chunk)) {
+                        ok = false;
+                        break;
+                    }
+                    done += chunk;
                 }
-                if (write_virtual(u, off64, buf.data(), length)) {
+                if (ok) {
                     actual = length;
                     activity_frames_ = 8;
                 } else {

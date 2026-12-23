@@ -341,8 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         window.makeFirstResponder(metalView)
         window.makeKeyAndOrderFront(nil)
 
-        audioOutput = AmigaAudioOutput(machine: machine)
-        audioOutput.onAudioSamples = { [weak self] ptr, count in
+        audioOutput = AmigaAudioOutput(machine: machine) { [weak self] ptr, count in
             self?.videoRecorder.appendAudioSamples(ptr, frameCount: count)
         }
         midiBridge = AmigaMidiBridge(machine: machine)
@@ -386,6 +385,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         ledTimer = nil
         ConfigStore.save(activeModel: activeModel, profiles: profiles)
         audioOutput?.stop()
+        midiBridge?.stop()
+        midiBridge = nil
         if let m = machine {
             machine = nil
             amiga_destroy(m)

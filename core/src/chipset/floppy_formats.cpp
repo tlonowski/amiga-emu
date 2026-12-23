@@ -820,13 +820,14 @@ bool decode_ipf(const uint8_t* data, size_t size, std::vector<IpfTrack>& out_tra
                 break;
             }
         }
-        if (!drec || drec->data_len < im.block_count * 32u) continue;
+        if (!drec || static_cast<uint64_t>(im.block_count) * 32ull > drec->data_len) continue;
 
         const uint8_t* payload = data + drec->payload_off;
         const size_t plen = drec->data_len;
 
+        constexpr uint32_t kMaxIpfTrackBits = 512000u;
         std::vector<uint8_t> track_bits;
-        track_bits.reserve(std::max<uint32_t>(im.track_bits, 100400u));
+        track_bits.reserve(std::min<uint32_t>(std::max<uint32_t>(im.track_bits, 100400u), kMaxIpfTrackBits));
         uint8_t prev_data_bit = 0;
 
         for (uint32_t b = 0; b < im.block_count; ++b) {
@@ -853,12 +854,15 @@ bool decode_ipf(const uint8_t* data, size_t size, std::vector<IpfTrack>& out_tra
                     for (uint8_t k = 0; k < sz_bytes; ++k) {
                         count = (count << 8) | payload[sp++];
                     }
-                    const uint32_t byte_len = count_in_bits ? ((count + 7u) / 8u) : count;
+                    const uint64_t byte_len64 = count_in_bits ? ((static_cast<uint64_t>(count) + 7ull) / 8ull) : static_cast<uint64_t>(count);
+                    const uint64_t total_bits64 = count_in_bits ? static_cast<uint64_t>(count) : (byte_len64 * 8ull);
+                    if (total_bits64 > kMaxIpfTrackBits) break;
+                    const uint32_t byte_len = static_cast<uint32_t>(byte_len64);
+                    const uint32_t total_bits = static_cast<uint32_t>(total_bits64);
 
                     if (ctype == 1u || ctype == 4u) {
                         // Sync (1) or Raw MFM (4)
-                        if (sp + byte_len > plen) break;
-                        const uint32_t total_bits = count_in_bits ? count : (byte_len * 8u);
+                        if (byte_len > plen - sp) break;
                         for (uint32_t bi = 0; bi < total_bits; ++bi) {
                             const uint8_t byte_v = payload[sp + (bi / 8u)];
                             const uint8_t bit = (byte_v >> (7u - (bi & 7u))) & 1u;
@@ -868,14 +872,13 @@ bool decode_ipf(const uint8_t* data, size_t size, std::vector<IpfTrack>& out_tra
                         sp += byte_len;
                     } else if (ctype == 2u) {
                         // Data (2): plain bytes to be MFM-encoded
-                        if (sp + byte_len > plen) break;
+                        if (byte_len > plen - sp) break;
                         for (uint32_t i = 0; i < byte_len; ++i) {
                             ipf_encode_data_byte(track_bits, payload[sp + i], prev_data_bit);
                         }
                         sp += byte_len;
                     } else if (ctype == 3u) {
                         // Gap (3)
-                        const uint32_t total_bits = count_in_bits ? count : (byte_len * 8u);
                         const uint8_t fill = static_cast<uint8_t>(gap_default & 0xFFu);
                         for (uint32_t bi = 0; bi < total_bits; ++bi) {
                             const uint8_t bit = (fill >> (7u - (bi & 7u))) & 1u;
@@ -884,7 +887,6 @@ bool decode_ipf(const uint8_t* data, size_t size, std::vector<IpfTrack>& out_tra
                         }
                     } else if (ctype == 5u) {
                         // Fuzzy / weak bits (5) — pseudo-random weak-bit pattern
-                        const uint32_t total_bits = count_in_bits ? count : (byte_len * 8u);
                         uint32_t prng = static_cast<uint32_t>((total_bits * 0x9E3779B9u) ^ (b * 0x85EBCA6Bu) ^ 0xC2B2AE35u);
                         if (prng == 0u) prng = 0x12345678u;
                         for (uint32_t bi = 0; bi < total_bits; ++bi) {

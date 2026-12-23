@@ -349,13 +349,14 @@ final class SdCardSheetController: NSViewController, NSTableViewDataSource, NSTa
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = Pipe()
+        let data: Data
         do {
             try p.run()
+            data = pipe.fileHandleForReading.readDataToEndOfFile()
             p.waitUntilExit()
         } catch {
             return []
         }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         guard let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
               let wholeDisks = plist["WholeDisks"] as? [String] else {
             return []
@@ -377,13 +378,14 @@ final class SdCardSheetController: NSViewController, NSTableViewDataSource, NSTa
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = Pipe()
+        let data: Data
         do {
             try p.run()
+            data = pipe.fileHandleForReading.readDataToEndOfFile()
             p.waitUntilExit()
         } catch {
             return nil
         }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         guard let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
             return nil
         }

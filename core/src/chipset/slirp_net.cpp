@@ -164,6 +164,14 @@ void SlirpNet::poll() {
                     tcp_sessions_.erase(tcp_sessions_.begin() + static_cast<ptrdiff_t>(i));
                     continue;
                 }
+            } else {
+                ++t.idle_ticks;
+                if (t.idle_ticks > 1500u) {
+                    send_tcp_seg(t, 0x14u, nullptr, 0);  // RST|ACK
+                    close(t.fd);
+                    tcp_sessions_.erase(tcp_sessions_.begin() + static_cast<ptrdiff_t>(i));
+                    continue;
+                }
             }
             ++i;
             continue;
@@ -429,6 +437,17 @@ void SlirpNet::handle_udp(const uint8_t* ip, size_t ihl, size_t total_len) {
         }
     }
     if (fd < 0) {
+        constexpr size_t kMaxUdpSessions = 64u;
+        if (udp_sessions_.size() >= kMaxUdpSessions) {
+            auto oldest = std::max_element(udp_sessions_.begin(), udp_sessions_.end(),
+                [](const UdpSession& a, const UdpSession& b) {
+                    return a.idle_ticks < b.idle_ticks;
+                });
+            if (oldest != udp_sessions_.end()) {
+                close(oldest->fd);
+                udp_sessions_.erase(oldest);
+            }
+        }
         fd = socket(AF_INET, SOCK_DGRAM, 0);
         if (fd < 0) return;
         set_nonblocking_nosigpipe(fd);

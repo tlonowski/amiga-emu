@@ -3,6 +3,7 @@ import AVFoundation
 import CoreMedia
 import CoreVideo
 import Foundation
+import os
 import AmigaCore
 
 enum AmigaMediaCapture {
@@ -77,6 +78,8 @@ final class AmigaVideoRecorder {
     private var height: Int = 0
     private var outputURL: URL?
     private var isWriting = false
+    // Checked from real-time video/audio callbacks to avoid hopping onto `queue` when idle.
+    private let activeLock = OSAllocatedUnfairLock(initialState: false)
     private var sessionStarted = false
     private var videoFrameIndex: Int64 = 0
     private var audioSampleOffset: Int64 = 0
@@ -143,6 +146,7 @@ final class AmigaVideoRecorder {
             self.height = h
             self.outputURL = url
             self.isWriting = true
+            self.activeLock.withLock { $0 = true }
             self.sessionStarted = false
             self.videoFrameIndex = 0
             self.audioSampleOffset = 0
@@ -151,6 +155,7 @@ final class AmigaVideoRecorder {
     }
 
     func appendVideoFrame(bytes: UnsafePointer<UInt32>, srcWidth: Int, srcHeight: Int) {
+        guard activeLock.withLock({ $0 }) else { return }
         let byteCount = srcWidth * srcHeight * 4
         var frameData = Data(count: byteCount)
         frameData.withUnsafeMutableBytes { dstRaw in
@@ -200,7 +205,7 @@ final class AmigaVideoRecorder {
     }
 
     func appendAudioSamples(_ interleaved: UnsafePointer<Float>, frameCount: Int) {
-        guard frameCount > 0 else { return }
+        guard frameCount > 0, activeLock.withLock({ $0 }) else { return }
         let byteCount = frameCount * 2 * MemoryLayout<Float>.size
         var data = Data(count: byteCount)
         data.withUnsafeMutableBytes { raw in
@@ -283,18 +288,25 @@ final class AmigaVideoRecorder {
                 return
             }
             self.isWriting = false
+            self.activeLock.withLock { $0 = false }
             let url = self.outputURL
             self.videoInput?.markAsFinished()
             self.audioInput?.markAsFinished()
             writer.finishWriting { [weak self] in
                 let ok = (writer.status == .completed)
-                self?.writer = nil
-                self?.videoInput = nil
-                self?.audioInput = nil
-                self?.pixelAdaptor = nil
-                self?.outputURL = nil
-                DispatchQueue.main.async {
-                    completion(ok ? url : nil)
+                self?.queue.async {
+                    guard let self = self else { return }
+                    // Don't clobber state if a new recording started before finishWriting returned.
+                    if self.writer === writer {
+                        self.writer = nil
+                        self.videoInput = nil
+                        self.audioInput = nil
+                        self.pixelAdaptor = nil
+                        self.outputURL = nil
+                    }
+                    DispatchQueue.main.async {
+                        completion(ok ? url : nil)
+                    }
                 }
             }
         }

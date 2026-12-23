@@ -117,6 +117,7 @@ private:
     uint32_t dma_cycle_accum_ = 0;
     uint8_t cd_activity_frames_ = 0;
     bool toc_sent_ = false;
+    std::string last_disc_path_;
 
     // C2P 8x32-bit transpose buffer
     std::array<uint32_t, 8> c2p_buf_{};

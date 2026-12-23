@@ -380,7 +380,9 @@ void Cd32Fmv::write8(uint32_t addr, uint8_t val) {
         return;
     }
     const uint16_t shift = ((addr & 1u) == 0u) ? 8u : 0u;
-    write16(addr & ~1u, static_cast<uint16_t>(val) << shift);
+    const uint16_t keep_mask = static_cast<uint16_t>(0x00FFu << (8u - shift));
+    const uint16_t cur = read16(addr & ~1u);
+    write16(addr & ~1u, (cur & keep_mask) | (static_cast<uint16_t>(val) << shift));
 }
 
 void Cd32Fmv::write16(uint32_t addr, uint16_t val) {

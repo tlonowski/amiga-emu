@@ -191,11 +191,12 @@ void Amiga500::remove_hdf(size_t index) {
     if (index < hdf_paths_.size()) {
         hdf_paths_.erase(hdf_paths_.begin() + static_cast<std::ptrdiff_t>(index));
     }
-    if (native_ide_enabled_ && index == 0u && gayle_ide_.hdf_attached()) {
+    const bool had_gayle = native_ide_enabled_ && gayle_ide_.hdf_attached();
+    if (had_gayle && index == 0u) {
         gayle_ide_.detach();
         return;
     }
-    hd_.remove_hdf(index);
+    hd_.remove_hdf(had_gayle ? (index - 1u) : index);
 }
 
 void Amiga500::set_shared_folder(const std::string& path, const std::string& volume_name, bool bootable) {
@@ -863,13 +864,14 @@ bool Amiga500::load_arf_file(const std::string& path) {
         floppies_[i].restore_state(floppy_states[i]);
     }
 
-    // Restore RAM buffers and re-bind CustomChips Chip RAM pointer
+    // Restore RAM buffers and re-bind CustomChips / Akiko Chip RAM pointers
+    bus_.set_a500_slow_ram_enabled(!slow_buf.empty());
     bus_.chip_ram_vec_mut() = std::move(chip_buf);
     bus_.slow_ram_vec_mut() = std::move(slow_buf);
-    bus_.set_a500_slow_ram_enabled(!bus_.slow_ram_vec().empty());
     bus_.mb_fast_ram_vec_mut() = std::move(mb_fast_buf);
     bus_.fast_ram_vec_mut() = std::move(fast_buf);
     custom_.set_chip_ram(bus_.chip_ram_vec_mut().data(), bus_.chip_ram_vec_mut().size());
+    akiko_.set_chip_ram(bus_.chip_ram_vec_mut().data(), bus_.chip_ram_vec_mut().size());
 
     // Restore component states
     bus_.restore_config_state(bus_cfg);

@@ -292,7 +292,9 @@ uint32_t AmigaBus::translate_dma_addr(uint32_t addr, bool is_write) const {
 
 void AmigaBus::account_chip_wait(uint32_t a, bool is_32bit) {
     if (suppress_wait_) return;
-    if ((a < chip_ram_.size() && !ovl_active()) || (a >= 0xDF0000u && a < 0xE00000u)) {
+    const bool is_slow_ram = (model_ == AmigaModel::A500 && !slow_ram_.empty() &&
+                              a >= 0x00C00000u && a < 0x00C00000u + slow_ram_.size());
+    if ((a < chip_ram_.size() && !ovl_active()) || is_slow_ram || (a >= 0xDF0000u && a < 0xE00000u)) {
         uint32_t wait = custom_.cpu_chip_wait_cycles(is_32bit);
         if (model_ == AmigaModel::A1200 || model_ == AmigaModel::CD32) {
             // 68EC020 (14 MHz) accesses to 7 MHz Chip RAM / Custom synchronize to the 7 MHz bus.
@@ -495,15 +497,17 @@ uint8_t AmigaBus::read8_mapped(uint32_t a, bool& out_mapped) {
             const bool nic_in = (pcmcia_nic_ && pcmcia_nic_->inserted());
             const uint8_t nic_irq = (nic_in && pcmcia_nic_->irq_pending()) ? 0x04u : 0x00u;
             const uint8_t cd_chg = (pcmcia_nic_ && pcmcia_nic_->status_changed()) ? 0x40u : 0x00u;
-            if (a == 0xDA8000u) {
+            // Gayle status/intreq/intena/cfg registers decode on 4 KB page boundaries.
+            const uint32_t page = a & 0xFFF000u;
+            if (page == 0xDA8000u) {
                 const uint8_t card_bits = nic_in
                     ? static_cast<uint8_t>(0x70u | (pcmcia_nic_->irq_pending() ? 0x00u : 0x04u))
                     : 0x00u;
                 return static_cast<uint8_t>((gayle_status_ & 0x03u) | card_bits | ide_irq);
             }
-            if (a == 0xDA9000u) return static_cast<uint8_t>(gayle_intreq_ | ide_irq | nic_irq | cd_chg);
-            if (a == 0xDAA000u) return gayle_intena_;
-            if (a == 0xDAB000u) return gayle_cfg_;
+            if (page == 0xDA9000u) return static_cast<uint8_t>(gayle_intreq_ | ide_irq | nic_irq | cd_chg);
+            if (page == 0xDAA000u) return gayle_intena_;
+            if (page == 0xDAB000u) return gayle_cfg_;
             return 0x00;
         }
         if (pcmcia_nic_ && pcmcia_nic_->inserted()) {
@@ -607,16 +611,16 @@ uint32_t AmigaBus::read32(uint32_t addr) {
                    (static_cast<uint32_t>(p[2]) << 8) |
                    static_cast<uint32_t>(p[3]);
         };
-        if (a + 3u < chip_ram_.size() && !ovl_active()) {
+        if (chip_ram_.size() >= 4u && a <= chip_ram_.size() - 4u && !ovl_active()) {
             return read_be32(&chip_ram_[a]);
         }
-        if (!mb_fast_ram_.empty() && a >= 0x07000000u && a + 3u < 0x07000000u + mb_fast_ram_.size()) {
+        if (mb_fast_ram_.size() >= 4u && a >= 0x07000000u && a - 0x07000000u <= mb_fast_ram_.size() - 4u) {
             return read_be32(&mb_fast_ram_[a - 0x07000000u]);
         }
-        if (fast_ram_mapped() && a >= fast_ram_base_ && a + 3u < fast_ram_base_ + fast_ram_.size()) {
+        if (fast_ram_mapped() && fast_ram_.size() >= 4u && a >= fast_ram_base_ && a - fast_ram_base_ <= fast_ram_.size() - 4u) {
             return read_be32(&fast_ram_[a - fast_ram_base_]);
         }
-        if (a >= 0x00F80000u && a + 3u < 0x01000000u) {
+        if (a >= 0x00F80000u && a <= 0x01000000u - 4u) {
             return (static_cast<uint32_t>(read_rom8(a - 0x00F80000u)) << 24) |
                    (static_cast<uint32_t>(read_rom8(a - 0x00F80000u + 1u)) << 16) |
                    (static_cast<uint32_t>(read_rom8(a - 0x00F80000u + 2u)) << 8) |
@@ -839,15 +843,15 @@ void AmigaBus::write8(uint32_t addr, uint8_t val) {
     } else if (model_ == AmigaModel::A1200 || model_ == AmigaModel::A600) {
         if (a >= 0xDE1000u && a < 0xDE2000u) {
             gayle_id_shift_ = 0;
-        } else if (a == 0xDA9000u) {
+        } else if ((a & 0xFFF000u) == 0xDA9000u) {
             // Gayle INTREQ is write-0-to-clear (hardware sets bits; CPU clears bits by writing 0).
             gayle_intreq_ &= val;
             if (pcmcia_nic_ && (val & 0x40u) == 0u) {
                 pcmcia_nic_->clear_status_changed();
             }
-        } else if (a == 0xDAA000u) {
+        } else if ((a & 0xFFF000u) == 0xDAA000u) {
             gayle_intena_ = val;
-        } else if (a == 0xDAB000u) {
+        } else if ((a & 0xFFF000u) == 0xDAB000u) {
             gayle_cfg_ = val;
         } else if (a >= 0xDA2000u && a < 0xDA4000u && gayle_ide_ && gayle_ide_->attached()) {
             gayle_ide_->write8(a, val);
@@ -954,15 +958,15 @@ void AmigaBus::write32(uint32_t addr, uint32_t val) {
             p[2] = static_cast<uint8_t>(v >> 8);
             p[3] = static_cast<uint8_t>(v);
         };
-        if (a + 3u < chip_ram_.size()) {
+        if (chip_ram_.size() >= 4u && a <= chip_ram_.size() - 4u) {
             write_be32(&chip_ram_[a], val);
             return;
         }
-        if (!mb_fast_ram_.empty() && a >= 0x07000000u && a + 3u < 0x07000000u + mb_fast_ram_.size()) {
+        if (mb_fast_ram_.size() >= 4u && a >= 0x07000000u && a - 0x07000000u <= mb_fast_ram_.size() - 4u) {
             write_be32(&mb_fast_ram_[a - 0x07000000u], val);
             return;
         }
-        if (fast_ram_mapped() && a >= fast_ram_base_ && a + 3u < fast_ram_base_ + fast_ram_.size()) {
+        if (fast_ram_mapped() && fast_ram_.size() >= 4u && a >= fast_ram_base_ && a - fast_ram_base_ <= fast_ram_.size() - 4u) {
             write_be32(&fast_ram_[a - fast_ram_base_], val);
             return;
         }
@@ -1034,9 +1038,8 @@ uint8_t AmigaBus::read_rtc8(uint32_t addr) const {
                           ? rtc_hold_time_
                           : std::time(nullptr);
     std::tm tm_val{};
-    if (const std::tm* lt = std::localtime(&now)) {
-        tm_val = *lt;
-    }
+    // localtime_r avoids races with host threads using libc's static tm buffer.
+    localtime_r(&now, &tm_val);
     const uint8_t sec = static_cast<uint8_t>(std::clamp(tm_val.tm_sec, 0, 59));
     const uint8_t min = static_cast<uint8_t>(std::clamp(tm_val.tm_min, 0, 59));
     const uint8_t hour = static_cast<uint8_t>(std::clamp(tm_val.tm_hour, 0, 23));

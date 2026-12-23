@@ -14,9 +14,10 @@ namespace amiga {
 /// Unit 0 (Master): .hdf ATA hard disk. Unit 1 (Slave): ATAPI CD-ROM drive.
 class GayleIde {
 public:
+    ~GayleIde();
     bool attach_hdf(const std::string& path);
     void detach();
-    bool hdf_attached() const { return file_.is_open(); }
+    bool hdf_attached() const { return file_.is_open() || raw_fd_ >= 0; }
 
     bool attach_cdrom(const std::string& path);
     void detach_cdrom();
@@ -48,6 +49,8 @@ private:
 
     std::string path_;
     std::fstream file_;
+    int raw_fd_ = -1;
+    bool read_only_ = false;
     uint64_t total_sectors_ = 0;
     uint16_t geom_cyls_ = 0;
     uint8_t geom_heads_ = 16;

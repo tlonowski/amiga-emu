@@ -97,8 +97,15 @@ void Akiko::reset() {
 }
 
 void Akiko::tick(uint32_t cycles) {
-    if (cdrom_ && cdrom_->media_changed()) {
-        toc_sent_ = false;
+    if (cdrom_) {
+        // Track disc path changes explicitly; media_changed() can be cleared on reset.
+        if (cdrom_->disc_path() != last_disc_path_) {
+            last_disc_path_ = cdrom_->disc_path();
+            toc_sent_ = false;
+        }
+        if (cdrom_->media_changed()) {
+            toc_sent_ = false;
+        }
     }
     if ((config_ & CFG_TXEN) != 0u && tx_head_ != tx_tail_) {
         process_cd_tx();
@@ -608,8 +615,14 @@ void Akiko::write32(uint32_t addr, uint32_t val) {
 
 void Akiko::write16(uint32_t addr, uint16_t val) {
     const uint32_t reg = addr & 0xFFFCu;
-    if (reg == 0x0020u && (addr & 2u) == 0u) {
-        if (val != 0u) {
+    // Kickstart/CD32 drivers sometimes touch INTREQ/DMA_ENABLE at word/byte width.
+    if (reg == 0x0004u) {
+        const uint32_t shift = ((addr & 2u) == 0u) ? 16u : 0u;
+        intreq_ &= ~(static_cast<uint32_t>(val) << shift);
+        return;
+    }
+    if (reg == 0x0020u) {
+        if ((addr & 2u) == 0u && val != 0u) {
             dma_enable_mask_ |= val;
         }
         return;
@@ -631,6 +644,19 @@ void Akiko::write16(uint32_t addr, uint16_t val) {
 
 void Akiko::write8(uint32_t addr, uint8_t val) {
     const uint32_t reg = addr & 0xFFFCu;
+    if (reg == 0x0004u) {
+        const uint32_t shift = (3u - (addr & 3u)) * 8u;
+        intreq_ &= ~(static_cast<uint32_t>(val) << shift);
+        return;
+    }
+    if (reg == 0x0020u) {
+        const uint32_t byte_off = addr & 3u;
+        if (byte_off < 2u && val != 0u) {
+            const uint16_t mask = (byte_off == 0u) ? static_cast<uint16_t>(val << 8) : static_cast<uint16_t>(val);
+            dma_enable_mask_ |= mask;
+        }
+        return;
+    }
     if (reg == 0x0030u && (addr & 3u) == 0u) {
         i2c_write(val);
         return;

@@ -288,6 +288,13 @@ uint32_t M68k::translate_mmu_addr(uint32_t logical_addr, bool is_write,
     const uint32_t top8 = (logical_addr >> 24) & 0xFFu;
     if ((top8 & ~mask) != (base & ~mask))
       return false;
+    // Match FC2 (supervisor) + FC1:0 (instruction=2 / data=1) against TT FC base/mask.
+    const uint32_t fc = static_cast<uint32_t>(((sr_ & FLAG_S) != 0 ? 4u : 0u) |
+                                              (is_instruction ? 2u : 1u));
+    const uint32_t fc_base = (tt >> 4) & 0x7u;
+    const uint32_t fc_mask = tt & 0x7u;
+    if ((fc & ~fc_mask) != (fc_base & ~fc_mask))
+      return false;
     const bool rw_mask = (tt & 0x00000100u) != 0u; // RWM == 1 ignores R/W
     if (!rw_mask) {
       const bool want_read = (tt & 0x00000200u) != 0u;
@@ -441,19 +448,27 @@ uint32_t M68k::dcache_read(uint32_t logical_addr, Size s) {
   if (in_step_ && !is_020() && s != Size::Byte && (logical_addr & 1u) != 0u) {
     throw HardwareFault{3u, logical_addr, false, false};
   }
+  const bool mmu_active = is_32bit() && ((mmu_tc_ & 0x80000000u) != 0u ||
+                                         ((mmu_tt0_ | mmu_tt1_) & 0x8000u) != 0u);
+  const uint32_t nbytes = static_cast<uint32_t>(s);
+  // Split unaligned accesses crossing the smallest 256-byte MMU page so the
+  // second page still goes through translation and faults if unmapped.
+  if (mmu_active && s != Size::Byte && ((logical_addr & 0xFFu) + nbytes > 0x100u)) {
+    uint32_t res = 0;
+    for (uint32_t i = 0; i < nbytes; ++i) {
+      res = (res << 8) | (dcache_read(logical_addr + i, Size::Byte) & 0xFFu);
+    }
+    return res;
+  }
   bool mmu_ci = false;
   const uint32_t addr =
-      (is_32bit() && ((mmu_tc_ & 0x80000000u) != 0u ||
-                      ((mmu_tt0_ | mmu_tt1_) & 0x8000u) != 0u))
-          ? translate_mmu_addr(logical_addr, false, mmu_ci)
-          : logical_addr;
+      mmu_active ? translate_mmu_addr(logical_addr, false, mmu_ci) : logical_addr;
   if (!is_32bit() || (cacr_ & 0x0100u) == 0u || mmu_ci ||
       !bus_.is_data_cacheable(addr)) {
     if (in_step_) bus_.on_bus_access((s == Size::Long) ? 8u : 4u);
     return read_sized(bus_, addr, s);
   }
   const uint32_t byte_off = addr & 3u;
-  const uint32_t nbytes = static_cast<uint32_t>(s);
   if (byte_off + nbytes > 4u) {
     uint32_t res = 0;
     for (uint32_t i = 0; i < nbytes; ++i) {
@@ -508,12 +523,20 @@ void M68k::dcache_write(uint32_t logical_addr, Size s, uint32_t val) {
   if (in_step_ && !is_020() && s != Size::Byte && (logical_addr & 1u) != 0u) {
     throw HardwareFault{3u, logical_addr, true, false};
   }
+  const bool mmu_active = is_32bit() && ((mmu_tc_ & 0x80000000u) != 0u ||
+                                         ((mmu_tt0_ | mmu_tt1_) & 0x8000u) != 0u);
+  const uint32_t nbytes = static_cast<uint32_t>(s);
+  // Same 256-byte MMU page boundary split on writes.
+  if (mmu_active && s != Size::Byte && ((logical_addr & 0xFFu) + nbytes > 0x100u)) {
+    for (uint32_t i = 0; i < nbytes; ++i) {
+      const uint32_t shift = (nbytes - 1u - i) * 8u;
+      dcache_write(logical_addr + i, Size::Byte, (val >> shift) & 0xFFu);
+    }
+    return;
+  }
   bool mmu_ci = false;
   const uint32_t addr =
-      (is_32bit() && ((mmu_tc_ & 0x80000000u) != 0u ||
-                      ((mmu_tt0_ | mmu_tt1_) & 0x8000u) != 0u))
-          ? translate_mmu_addr(logical_addr, true, mmu_ci)
-          : logical_addr;
+      mmu_active ? translate_mmu_addr(logical_addr, true, mmu_ci) : logical_addr;
   // 68030 D-Cache is always write-through to the external bus
   if (in_step_) bus_.on_bus_access((s == Size::Long) ? 8u : 4u);
   write_sized(bus_, addr, s, val);
@@ -522,7 +545,6 @@ void M68k::dcache_write(uint32_t logical_addr, Size s, uint32_t val) {
     return;
   }
   const uint32_t byte_off = addr & 3u;
-  const uint32_t nbytes = static_cast<uint32_t>(s);
   if (byte_off + nbytes > 4u) {
     invalidate_dcache_entry(addr);
     invalidate_dcache_entry(addr + nbytes - 1u);
@@ -1976,13 +1998,18 @@ uint32_t M68k::exec_group4(uint16_t op) {
                                        d_[dq])
                 : static_cast<int64_t>(static_cast<int32_t>(d_[dq]));
       const int64_t divisor = static_cast<int32_t>(src);
-      const int64_t q = dividend / divisor;
-      const int64_t r = dividend % divisor;
-      if (q < INT32_MIN || q > INT32_MAX) {
+      // Guard INT64_MIN / -1 before dividing to avoid signed overflow UB.
+      if (dividend == INT64_MIN && divisor == -1) {
         overflow = true;
       } else {
-        quot = static_cast<uint32_t>(static_cast<int32_t>(q));
-        rem = static_cast<uint32_t>(static_cast<int32_t>(r));
+        const int64_t q = dividend / divisor;
+        const int64_t r = dividend % divisor;
+        if (q < INT32_MIN || q > INT32_MAX) {
+          overflow = true;
+        } else {
+          quot = static_cast<uint32_t>(static_cast<int32_t>(q));
+          rem = static_cast<uint32_t>(static_cast<int32_t>(r));
+        }
       }
     } else {
       const uint64_t dividend =
@@ -2841,11 +2868,13 @@ uint32_t M68k::exec_bitfield(uint16_t op) {
     }
   } else {
     ea = resolve_ea(ea_mode, ea_reg, Size::Byte);
-    const int32_t byte_delta =
-        (offset >= 0) ? (offset >> 3) : -((-offset + 7) >> 3);
+    // Widen before negating so INT32_MIN bitfield offsets don't overflow.
+    const int64_t off64 = offset;
+    const int64_t byte_delta =
+        (off64 >= 0) ? (off64 >> 3) : -((-off64 + 7) >> 3);
     base_byte =
-        static_cast<uint32_t>(static_cast<int32_t>(ea.addr) + byte_delta);
-    bit_off = static_cast<uint32_t>(offset - byte_delta * 8);
+        static_cast<uint32_t>(static_cast<int64_t>(ea.addr) + byte_delta);
+    bit_off = static_cast<uint32_t>(off64 - byte_delta * 8);
     num_bytes = (bit_off + width + 7u) / 8u;
     uint64_t raw = 0;
     for (uint32_t i = 0; i < num_bytes; ++i) {
@@ -3797,9 +3826,10 @@ uint32_t M68k::exec_fpu(uint16_t op) {
     break;
   }
 
+  const bool dst_snan = !rm && fp_[dst_fp].is_snan();
   fp_[dst_fp] = res;
   update_fpcc(res);
-  if (src.is_snan() || (!rm && fp_[dst_fp].is_snan())) {
+  if (src.is_snan() || dst_snan) {
     fpsr_ |= (1u << 14) | (1u << 7);  // EXC SNAN + AEXC IOP
   } else if (res.is_nan()) {
     fpsr_ |= (1u << 13) | (1u << 7);  // EXC OPERR + AEXC IOP

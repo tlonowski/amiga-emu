@@ -228,6 +228,7 @@ bool AtapiCdrom::parse_cue(const std::string& cue_path) {
         uint32_t index00_frames = 0;
         bool has_index00 = false;
         uint32_t index01_frames = 0;
+        uint32_t pregap_frames = 0;
         std::string file_path;
     };
 
@@ -311,6 +312,14 @@ bool AtapiCdrom::parse_cue(const std::string& cue_path) {
             } else if (idx_num == 1 && parse_cue_msf(msf_str, frames)) {
                 cur_track.index01_frames = frames;
             }
+        } else if (cmd_l == "pregap" && in_track) {
+            // PREGAP inserts virtual silence not present in the backing BIN/WAV file.
+            std::string msf_str;
+            iss >> msf_str;
+            uint32_t frames = 0;
+            if (parse_cue_msf(msf_str, frames)) {
+                cur_track.pregap_frames += frames;
+            }
         }
     }
     if (in_track) {
@@ -337,6 +346,7 @@ bool AtapiCdrom::parse_cue(const std::string& cue_path) {
             }
         }
 
+        disc_lba += rt.pregap_frames;
         CdTrack ct;
         ct.number = rt.number;
         ct.is_audio = rt.is_audio;
@@ -375,6 +385,9 @@ bool AtapiCdrom::read_user_sector(uint32_t lba, uint8_t* dst2048) {
             const off_t off = static_cast<off_t>(rel_sec * 2048ull);
             const ssize_t n = ::pread(raw_fd_, dst2048, 2048, off);
             return n == 2048;
+        }
+        if (raw_block_size_ < 2048u) {
+            return false;
         }
         std::vector<uint8_t> tmp(raw_block_size_);
         const off_t off = static_cast<off_t>(rel_sec * raw_block_size_);
@@ -518,6 +531,12 @@ bool AtapiCdrom::execute_cdb(const uint8_t* cdb, std::vector<uint8_t>& out_data)
 
     // Commands allowed when no disc is loaded
     if (op == 0x12u) {  // INQUIRY
+        // SPC allows allocation_length == 0 (no data phase, no error).
+        if (cdb[4] == 0u) {
+            out_data.clear();
+            clear_sense();
+            return true;
+        }
         const size_t alloc_len = std::max<size_t>(36u, cdb[4]);
         out_data.assign(alloc_len, 0);
         out_data[0] = 0x05u;  // CD/DVD-ROM
@@ -528,7 +547,7 @@ bool AtapiCdrom::execute_cdb(const uint8_t* cdb, std::vector<uint8_t>& out_data)
         std::memcpy(out_data.data() + 8,  "AmigaEmu", 8);
         std::memcpy(out_data.data() + 16, "ATAPI CD-ROM    ", 16);
         std::memcpy(out_data.data() + 32, "1.0 ", 4);
-        if (alloc_len > cdb[4] && cdb[4] > 0) out_data.resize(cdb[4]);
+        if (alloc_len > cdb[4]) out_data.resize(cdb[4]);
         clear_sense();
         return true;
     }
@@ -594,7 +613,8 @@ bool AtapiCdrom::execute_cdb(const uint8_t* cdb, std::vector<uint8_t>& out_data)
                 clear_sense();
                 return true;
             }
-            if (lba + count > total_sectors_) {
+            // Promote to 64-bit before adding to prevent LBA + count wraparound.
+            if (static_cast<uint64_t>(lba) + count > total_sectors_) {
                 set_sense(0x05u, 0x21u, 0x00u);  // ILLEGAL REQUEST - LBA OUT OF RANGE
                 return false;
             }
@@ -619,7 +639,8 @@ bool AtapiCdrom::execute_cdb(const uint8_t* cdb, std::vector<uint8_t>& out_data)
                 clear_sense();
                 return true;
             }
-            if (lba + count > total_sectors_) {
+            // Promote to 64-bit before adding to prevent LBA + count wraparound.
+            if (static_cast<uint64_t>(lba) + count > total_sectors_) {
                 set_sense(0x05u, 0x21u, 0x00u);
                 return false;
             }
@@ -759,7 +780,8 @@ bool AtapiCdrom::execute_cdb(const uint8_t* cdb, std::vector<uint8_t>& out_data)
                 cdda_paused_ = false;
             } else {
                 cdda_cur_lba_ = std::min(lba, total_sectors_);
-                cdda_end_lba_ = std::min(lba + len, total_sectors_);
+                const uint64_t end64 = static_cast<uint64_t>(lba) + len;
+                cdda_end_lba_ = static_cast<uint32_t>(std::min<uint64_t>(end64, total_sectors_));
                 cdda_sample_pos_ = 0.0;
                 cdda_cached_lba_ = 0xFFFFFFFFu;
                 cdda_playing_ = (cdda_cur_lba_ < cdda_end_lba_);

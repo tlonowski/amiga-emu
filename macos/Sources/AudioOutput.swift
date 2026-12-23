@@ -7,9 +7,10 @@ final class AmigaAudioOutput {
     private var scratch = [Float](repeating: 0, count: 4096 * 2)
     private var lastL: Float = 0
     private var lastR: Float = 0
-    var onAudioSamples: ((UnsafePointer<Float>, Int) -> Void)?
+    private let onAudioSamples: ((UnsafePointer<Float>, Int) -> Void)?
 
-    init(machine: OpaquePointer) {
+    init(machine: OpaquePointer, onAudioSamples: ((UnsafePointer<Float>, Int) -> Void)? = nil) {
+        self.onAudioSamples = onAudioSamples
         let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
 
         sourceNode = AVAudioSourceNode(format: format) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in

@@ -29,21 +29,24 @@ enum WHDLoadManager {
         let fm = FileManager.default
         let lhaURL = URL(fileURLWithPath: lhaPath)
         let pkgName = lhaURL.deletingPathExtension().lastPathComponent
+        var pathHash: UInt64 = 14695981039346656037
+        for b in lhaPath.utf8 {
+            pathHash ^= UInt64(b)
+            pathHash &*= 1099511628211
+        }
+        let cacheKey = "\(pkgName)_\(String(pathHash, radix: 16))"
         let destRoot = URL(fileURLWithPath: tempRootPath, isDirectory: true)
-            .appendingPathComponent(pkgName, isDirectory: true)
+            .appendingPathComponent(cacheKey, isDirectory: true)
 
         try? fm.createDirectory(at: destRoot.deletingLastPathComponent(), withIntermediateDirectories: true)
 
         let markerURL = destRoot.appendingPathComponent(".whdload_ok")
-        var needsExtract = !fm.fileExists(atPath: markerURL.path)
-        if !needsExtract,
-           let lhaAttrs = try? fm.attributesOfItem(atPath: lhaPath),
-           let lhaDate = lhaAttrs[.modificationDate] as? Date,
-           let markAttrs = try? fm.attributesOfItem(atPath: markerURL.path),
-           let markDate = markAttrs[.modificationDate] as? Date,
-           lhaDate > markDate {
-            needsExtract = true
-        }
+        let lhaAttrs = try? fm.attributesOfItem(atPath: lhaPath)
+        let lhaSize = (lhaAttrs?[.size] as? NSNumber)?.uint64Value ?? 0
+        let lhaMtime = (lhaAttrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let expectedMeta = "\(lhaPath)\n\(lhaSize):\(lhaMtime)"
+        let existingMeta = try? String(contentsOf: markerURL, encoding: .utf8)
+        let needsExtract = (existingMeta != expectedMeta)
 
         if needsExtract {
             if fm.fileExists(atPath: destRoot.path) {
@@ -51,7 +54,7 @@ enum WHDLoadManager {
             }
             try fm.createDirectory(at: destRoot, withIntermediateDirectories: true)
             try extractArchive(lhaPath: lhaPath, into: destRoot.path)
-            fm.createFile(atPath: markerURL.path, contents: Data())
+            try? expectedMeta.write(to: markerURL, atomically: true, encoding: .utf8)
         }
 
         let gameDir = resolveGameDirectory(root: destRoot)
@@ -88,12 +91,12 @@ enum WHDLoadManager {
         let sDir = gameDir.appendingPathComponent("S", isDirectory: true)
         try? fm.createDirectory(at: sDir, withIntermediateDirectories: true)
         let startupURL = sDir.appendingPathComponent("Startup-Sequence")
-        let slaveURL = URL(fileURLWithPath: slave)
-        let slaveSubdir = slaveURL.deletingLastPathComponent().path
-        let slaveFile = slaveURL.lastPathComponent
+        let slaveNS = slave as NSString
+        let slaveSubdir = slaveNS.deletingLastPathComponent
+        let slaveFile = slaveNS.lastPathComponent
         let startup: String
         if !slaveSubdir.isEmpty && slaveSubdir != "." {
-            startup = "CD \"\(slaveSubdir.replacingOccurrences(of: "/", with: "/"))\"\nC:WHDLoad SLAVE=\"\(slaveFile)\" PRELOAD\n"
+            startup = "CD \"\(slaveSubdir)\"\nC:WHDLoad SLAVE=\"\(slaveFile)\" PRELOAD\n"
         } else {
             startup = "C:WHDLoad SLAVE=\"\(slaveFile)\" PRELOAD\n"
         }

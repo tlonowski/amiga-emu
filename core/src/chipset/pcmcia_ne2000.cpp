@@ -256,8 +256,9 @@ uint16_t PcmciaNe2000::read_io16(uint32_t offset) {
     const uint32_t reg = decode_io_reg(offset);
     if (reg >= 0x10u && reg < 0x18u) {
         const uint8_t hi = (rsar_ < sram_.size()) ? sram_[rsar_] : 0xFFu;
-        const uint8_t lo = ((rsar_ + 1u) < sram_.size()) ? sram_[rsar_ + 1u] : 0xFFu;
-        advance_rsar(2u);
+        advance_rsar(1u);
+        const uint8_t lo = (rsar_ < sram_.size()) ? sram_[rsar_] : 0xFFu;
+        advance_rsar(1u);
         if (rbcr_ > 0) {
             rbcr_ = (rbcr_ > 2u) ? static_cast<uint16_t>(rbcr_ - 2u) : 0u;
             if (rbcr_ == 0) {
@@ -427,24 +428,27 @@ void PcmciaNe2000::deliver_pending_rx() {
 
 bool PcmciaNe2000::write_rx_ring(const uint8_t* data, size_t len) {
     if (pstop_ <= pstart_ || pstart_ < 0x40u || pstop_ > 0x80u) return false;
+    if (curr_ < pstart_ || curr_ >= pstop_) curr_ = pstart_;
+    if (bnry_ < pstart_ || bnry_ >= pstop_) bnry_ = pstart_;
     const size_t packet_bytes = len + 4u;  // 4-byte NE2000 RX header
-    const uint8_t pages_needed = static_cast<uint8_t>((packet_bytes + 255u) / 256u);
-    const uint8_t ring_pages = static_cast<uint8_t>(pstop_ - pstart_);
+    const uint16_t pages_needed = static_cast<uint16_t>((packet_bytes + 255u) / 256u);
+    const uint16_t ring_pages = static_cast<uint16_t>(pstop_ - pstart_);
     if (pages_needed >= ring_pages) return false;
 
-    const uint8_t free_pages = (curr_ >= bnry_)
-                                   ? static_cast<uint8_t>(ring_pages - (curr_ - bnry_))
-                                   : static_cast<uint8_t>(bnry_ - curr_);
+    const uint16_t free_pages = (curr_ >= bnry_)
+                                    ? static_cast<uint16_t>(ring_pages - (curr_ - bnry_))
+                                    : static_cast<uint16_t>(bnry_ - curr_);
     if (free_pages <= pages_needed) {
         isr_ |= 0x10u;  // OVW (Overwrite Warning)
         if (cntr2_ < 0xFFu) ++cntr2_;  // Missed packet counter
         return false;
     }
 
-    uint8_t next_page = static_cast<uint8_t>(curr_ + pages_needed);
-    if (next_page >= pstop_) {
-        next_page = static_cast<uint8_t>(pstart_ + (next_page - pstop_));
+    uint16_t next_page16 = static_cast<uint16_t>(curr_) + pages_needed;
+    if (next_page16 >= pstop_) {
+        next_page16 = static_cast<uint16_t>(pstart_) + (next_page16 - pstop_);
     }
+    const uint8_t next_page = static_cast<uint8_t>(next_page16);
 
     const uint32_t hdr_addr = static_cast<uint32_t>(curr_) << 8;
     if (hdr_addr + 4u > sram_.size()) return false;

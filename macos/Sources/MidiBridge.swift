@@ -25,11 +25,16 @@ final class AmigaMidiBridge {
     }
 
     deinit {
-        if virtualSrc != 0 { MIDIEndpointDispose(virtualSrc) }
-        if virtualDst != 0 { MIDIEndpointDispose(virtualDst) }
-        if outPort != 0 { MIDIPortDispose(outPort) }
-        if inPort != 0 { MIDIPortDispose(inPort) }
-        if client != 0 { MIDIClientDispose(client) }
+        stop()
+    }
+
+    func stop() {
+        if virtualSrc != 0 { MIDIEndpointDispose(virtualSrc); virtualSrc = 0 }
+        if virtualDst != 0 { MIDIEndpointDispose(virtualDst); virtualDst = 0 }
+        if outPort != 0 { MIDIPortDispose(outPort); outPort = 0 }
+        if inPort != 0 { MIDIPortDispose(inPort); inPort = 0 }
+        if client != 0 { MIDIClientDispose(client); client = 0 }
+        connectedSources.removeAll()
     }
 
     private func setupCoreMidi() {
@@ -81,15 +86,20 @@ final class AmigaMidiBridge {
     }
 
     private func handleIncomingPacketList(_ pktList: UnsafePointer<MIDIPacketList>) {
-        var packet = pktList.pointee.packet
-        for _ in 0..<pktList.pointee.numPackets {
-            let len = Int(packet.length)
-            withUnsafeBytes(of: packet.data) { raw in
-                for i in 0..<min(len, raw.count) {
-                    amiga_push_midi_rx(machine, raw[i])
-                }
+        let numPackets = pktList.pointee.numPackets
+        guard numPackets > 0,
+              let packetOffset = MemoryLayout<MIDIPacketList>.offset(of: \.packet),
+              let dataOffset = MemoryLayout<MIDIPacket>.offset(of: \.data) else { return }
+        var pktPtr = UnsafeMutablePointer<MIDIPacket>(
+            mutating: UnsafeRawPointer(pktList).advanced(by: packetOffset).assumingMemoryBound(to: MIDIPacket.self)
+        )
+        for _ in 0..<numPackets {
+            let len = Int(pktPtr.pointee.length)
+            let bytes = UnsafeRawPointer(pktPtr).advanced(by: dataOffset).assumingMemoryBound(to: UInt8.self)
+            for i in 0..<len {
+                amiga_push_midi_rx(machine, bytes[i])
             }
-            packet = MIDIPacketNext(&packet).pointee
+            pktPtr = MIDIPacketNext(pktPtr)
         }
     }
 

@@ -261,8 +261,10 @@ void ToccataAudio::next_stereo_sample(float& out_l, float& out_r) {
                 // AD1848: -1.5 dB per step (10^(-1.5*atten/20))
                 return std::pow(10.0f, -0.075f * static_cast<float>(atten));
             };
-            cur_l_ = read_sample() * dac_gain(ad_regs_[6]);
-            cur_r_ = (stereo ? read_sample() : cur_l_) * dac_gain(ad_regs_[7]);
+            const float s_l = read_sample();
+            const float s_r = stereo ? read_sample() : s_l;
+            cur_l_ = s_l * dac_gain(ad_regs_[6]);
+            cur_r_ = s_r * dac_gain(ad_regs_[7]);
             if (irq_enable_ && fifo_count_ < 512u) {
                 fifo_irq_ = true;
             }

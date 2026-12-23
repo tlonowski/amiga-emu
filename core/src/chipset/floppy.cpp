@@ -88,6 +88,7 @@ bool FloppyDrive::insert_scp(const uint8_t* data, size_t size) {
 
     for (auto& t : scp_tracks_) t.clear();
     for (auto& c : scp_byte_cycles_) c.clear();
+    for (auto& b : scp_track_bits_) b.clear();
     bool any_track = false;
 
     for (size_t trk = 0; trk < MAX_SCP_TRACKS; ++trk) {
@@ -202,6 +203,7 @@ bool FloppyDrive::insert_scp(const uint8_t* data, size_t size) {
 bool FloppyDrive::insert_ipf(const uint8_t* data, size_t size) {
     for (auto& t : scp_tracks_) t.clear();
     for (auto& c : scp_byte_cycles_) c.clear();
+    for (auto& b : scp_track_bits_) b.clear();
     for (auto& b : scp_track_bits_) b.clear();
     std::vector<IpfTrack> tracks;
     if (!decode_ipf(data, size, tracks)) {
@@ -530,7 +532,8 @@ void FloppyDrive::encode_track(uint8_t cyl, uint8_t side) {
 
         // Data block (512 bytes) -> 1024 MFM bytes
         const size_t adf_off = (static_cast<size_t>(linear_track) * 11u + sec) * 512u;
-        const uint8_t* sec_data = &adf_data_[adf_off];
+        static const uint8_t kZeroSector[512]{};
+        const uint8_t* sec_data = (adf_off + 512u <= adf_data_.size()) ? &adf_data_[adf_off] : kZeroSector;
         uint8_t* data_mfm = &raw[pos + 8];
         uint8_t data_prev = 0;
         mfm_encode_block(sec_data, sec_data, 512, data_mfm, data_prev);

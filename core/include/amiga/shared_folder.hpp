@@ -50,6 +50,7 @@ private:
         std::fstream stream;
         std::filesystem::path host_path;
         bool writable = false;
+        bool write_only = false;
     };
 
     void build_rom();

@@ -61,6 +61,17 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
         }
     }
 
+    deinit {
+        if let monitor = mouseEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseEventMonitor = nil
+        }
+        if mouseGrabbed {
+            CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+            NSCursor.unhide()
+        }
+    }
+
     private func warpCursorToCenter() {
         guard let win = window, let screen = win.screen ?? NSScreen.main else { return }
         let viewRect = convert(bounds, to: nil)

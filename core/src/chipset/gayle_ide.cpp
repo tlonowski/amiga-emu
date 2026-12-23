@@ -2,6 +2,15 @@
 
 #include <algorithm>
 #include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE
+#include <sys/disk.h>
+#include <sys/ioctl.h>
+#endif
+#endif
 
 namespace amiga {
 
@@ -29,20 +38,72 @@ void set_ata_string(std::array<uint8_t, 512>& buf, size_t start_word, size_t num
 }
 }  // namespace
 
+GayleIde::~GayleIde() {
+    detach();
+}
+
 bool GayleIde::attach_hdf(const std::string& path) {
     detach();
-    std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
-    if (!f.is_open()) {
-        return false;
+
+    uint64_t total_bytes = 0;
+    const bool is_dev = path.rfind("/dev/", 0) == 0;
+    if (is_dev) {
+        // Raw /dev/rdiskX nodes may be write-protected or owned by root on macOS,
+        // so fall back to read-only instead of failing the attach.
+        int fd = ::open(path.c_str(), O_RDWR);
+        bool ro = false;
+        if (fd < 0) {
+            fd = ::open(path.c_str(), O_RDONLY);
+            ro = (fd >= 0);
+        }
+        if (fd < 0) {
+            return false;
+        }
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+        // lseek(SEEK_END) returns 0 on macOS raw block/char disk nodes; query geometry via ioctl.
+        uint32_t blk_size = 0;
+        uint64_t blk_count = 0;
+        if (::ioctl(fd, DKIOCGETBLOCKSIZE, &blk_size) == 0 &&
+            ::ioctl(fd, DKIOCGETBLOCKCOUNT, &blk_count) == 0 &&
+            blk_size > 0 && blk_count > 0) {
+            total_bytes = static_cast<uint64_t>(blk_size) * blk_count;
+        }
+#endif
+        if (total_bytes < 512) {
+            const off_t end_off = ::lseek(fd, 0, SEEK_END);
+            if (end_off > 0) {
+                total_bytes = static_cast<uint64_t>(end_off);
+            }
+            ::lseek(fd, 0, SEEK_SET);
+        }
+        if (total_bytes < 512) {
+            ::close(fd);
+            return false;
+        }
+        raw_fd_ = fd;
+        read_only_ = ro;
+    } else {
+        std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+        bool ro = false;
+        if (!f.is_open()) {
+            f.open(path, std::ios::in | std::ios::binary);
+            ro = f.is_open();
+        }
+        if (!f.is_open()) {
+            return false;
+        }
+        f.seekg(0, std::ios::end);
+        const std::streamoff sz = f.tellg();
+        if (sz < 512) {
+            return false;
+        }
+        total_bytes = static_cast<uint64_t>(sz);
+        file_ = std::move(f);
+        read_only_ = ro;
     }
-    f.seekg(0, std::ios::end);
-    const std::streamoff sz = f.tellg();
-    if (sz < 512) {
-        return false;
-    }
-    file_ = std::move(f);
+
     path_ = path;
-    total_sectors_ = static_cast<uint64_t>(sz) / 512ull;
+    total_sectors_ = total_bytes / 512ull;
 
     geom_heads_ = 16;
     geom_spt_ = 63;
@@ -56,6 +117,11 @@ void GayleIde::detach() {
     if (file_.is_open()) {
         file_.close();
     }
+    if (raw_fd_ >= 0) {
+        ::close(raw_fd_);
+        raw_fd_ = -1;
+    }
+    read_only_ = false;
     path_.clear();
     total_sectors_ = 0;
     reset();
@@ -150,14 +216,26 @@ bool GayleIde::load_next_sector(bool raise_irq) {
         sectors_left_ = 0;
         return false;
     }
-    file_.clear();
-    file_.seekg(static_cast<std::streamoff>(cur_lba_ * 512ull), std::ios::beg);
-    file_.read(reinterpret_cast<char*>(sector_buf_.data()), 512);
-    if (!file_) {
-        error_ = 0x40u;  // UNC
-        status_ = ATA_SR_DRDY | ATA_SR_ERR;
-        sectors_left_ = 0;
-        return false;
+    if (raw_fd_ >= 0) {
+        // Use unbuffered pread on raw block devices (fstream buffering breaks sector alignment).
+        const ssize_t n = ::pread(raw_fd_, sector_buf_.data(), 512,
+                                  static_cast<off_t>(cur_lba_ * 512ull));
+        if (n != 512) {
+            error_ = 0x40u;  // UNC
+            status_ = ATA_SR_DRDY | ATA_SR_ERR;
+            sectors_left_ = 0;
+            return false;
+        }
+    } else {
+        file_.clear();
+        file_.seekg(static_cast<std::streamoff>(cur_lba_ * 512ull), std::ios::beg);
+        file_.read(reinterpret_cast<char*>(sector_buf_.data()), 512);
+        if (!file_) {
+            error_ = 0x40u;  // UNC
+            status_ = ATA_SR_DRDY | ATA_SR_ERR;
+            sectors_left_ = 0;
+            return false;
+        }
     }
     buf_pos_ = 0;
     writing_sector_ = false;
@@ -175,15 +253,33 @@ bool GayleIde::commit_current_sector() {
         sectors_left_ = 0;
         return false;
     }
-    file_.clear();
-    file_.seekp(static_cast<std::streamoff>(cur_lba_ * 512ull), std::ios::beg);
-    file_.write(reinterpret_cast<const char*>(sector_buf_.data()), 512);
-    file_.flush();
-    if (!file_) {
-        error_ = 0x40u;
+    if (read_only_) {
+        // Report ABRT so AmigaDOS surfaces a proper write-protect error.
+        error_ = 0x04u;  // ABRT
         status_ = ATA_SR_DRDY | ATA_SR_ERR;
         sectors_left_ = 0;
         return false;
+    }
+    if (raw_fd_ >= 0) {
+        const ssize_t n = ::pwrite(raw_fd_, sector_buf_.data(), 512,
+                                   static_cast<off_t>(cur_lba_ * 512ull));
+        if (n != 512) {
+            error_ = 0x40u;  // UNC
+            status_ = ATA_SR_DRDY | ATA_SR_ERR;
+            sectors_left_ = 0;
+            return false;
+        }
+    } else {
+        file_.clear();
+        file_.seekp(static_cast<std::streamoff>(cur_lba_ * 512ull), std::ios::beg);
+        file_.write(reinterpret_cast<const char*>(sector_buf_.data()), 512);
+        file_.flush();
+        if (!file_) {
+            error_ = 0x40u;
+            status_ = ATA_SR_DRDY | ATA_SR_ERR;
+            sectors_left_ = 0;
+            return false;
+        }
     }
     return true;
 }

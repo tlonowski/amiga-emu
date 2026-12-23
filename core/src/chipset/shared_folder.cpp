@@ -598,11 +598,14 @@ std::filesystem::path SharedFolderDevice::resolve_amiga_path(uint32_t base_lock_
     if (!ec) {
         const auto root_str = root_canonical_.string();
         const auto norm_str = norm.string();
-        if (norm_str.rfind(root_str, 0) == 0) {
+        if (norm == root_canonical_ ||
+            (norm_str.size() > root_str.size() &&
+             norm_str.rfind(root_str, 0) == 0 &&
+             (root_str == "/" || norm_str[root_str.size()] == '/'))) {
             return norm;
         }
     }
-    return cur;
+    return {};
 }
 
 void SharedFolderDevice::fill_fib(uint32_t fib_addr, const std::filesystem::path& p, const std::string& name, Bus& bus) const {
@@ -805,10 +808,16 @@ void SharedFolderDevice::handle_packet(uint32_t pkt_addr, Bus& bus) {
             break;
         }
         case kActionCreateDir: {
+            if (read_only_) {
+                set_res(0, 214);
+                break;
+            }
             const std::string name = read_bstr_bus(bus, arg2);
             const auto target = resolve_amiga_path(arg1, name);
             std::error_code ec;
-            if (std::filesystem::exists(target, ec)) {
+            if (target.empty()) {
+                set_res(0, kErrDirNotFound);
+            } else if (std::filesystem::exists(target, ec)) {
                 set_res(0, kErrObjectExists);
             } else if (std::filesystem::create_directories(target, ec)) {
                 const uint32_t lock = alloc_lock(target, true, msg_port, bus);
@@ -819,10 +828,14 @@ void SharedFolderDevice::handle_packet(uint32_t pkt_addr, Bus& bus) {
             break;
         }
         case kActionDeleteObject: {
+            if (read_only_) {
+                set_res(0, 214);
+                break;
+            }
             const std::string name = read_bstr_bus(bus, arg2);
             const auto target = resolve_amiga_path(arg1, name);
             std::error_code ec;
-            if (target == root_canonical_ || !std::filesystem::exists(target, ec)) {
+            if (target.empty() || target == root_canonical_ || !std::filesystem::exists(target, ec)) {
                 set_res(0, kErrObjectNotFound);
             } else if (std::filesystem::remove(target, ec)) {
                 set_res(kDosTrue, 0);
@@ -832,11 +845,19 @@ void SharedFolderDevice::handle_packet(uint32_t pkt_addr, Bus& bus) {
             break;
         }
         case kActionRenameObject: {
+            if (read_only_) {
+                set_res(0, 214);
+                break;
+            }
             const auto src = resolve_amiga_path(arg1, read_bstr_bus(bus, arg2));
             const auto dst = resolve_amiga_path(arg3, read_bstr_bus(bus, arg4));
             std::error_code ec;
-            std::filesystem::rename(src, dst, ec);
-            set_res(ec ? kDosFalse : kDosTrue, ec ? kErrObjectNotFound : 0);
+            if (src.empty() || dst.empty()) {
+                set_res(kDosFalse, kErrObjectNotFound);
+            } else {
+                std::filesystem::rename(src, dst, ec);
+                set_res(ec ? kDosFalse : kDosTrue, ec ? kErrObjectNotFound : 0);
+            }
             break;
         }
         case kActionDiskInfo:
@@ -871,6 +892,7 @@ void SharedFolderDevice::handle_packet(uint32_t pkt_addr, Bus& bus) {
             } else if (type == kActionFindOutput) {
                 of->stream.open(target, std::ios::binary | std::ios::out | std::ios::trunc);
                 of->writable = true;
+                of->write_only = true;
             } else {
                 if (!std::filesystem::exists(target, ec)) {
                     std::ofstream create_empty(target, std::ios::binary);
@@ -900,19 +922,25 @@ void SharedFolderDevice::handle_packet(uint32_t pkt_addr, Bus& bus) {
                 break;
             }
             const uint32_t len = arg3;
-            std::vector<uint8_t> tmp(len);
-            it->second->stream.clear();
-            it->second->stream.read(reinterpret_cast<char*>(tmp.data()), static_cast<std::streamsize>(len));
-            const auto got = static_cast<uint32_t>(it->second->stream.gcount());
+            uint8_t tmp[65536];
+            uint32_t total_got = 0;
             uint32_t phys_page = 0;
-            for (uint32_t i = 0; i < got; ++i) {
-                const uint32_t la = arg2 + i;
-                if (i == 0u || (la & 0xFFFu) == 0u) {
-                    phys_page = bus.translate_dma_addr(la & ~0xFFFu, true);
+            it->second->stream.clear();
+            while (total_got < len) {
+                const uint32_t chunk = std::min<uint32_t>(len - total_got, sizeof(tmp));
+                it->second->stream.read(reinterpret_cast<char*>(tmp), static_cast<std::streamsize>(chunk));
+                const auto got = static_cast<uint32_t>(it->second->stream.gcount());
+                for (uint32_t i = 0; i < got; ++i) {
+                    const uint32_t la = arg2 + total_got + i;
+                    if ((total_got + i) == 0u || (la & 0xFFFu) == 0u) {
+                        phys_page = bus.translate_dma_addr(la & ~0xFFFu, true);
+                    }
+                    bus.write8(phys_page | (la & 0xFFFu), tmp[i]);
                 }
-                bus.write8(phys_page | (la & 0xFFFu), tmp[i]);
+                total_got += got;
+                if (got < chunk) break;
             }
-            set_res(static_cast<int32_t>(got), 0);
+            set_res(static_cast<int32_t>(total_got), 0);
             break;
         }
         case kActionWrite: {
@@ -922,19 +950,29 @@ void SharedFolderDevice::handle_packet(uint32_t pkt_addr, Bus& bus) {
                 break;
             }
             const uint32_t len = arg3;
-            std::vector<uint8_t> tmp(len);
+            uint8_t tmp[65536];
+            uint32_t done = 0;
             uint32_t phys_page = 0;
-            for (uint32_t i = 0; i < len; ++i) {
-                const uint32_t la = arg2 + i;
-                if (i == 0u || (la & 0xFFFu) == 0u) {
-                    phys_page = bus.translate_dma_addr(la & ~0xFFFu, false);
-                }
-                tmp[i] = bus.read8(phys_page | (la & 0xFFFu));
-            }
             it->second->stream.clear();
-            it->second->stream.write(reinterpret_cast<const char*>(tmp.data()), static_cast<std::streamsize>(len));
+            bool ok = true;
+            while (done < len) {
+                const uint32_t chunk = std::min<uint32_t>(len - done, sizeof(tmp));
+                for (uint32_t i = 0; i < chunk; ++i) {
+                    const uint32_t la = arg2 + done + i;
+                    if ((done + i) == 0u || (la & 0xFFFu) == 0u) {
+                        phys_page = bus.translate_dma_addr(la & ~0xFFFu, false);
+                    }
+                    tmp[i] = bus.read8(phys_page | (la & 0xFFFu));
+                }
+                it->second->stream.write(reinterpret_cast<const char*>(tmp), static_cast<std::streamsize>(chunk));
+                if (!it->second->stream.good()) {
+                    ok = false;
+                    break;
+                }
+                done += chunk;
+            }
             it->second->stream.flush();
-            set_res(it->second->stream.good() ? static_cast<int32_t>(len) : -1, 0);
+            set_res((ok && it->second->stream.good()) ? static_cast<int32_t>(len) : -1, 0);
             break;
         }
         case kActionSeek: {
@@ -945,13 +983,15 @@ void SharedFolderDevice::handle_packet(uint32_t pkt_addr, Bus& bus) {
             }
             auto& st = it->second->stream;
             st.clear();
-            const std::streamoff old_pos = st.tellg();
+            const std::streamoff old_pos = it->second->write_only ? st.tellp() : st.tellg();
             const int32_t offset = static_cast<int32_t>(arg2);
             const int32_t mode = static_cast<int32_t>(arg3);
             std::ios::seekdir dir = std::ios::cur;
             if (mode == -1) dir = std::ios::beg;
             else if (mode == 1) dir = std::ios::end;
-            st.seekg(offset, dir);
+            if (!it->second->write_only) {
+                st.seekg(offset, dir);
+            }
             if (it->second->writable) {
                 st.seekp(offset, dir);
             }

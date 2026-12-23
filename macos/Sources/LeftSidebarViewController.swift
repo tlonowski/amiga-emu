@@ -1193,7 +1193,7 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
     }
 
     @objc private func onRtgCardChanged(_ sender: NSSegmentedControl) {
-        let rtgValues = (selectedModel == .a4000) ? [-1, 0, 2, 1] : [-1, 1]
+        let rtgValues = (selectedModel == .a4000) ? [-1, 2, 1] : [-1, 1]
         let idx = sender.selectedSegment
         guard idx >= 0 && idx < rtgValues.count, let p = profiles[selectedModel] else { return }
         delegate?.sidebarDidChangeRtgCardMode(rtgValues[idx], for: p)
