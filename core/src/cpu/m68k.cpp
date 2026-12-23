@@ -646,9 +646,15 @@ void M68k::raise_hardware_fault(const HardwareFault& fault) {
   }
   if (is_020()) {
     // Format $A (Short Bus Cycle Fault): 16 words total (12 extra words + 4 standard words).
+    const uint16_t fc = static_cast<uint16_t>(((old_sr & FLAG_S) != 0 ? 4u : 0u) |
+                                              (fault.is_instruction ? 2u : 1u));
+    const uint16_t ssw = static_cast<uint16_t>(0x0100u | (fault.is_write ? 0x0000u : 0x0040u) | fc);
     for (int i = 0; i < 12; ++i) {
-      push16(i == 4 ? static_cast<uint16_t>(fault.addr >> 16)
-                    : (i == 5 ? static_cast<uint16_t>(fault.addr & 0xFFFFu) : 0u));
+      uint16_t w = 0u;
+      if (i == 6) w = static_cast<uint16_t>(fault.addr & 0xFFFFu);       // SP+$12: Fault Addr Lo
+      else if (i == 7) w = static_cast<uint16_t>(fault.addr >> 16);        // SP+$10: Fault Addr Hi
+      else if (i == 10) w = ssw;                                           // SP+$0A: SSW
+      push16(w);
     }
     push16(static_cast<uint16_t>(0xA000u | (static_cast<uint16_t>(fault.vector) * 4u)));
     push32(instr_pc_);

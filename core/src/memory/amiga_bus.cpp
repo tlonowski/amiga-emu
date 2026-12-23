@@ -573,6 +573,22 @@ uint16_t AmigaBus::read16(uint32_t addr) {
     if (model_ == AmigaModel::CD32 && akiko_ && a >= 0x00B80000u && a < 0x00B90000u) {
         return akiko_->read16(a - 0x00B80000u);
     }
+    if ((model_ == AmigaModel::A1200 || model_ == AmigaModel::A600) &&
+        a >= 0xDE1000u && a < 0xDE2000u) {
+        const uint8_t bit = static_cast<uint8_t>(((0xD0u << (gayle_id_shift_ & 7u)) & 0x80u) ? 0x80u : 0x00u);
+        gayle_id_shift_ = static_cast<uint8_t>((gayle_id_shift_ + 1u) & 7u);
+        return static_cast<uint16_t>((static_cast<uint16_t>(bit) << 8) | bit);
+    }
+    if (a >= 0x00BFE000u && a < 0x00BFF000u) {
+        // CIA-A sits only on odd byte addresses (D0..D7)
+        const uint16_t lo = read8(a | 1u);
+        return static_cast<uint16_t>((last_bus_data_ & 0xFF00u) | lo);
+    }
+    if (a >= 0x00BFD000u && a < 0x00BFE000u) {
+        // CIA-B sits only on even byte addresses (D8..D15)
+        const uint16_t hi = read8(a & ~1u);
+        return static_cast<uint16_t>((hi << 8) | (last_bus_data_ & 0x00FFu));
+    }
     const bool prev = suppress_wait_;
     suppress_wait_ = true;
     const uint16_t hi = read8(a);
@@ -911,6 +927,16 @@ void AmigaBus::write16(uint32_t addr, uint16_t val) {
         akiko_->write16(a - 0x00B80000u, val);
         return;
     }
+    if (a >= 0x00BFE000u && a < 0x00BFF000u) {
+        // CIA-A sits only on odd byte addresses (D0..D7)
+        write8(a | 1u, static_cast<uint8_t>(val & 0xFFu));
+        return;
+    }
+    if (a >= 0x00BFD000u && a < 0x00BFE000u) {
+        // CIA-B sits only on even byte addresses (D8..D15)
+        write8(a & ~1u, static_cast<uint8_t>(val >> 8));
+        return;
+    }
     const bool prev = suppress_wait_;
     suppress_wait_ = true;
     write8(a, static_cast<uint8_t>(val >> 8));
@@ -1137,6 +1163,9 @@ bool AmigaBus::gayle_irq_active() const {
         return gayle_ide_ && gayle_ide_->attached() && gayle_ide_->irq_pending();
     }
     if (model_ != AmigaModel::A1200 && model_ != AmigaModel::A600) return false;
+    if ((gayle_intena_ & 0x80u) != 0u && gayle_ide_ && gayle_ide_->attached() && gayle_ide_->irq_pending()) {
+        return true;
+    }
     if ((gayle_intena_ & 0x02u) != 0u) return false;  // PCMCIA routed to INT6
     if ((gayle_intreq_ & gayle_intena_ & 0x7Cu) != 0u) return true;
     if (pcmcia_nic_) {

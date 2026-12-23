@@ -1512,7 +1512,7 @@ void CustomChips::render_scanline(uint16_t line) {
     const uint8_t pf2_offset = kPf2OfTable[pf2of_bits];
     const uint32_t bg_px =
         aga_enabled_ ? colors_aga_[0] : amiga_rgb12_to_bgra32(colors_[0]);
-    if (brdrblnk && clip_x1 > clip_x0) {
+    if (brdrblnk && clip_x1 > clip_x0 && !(cd32_fmv_ && cd32_fmv_->video_active())) {
       std::fill(dst + clip_x0, dst + clip_x1, bg_px);
     }
     uint32_t shres_hold = bg_px;
@@ -1690,10 +1690,27 @@ void CustomChips::render_scanline(uint16_t line) {
                                                            16, 32, 64, 128};
     const uint8_t pf2_offset = kPf2OfTable[pf2of_bits];
     const uint32_t hold_init = aga_enabled_ ? colors_aga_[0] : 0u;
-    if (brdrblnk && clip_x1 > clip_x0) {
+    if (brdrblnk && clip_x1 > clip_x0 && !(cd32_fmv_ && cd32_fmv_->video_active())) {
       std::fill(dst + clip_x0, dst + clip_x1, hold_init);
     }
     uint32_t hold = hold_init;
+    if (ham && (bpu == 8 || bpu == 7) && clip_x0 > 0) {
+      for (int32_t x = 0; x < clip_x0; ++x) {
+        apply_events(x);
+        const uint8_t bplam = static_cast<uint8_t>((cur_bplcon4 >> 8) & 0xFFu);
+        const uint8_t color_idx = line_idx[static_cast<size_t>(x)];
+        const uint8_t ctrl = (color_idx >> 6) & 0x3u;
+        const uint8_t val6 = color_idx & 0x3Fu;
+        if (ctrl == 0)
+          hold = colors_aga_[static_cast<uint8_t>(val6 ^ bplam)];
+        else if (ctrl == 1)
+          hold = (hold & 0xFFFFFF03u) | (static_cast<uint32_t>(val6) << 2);
+        else if (ctrl == 2)
+          hold = (hold & 0xFF03FFFFu) | (static_cast<uint32_t>(val6) << 18);
+        else
+          hold = (hold & 0xFFFF03FFu) | (static_cast<uint32_t>(val6) << 10);
+      }
+    }
     for (int32_t x = clip_x0; x < clip_x1; ++x) {
       apply_events(x);
       const bool pf2pri = (cur_bplcon2 & 0x0040u) != 0;
@@ -1750,7 +1767,7 @@ void CustomChips::render_scanline(uint16_t line) {
       }
     }
   } else {
-    if (brdrblnk && clip_x1 > clip_x0) {
+    if (brdrblnk && clip_x1 > clip_x0 && !(cd32_fmv_ && cd32_fmv_->video_active())) {
       std::fill(dst + clip_x0, dst + clip_x1, amiga_rgb12_to_bgra32(colors_[0]));
     }
     uint16_t hold12 = colors_[0] & 0x0FFFu;
@@ -1942,12 +1959,23 @@ void CustomChips::render_scanline(uint16_t line) {
       return colors_aga_[(base + c) & 0xFFu];
     };
 
-    const unsigned pf1p = bplcon2_ & 0x07u;
-    const unsigned pf2p = (bplcon2_ >> 3) & 0x07u;
+    auto bplcon2_at = [&](int32_t x) -> uint16_t {
+      if (bplcon2_events_.empty()) return bplcon2_;
+      uint16_t v = bplcon2_snap_;
+      for (const auto &ev : bplcon2_events_) {
+        if (ev.x > x) break;
+        v = ev.val;
+      }
+      return v;
+    };
+
     auto pf_covers_sprite = [&](int32_t x, int pair) -> bool {
       const uint8_t idx = line_idx[static_cast<size_t>(x)];
       if (idx == 0)
         return false;
+      const uint16_t b2 = bplcon2_at(x);
+      const unsigned pf1p = b2 & 0x07u;
+      const unsigned pf2p = (b2 >> 3) & 0x07u;
       const unsigned p = static_cast<unsigned>(pair);
       if (dpf) {
         const bool pf1_on = (idx & 0x55u) != 0;

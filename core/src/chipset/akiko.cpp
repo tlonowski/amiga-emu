@@ -97,6 +97,9 @@ void Akiko::reset() {
 }
 
 void Akiko::tick(uint32_t cycles) {
+    if (cdrom_ && cdrom_->media_changed()) {
+        toc_sent_ = false;
+    }
     if ((config_ & CFG_TXEN) != 0u && tx_head_ != tx_tail_) {
         process_cd_tx();
     }

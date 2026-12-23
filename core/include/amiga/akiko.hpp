@@ -15,7 +15,8 @@ class AtapiCdrom;
 /// - CD-ROM DMA / Command Controller ($B80004-$B80028) backed by AtapiCdrom
 class Akiko {
 public:
-    void set_cdrom(AtapiCdrom* cdrom) { cdrom_ = cdrom; }
+    Akiko() { nvram_.fill(0xFFu); }
+    void set_cdrom(AtapiCdrom* cdrom) { cdrom_ = cdrom; toc_sent_ = false; }
     void set_chip_ram(uint8_t* chip_ram, size_t chip_size) {
         chip_ram_ = chip_ram;
         chip_size_ = chip_size;

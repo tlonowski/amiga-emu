@@ -27,6 +27,7 @@ public:
     bool attach_disc(const std::string& path);
     void detach();
     bool attached() const { return !tracks_.empty(); }
+    bool media_changed() const { return media_changed_; }
     const std::string& disc_path() const { return disc_path_; }
 
     void reset();
