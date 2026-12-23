@@ -350,7 +350,8 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
         }
         super.init(frame: frame, device: device)
         self.colorPixelFormat = .bgra8Unorm
-        self.preferredFramesPerSecond = 60
+        let maxHz = NSScreen.screens.map(\.maximumFramesPerSecond).max() ?? 60
+        self.preferredFramesPerSecond = (maxHz >= 120) ? 120 : 60
         self.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         self.delegate = self
         self.wantsLayer = true
@@ -504,6 +505,7 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
 
         let activeW = max(1, Int(amiga_active_fb_width(machine)))
         let activeH = max(1, Int(amiga_active_fb_height(machine)))
+        var didResizeTexture = false
         if activeW != fbWidth || activeH != fbHeight, let dev = device {
             fbWidth = activeW
             fbHeight = activeH
@@ -515,9 +517,10 @@ final class AmigaMetalView: MTKView, MTKViewDelegate {
             )
             texDesc.usage = [.shaderRead]
             screenTexture = dev.makeTexture(descriptor: texDesc)
+            didResizeTexture = true
         }
 
-        if let fb = amiga_framebuffer(machine) {
+        if (steps > 0 || didResizeTexture), let fb = amiga_framebuffer(machine) {
             if steps > 0 {
                 onVideoFrame?(fb, fbWidth, fbHeight)
             }

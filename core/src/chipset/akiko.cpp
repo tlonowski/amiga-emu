@@ -101,9 +101,10 @@ void Akiko::tick(uint32_t cycles) {
         process_cd_tx();
     }
     if (dma_active_ && (config_ & CFG_DMAEN) != 0u) {
+        const uint32_t dma_period = ((config_ & 0x04000000u) != 0u) ? 1000u : 2000u;
         dma_cycle_accum_ += cycles;
-        if (dma_cycle_accum_ >= 2000u) {
-            dma_cycle_accum_ -= 2000u;
+        if (dma_cycle_accum_ >= dma_period) {
+            dma_cycle_accum_ -= dma_period;
             pump_cd_dma();
         }
     } else {
@@ -530,6 +531,7 @@ uint32_t Akiko::read32(uint32_t addr) {
             return req;
         }
         case 0x0008u: return intena_;
+        case 0x000Cu: return subcode_base_;
         case 0x0010u: return dma_base_;
         case 0x0014u: return rx_addr_;
         case 0x0018u:
@@ -566,6 +568,7 @@ void Akiko::write32(uint32_t addr, uint32_t val) {
     switch (reg) {
         case 0x0004u: intreq_ &= ~val; break;
         case 0x0008u: intena_ = val; break;
+        case 0x000Cu: subcode_base_ = val; break;
         case 0x0010u: dma_base_ = val; break;
         case 0x0014u:
             rx_addr_ = val;

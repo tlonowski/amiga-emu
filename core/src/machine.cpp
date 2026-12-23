@@ -106,6 +106,13 @@ void Amiga500::set_model(AmigaModel model) {
         cpu_.set_cpu_model(M68k::CpuModel::M68000);
         rtg_enabled_ = false;
     }
+    if (model == AmigaModel::CD32) {
+        for (auto& f : floppies_) {
+            f.set_enabled(false);
+        }
+    } else {
+        floppies_[0].set_enabled(true);
+    }
     sync_rtg_routing();
 }
 
@@ -473,9 +480,10 @@ uint32_t Amiga500::scale_cpu_cycles(uint32_t cpu_cycles) {
         return tot / 2u;
     }
     if (model_ == AmigaModel::A4000) {
-        const uint32_t tot = cpu_cycles + cpu_cycle_rem_;
-        cpu_cycle_rem_ = tot % 3u;
-        return tot / 3u;
+        // 68030 @ 25.0 MHz vs 7.09379 MHz chipset clock (ratio ~3.524:1)
+        const uint32_t tot = cpu_cycles * 100u + cpu_cycle_rem_;
+        cpu_cycle_rem_ = tot % 352u;
+        return tot / 352u;
     }
     return cpu_cycles;
 }
@@ -518,7 +526,7 @@ uint32_t Amiga500::advance_chipset_cycles(uint32_t cycles) {
     const bool frame_done = custom_.tick_cpu_cycles(
         cycles, cia_a_.irq_active() || bus_.gayle_irq_active() || picasso_.irq_active() || a2065_.irq_pending() ||
                 (model_ == AmigaModel::CD32 && akiko_.irq_pending()),
-        cia_b_.irq_active() || toccata_.irq_pending() ||
+        cia_b_.irq_active() || bus_.gayle_int6_active() || toccata_.irq_pending() ||
                 (model_ == AmigaModel::CD32 && cd32_fmv_.irq_pending()),
         disk_index);
     if (frame_done) {

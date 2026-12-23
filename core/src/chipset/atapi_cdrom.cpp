@@ -225,6 +225,8 @@ bool AtapiCdrom::parse_cue(const std::string& cue_path) {
         bool is_audio = false;
         uint32_t sector_size = 2048;
         uint32_t data_offset = 0;
+        uint32_t index00_frames = 0;
+        bool has_index00 = false;
         uint32_t index01_frames = 0;
         std::string file_path;
     };
@@ -288,6 +290,10 @@ bool AtapiCdrom::parse_cue(const std::string& cue_path) {
                 cur_track.is_audio = false;
                 cur_track.sector_size = 2352;
                 cur_track.data_offset = 24;
+            } else if (mode_l == "mode1/2048" || mode_l == "mode2/2048") {
+                cur_track.is_audio = false;
+                cur_track.sector_size = 2048;
+                cur_track.data_offset = 0;
             } else {
                 cur_track.is_audio = false;
                 cur_track.sector_size = 2048;
@@ -299,7 +305,10 @@ bool AtapiCdrom::parse_cue(const std::string& cue_path) {
             std::string msf_str;
             iss >> idx_num >> msf_str;
             uint32_t frames = 0;
-            if (idx_num == 1 && parse_cue_msf(msf_str, frames)) {
+            if (idx_num == 0 && parse_cue_msf(msf_str, frames)) {
+                cur_track.index00_frames = frames;
+                cur_track.has_index00 = true;
+            } else if (idx_num == 1 && parse_cue_msf(msf_str, frames)) {
                 cur_track.index01_frames = frames;
             }
         }
@@ -320,7 +329,7 @@ bool AtapiCdrom::parse_cue(const std::string& cue_path) {
         const uint64_t start_byte = static_cast<uint64_t>(rt.index01_frames) * rt.sector_size;
         uint32_t len_sectors = 0;
         if (same_next_file) {
-            const uint32_t next_frames = parsed[i + 1].index01_frames;
+            const uint32_t next_frames = parsed[i + 1].has_index00 ? parsed[i + 1].index00_frames : parsed[i + 1].index01_frames;
             len_sectors = (next_frames > rt.index01_frames) ? (next_frames - rt.index01_frames) : 0u;
         } else {
             if (fsize > start_byte) {

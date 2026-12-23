@@ -91,7 +91,9 @@ public:
     void set_msp(uint32_t val);
 
     uint64_t total_cycles() const { return total_cycles_; }
-    bool halted() const { return halted_; }
+    bool halted() const { return halted_ || stopped_; }
+    bool is_double_fault_halted() const { return halted_; }
+    bool is_stopped() const { return stopped_; }
 
     struct StateSnapshot {
         uint8_t cpu_model = 0;
@@ -162,7 +164,7 @@ public:
         s.sr = sr_;
         s.total_cycles = total_cycles_;
         s.pending_ipl = pending_ipl_;
-        s.halted = halted_ ? 1 : 0;
+        s.halted = static_cast<uint8_t>((halted_ ? 1u : 0u) | (stopped_ ? 2u : 0u));
         s.exception_taken = exception_taken_ ? 1 : 0;
         return s;
     }
@@ -199,7 +201,8 @@ public:
         sr_ = s.sr;
         total_cycles_ = s.total_cycles;
         pending_ipl_ = s.pending_ipl;
-        halted_ = s.halted != 0;
+        halted_ = (s.halted & 1u) != 0u;
+        stopped_ = (s.halted & 2u) != 0u;
         exception_taken_ = s.exception_taken != 0;
         invalidate_icache();
         invalidate_dcache();
@@ -324,6 +327,8 @@ private:
     uint64_t total_cycles_ = 0;
     uint8_t pending_ipl_ = 0;
     bool halted_ = false;
+    bool stopped_ = false;
+    bool processing_exception_ = false;
     bool exception_taken_ = false;
     bool in_step_ = false;
     uint16_t current_ir_ = 0;

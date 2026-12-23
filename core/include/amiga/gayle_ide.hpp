@@ -43,7 +43,7 @@ private:
     void prepare_identify();
     void prepare_atapi_identify();
     uint64_t current_lba() const;
-    bool load_next_sector();
+    bool load_next_sector(bool raise_irq = true);
     bool commit_current_sector();
 
     std::string path_;
@@ -70,6 +70,9 @@ private:
     uint8_t status_ = 0x50;  // DRDY | DSC
     uint8_t dev_ctrl_ = 0;
     bool irq_pending_ = false;
+    uint8_t multiple_count_ = 0;
+    uint32_t transfer_block_size_ = 1;
+    uint32_t block_sectors_left_ = 0;
 
     std::array<uint8_t, 512> sector_buf_{};
     uint32_t buf_pos_ = 0;

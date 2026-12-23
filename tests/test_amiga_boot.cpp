@@ -3033,6 +3033,808 @@ void test_sd_amiga_format_and_rdb_hd() {
     std::remove(hd_path.c_str());
 }
 
+void test_a600_ecs_brdrblnk_and_killehb() {
+    amiga::Amiga500 m;
+    m.set_model(amiga::AmigaModel::A600);
+    std::vector<uint8_t> rom(256 * 1024, 0xFF);
+    rom[0] = 0x00; rom[1] = 0x04; rom[2] = 0x00; rom[3] = 0x00; // SSP = $040000
+    rom[4] = 0x00; rom[5] = 0xF8; rom[6] = 0x00; rom[7] = 0x08; // PC  = $F80008
+    rom[8] = 0x60; rom[9] = 0xFE;                               // BRA.S * (idle loop)
+    m.load_rom(rom.data(), rom.size());
+    m.reset();
+
+    // Setup ECS Lores 0 bitplanes + BRDRBLNK (BPLCON3=$0020) + COLOR00=$0F00 (red)
+    m.custom().write16(0x096, 0x8200); // DMACON: DMAEN
+    m.custom().write16(0x08E, 0x2C81); // DIWSTRT
+    m.custom().write16(0x090, 0xF4C1); // DIWSTOP
+    m.custom().write16(0x100, 0x0200); // BPLCON0: COLOR
+    m.custom().write16(0x106, 0x0020); // BPLCON3: BRDRBLNK=1
+    m.custom().write16(0x180, 0x0F00); // COLOR00: Red
+    m.step_frame();
+
+    const uint32_t* fb = m.custom().framebuffer();
+    // Outside display window (top-left border pixel) must be black (0xFF000000)
+    EXPECT_EQ(fb[0], 0xFF000000u);
+    // Inside display window (e.g. y=100, x=300) must be COLOR00 red (0xFFFF0000), NOT black!
+    const uint32_t inner = fb[100u * amiga::CustomChips::FB_WIDTH + 300u];
+    EXPECT_EQ(inner, 0xFFFF0000u);
+}
+
+void test_demanding_hardware_stress() {
+    // 1. A500 OCS: 6-bitplane HAM6 + Blitter copy + Copper mid-scanline COLOR00 split
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A500);
+        std::vector<uint8_t> rom(256 * 1024, 0xFF);
+        rom[0] = 0x00; rom[1] = 0x04; rom[2] = 0x00; rom[3] = 0x00;
+        rom[4] = 0x00; rom[5] = 0xF8; rom[6] = 0x00; rom[7] = 0x08;
+        rom[8] = 0x60; rom[9] = 0xFE; // BRA.S *
+        m.load_rom(rom.data(), rom.size());
+        m.reset();
+        m.bus().write8(0xBFE201, 0x01);
+        m.bus().write8(0xBFE001, 0x00); // Disable OVL so $000000..$07FFFF maps Chip RAM
+
+        // Copper list at $010000: set COLOR00=$000F (blue), WAIT line $64 HP $48 ($6491), COLOR00=$00F0 (green), CEND
+        m.bus().write16(0x010000, 0x0180); m.bus().write16(0x010002, 0x000F); // MOVE COLOR00 = Blue
+        m.bus().write16(0x010004, 0x6491); m.bus().write16(0x010006, 0xFFFE); // WAIT v=100, HP=$48
+        m.bus().write16(0x010008, 0x0180); m.bus().write16(0x01000A, 0x00F0); // MOVE COLOR00 = Green
+        m.bus().write16(0x01000C, 0xFFFF); m.bus().write16(0x01000E, 0xFFFE); // CEND
+
+        // Blitter copy: 16x16 words from $020000 -> $021000
+        for (uint32_t i = 0; i < 64; ++i) {
+            m.bus().write16(0x020000 + i * 2u, 0xA55Au);
+        }
+        m.custom().write16(0x096, 0x83C0); // DMAEN + BPLEN + COPEN + BLTEN
+        m.custom().write16(0x08E, 0x2C81); // DIWSTRT
+        m.custom().write16(0x090, 0xF4C1); // DIWSTOP
+        m.custom().write16(0x092, 0x0038); // DDFSTRT
+        m.custom().write16(0x094, 0x00D0); // DDFSTOP
+        m.custom().write16(0x100, 0x6A00); // BPLCON0: 6 bitplanes + HAM + COLOR
+        for (uint16_t p = 0; p < 6; ++p) {
+            m.custom().write16(0x0E0 + p * 4u, 0x0003); // BPLxPT = $030000 (zeroed Chip RAM)
+            m.custom().write16(0x0E2 + p * 4u, 0x0000);
+        }
+        m.custom().write16(0x080, 0x0001); // COP1LCH
+        m.custom().write16(0x082, 0x0000); // COP1LCL
+        m.custom().write16(0x088, 0x0000); // COPJMP1
+
+        m.custom().write16(0x040, 0x09F0); // BLTCON0: USEA | USED | LF=$F0
+        m.custom().write16(0x042, 0x0000); // BLTCON1
+        m.custom().write16(0x044, 0xFFFF); // BLTAFWM
+        m.custom().write16(0x046, 0xFFFF); // BLTALWM
+        m.custom().write16(0x050, 0x0002); // BLTAPT = $020000
+        m.custom().write16(0x052, 0x0000);
+        m.custom().write16(0x054, 0x0002); // BLTDPT = $021000
+        m.custom().write16(0x056, 0x1000);
+        m.custom().write16(0x064, 0x0000); // BLTAMOD
+        m.custom().write16(0x066, 0x0000); // BLTDMOD
+        m.custom().write16(0x058, (16u << 6) | 4u); // BLTSIZE: 16 lines x 4 words
+
+        m.step_frame();
+
+        // Blitter finished and copied data accurately under 6-bpl + Copper contention
+        EXPECT_EQ((m.custom().read16(0x002) & 0x4000u), 0u); // BBUSY == 0
+        EXPECT_EQ(m.bus().read16(0x021000), 0xA55Au);
+        EXPECT_EQ(m.bus().read16(0x02107E), 0xA55Au);
+
+        // Copper mid-scanline split at line 100
+        const uint32_t row = (100u - 28u) * 2u;
+        const uint32_t* fb = m.custom().framebuffer();
+        EXPECT_EQ(fb[row * amiga::CustomChips::FB_WIDTH + 300u], 0xFF0000FFu); // Blue before HP=$48
+        EXPECT_EQ(fb[row * amiga::CustomChips::FB_WIDTH + 500u], 0xFF00FF00u); // Green after HP=$48
+    }
+
+    // 2. A600 ECS: KILLEHB (BPLCON2 bit 9) disables half-brite dimming on 6-bitplane screen
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A600);
+        std::vector<uint8_t> rom(256 * 1024, 0xFF);
+        rom[0] = 0x00; rom[1] = 0x04; rom[2] = 0x00; rom[3] = 0x00;
+        rom[4] = 0x00; rom[5] = 0xF8; rom[6] = 0x00; rom[7] = 0x08;
+        rom[8] = 0x60; rom[9] = 0xFE;
+        m.load_rom(rom.data(), rom.size());
+        m.reset();
+        m.bus().write8(0xBFE201, 0x01);
+        m.bus().write8(0xBFE001, 0x00); // Disable OVL
+
+        // Fill plane 0 and plane 5 across full screen -> color_idx = 33 (color 1 + EHB bit)
+        for (uint32_t i = 0; i < 4000; ++i) {
+            m.bus().write16(0x030000 + i * 2u, 0xFFFFu);
+        }
+        m.custom().write16(0x096, 0x8300); // DMAEN + BPLEN
+        m.custom().write16(0x08E, 0x2C81);
+        m.custom().write16(0x090, 0xF4C1);
+        m.custom().write16(0x092, 0x0038);
+        m.custom().write16(0x094, 0x00D0);
+        m.custom().write16(0x100, 0x6200); // 6 bitplanes, no HAM, no DPF
+        m.custom().write16(0x104, 0x0200); // BPLCON2: KILLEHB=1
+        m.custom().write16(0x182, 0x0F00); // COLOR01 = Full Red
+        for (uint16_t p = 0; p < 6; ++p) {
+            const uint16_t hi = (p == 0 || p == 5) ? 0x0003u : 0x0004u;
+            m.custom().write16(0x0E0 + p * 4u, hi);
+            m.custom().write16(0x0E2 + p * 4u, 0x0000u);
+        }
+        m.step_frame();
+        const uint32_t* fb = m.custom().framebuffer();
+        const uint32_t px = fb[100u * amiga::CustomChips::FB_WIDTH + 200u];
+        EXPECT_EQ(px, 0xFFFF0000u); // Full red (0xFF), NOT halved EHB (0x77)
+    }
+
+    // 3. A4000: 68030 + 68882 FPU + nested VERTB interrupt stress
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A4000);
+        std::vector<uint8_t> rom(512 * 1024, 0xFF);
+        rom[0] = 0x00; rom[1] = 0x04; rom[2] = 0x00; rom[3] = 0x00; // SSP = $040000
+        rom[4] = 0x00; rom[5] = 0xF8; rom[6] = 0x00; rom[7] = 0x10; // PC  = $F80010
+        // Level 3 IRQ vector ($006C) -> $010000: acknowledge VERTB ($0020 -> INTREQ) + RTE
+        // Main program in Chip RAM at $020000:
+        //   $020000: MOVE.W #$C020, $DFF09A  (enable INTEN + VERTB)
+        //   $020008: FMOVE.S #1.0, FP0       (0xF23C 0x4400 0x3F800000)
+        //   $020010: FSIN.X FP0, FP1         (0xF200 0x008E)
+        //   $020014: MOVE.L #$CAFEBABE, D7   (0x2E3C 0xCAFEBABE)
+        //   $02001A: BRA.S *                 (0x60FE)
+        // ROM $F80010: JMP $020000 (0x4EF9 0x00020000)
+        rom[0x10] = 0x4E; rom[0x11] = 0xF9;
+        rom[0x12] = 0x00; rom[0x13] = 0x02; rom[0x14] = 0x00; rom[0x15] = 0x00;
+        m.load_rom(rom.data(), rom.size());
+        m.reset();
+        m.bus().write8(0xBFE201, 0x01);
+        m.bus().write8(0xBFE001, 0x00); // Disable OVL so JMP $020000 hits Chip RAM
+
+        m.bus().write32(0x00006C, 0x00010000u);
+        // Handler at $010000: MOVE.W #$0020, $DFF09C (0x33FC 0x0020 0x00DFF09C); ADDQ.L #1, $010020 (0x52B9 0x00010020); RTE (0x4E73)
+        m.bus().write16(0x010000, 0x33FC); m.bus().write16(0x010002, 0x0020);
+        m.bus().write32(0x010004, 0x00DFF09Cu);
+        m.bus().write16(0x010008, 0x52B9); m.bus().write32(0x01000A, 0x00010020u);
+        m.bus().write16(0x01000E, 0x4E73);
+        m.bus().write32(0x010020, 0u);
+
+        m.bus().write16(0x020000, 0x33FC); m.bus().write16(0x020002, 0xC020);
+        m.bus().write32(0x020004, 0x00DFF09Au);
+        m.bus().write16(0x020008, 0x46FC); m.bus().write16(0x02000A, 0x2000); // MOVE #$2000, SR (IPL=0)
+        m.bus().write16(0x02000C, 0xF23C); m.bus().write16(0x02000E, 0x4400);
+        m.bus().write32(0x020010, 0x3F800000u); // FMOVE.S #1.0, FP0
+        m.bus().write16(0x020014, 0xF200); m.bus().write16(0x020016, 0x008E); // FSIN FP0, FP1
+        m.bus().write16(0x020018, 0x2E3C); m.bus().write32(0x02001A, 0xCAFEBABEu); // MOVE.L #$CAFEBABE, D7
+        m.bus().write16(0x02001E, 0x60FE); // BRA.S *
+
+        for (int f = 0; f < 5; ++f) {
+            m.step_frame();
+        }
+        EXPECT_EQ(m.cpu().d(7), 0xCAFEBABEu);
+        EXPECT_EQ(m.bus().read32(0x010020) >= 4u, true);
+        EXPECT_EQ(m.cpu().is_double_fault_halted(), false);
+    }
+}
+
+void test_a500_full_ocs_suite() {
+    // 1. OCS memory config (512 KB Chip + 512 KB Slow), DMA 19-bit pointer mask, and ECS/AGA register gating
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A500);
+        m.set_a500_chip_ram_512k(true);
+        m.set_a500_slow_ram_enabled(true);
+        std::vector<uint8_t> rom(256 * 1024, 0xFF);
+        rom[0] = 0x00; rom[1] = 0x04; rom[2] = 0x00; rom[3] = 0x00;
+        rom[4] = 0x00; rom[5] = 0xF8; rom[6] = 0x00; rom[7] = 0x08;
+        rom[8] = 0x60; rom[9] = 0xFE; // BRA.S *
+        m.load_rom(rom.data(), rom.size());
+        m.reset();
+        m.bus().write8(0xBFE201, 0x01);
+        m.bus().write8(0xBFE001, 0x00); // OVL off
+
+        // 512 KB Chip boundary ($080000 unmapped -> $FFFF) + Slow RAM at $C00000
+        m.bus().write16(0x012340, 0xBEEFu);
+        EXPECT_EQ(m.bus().read16(0x012340), 0xBEEFu);
+        EXPECT_EQ(m.bus().read16(0x092340), 0xFFFFu);
+        m.bus().write16(0xC00100, 0x1234u);
+        EXPECT_EQ(m.bus().read16(0xC00100), 0x1234u);
+
+        // Pure OCS must ignore BLTSIZV/BLTSIZH ($05C/$05E) and must NOT start Blitter
+        m.bus().write16(0x020000, 0xCAFEu);
+        m.bus().write16(0x021000, 0x0000u);
+        m.custom().write16(0x096, 0x8240); // DMAEN + BLTEN
+        m.custom().write16(0x040, 0x09F0);
+        m.custom().write16(0x042, 0x0000);
+        m.custom().write16(0x044, 0xFFFF);
+        m.custom().write16(0x046, 0xFFFF);
+        m.custom().write16(0x050, 0x0002); m.custom().write16(0x052, 0x0000);
+        m.custom().write16(0x054, 0x0002); m.custom().write16(0x056, 0x1000);
+        m.custom().write16(0x05C, 0x0001); // BLTSIZV (ECS)
+        m.custom().write16(0x05E, 0x0004); // BLTSIZH (ECS) -> ignored on OCS!
+        m.step_frame();
+        EXPECT_EQ(m.bus().read16(0x021000), 0x0000u);
+    }
+
+    // 2. OCS EHB (6 bitplanes halves COLOR01 brightness) + Paula Audio DMA IRQ
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A500);
+        std::vector<uint8_t> rom(256 * 1024, 0xFF);
+        rom[0] = 0x00; rom[1] = 0x04; rom[2] = 0x00; rom[3] = 0x00;
+        rom[4] = 0x00; rom[5] = 0xF8; rom[6] = 0x00; rom[7] = 0x08;
+        rom[8] = 0x60; rom[9] = 0xFE;
+        m.load_rom(rom.data(), rom.size());
+        m.reset();
+        m.bus().write8(0xBFE201, 0x01);
+        m.bus().write8(0xBFE001, 0x00);
+
+        for (uint32_t i = 0; i < 4000; ++i) {
+            m.bus().write16(0x030000 + i * 2u, 0xFFFFu);
+        }
+        m.custom().write16(0x096, 0x8300); // DMAEN + BPLEN
+        m.custom().write16(0x08E, 0x2C81);
+        m.custom().write16(0x090, 0xF4C1);
+        m.custom().write16(0x092, 0x0038);
+        m.custom().write16(0x094, 0x00D0);
+        m.custom().write16(0x100, 0x6200); // 6 bitplanes -> EHB active on OCS
+        m.custom().write16(0x104, 0x0200); // KILLEHB ignored on OCS!
+        m.custom().write16(0x182, 0x0F00); // COLOR01 = Full Red
+        for (uint16_t p = 0; p < 6; ++p) {
+            const uint16_t hi = (p == 0 || p == 5) ? 0x0003u : 0x0004u;
+            m.custom().write16(0x0E0 + p * 4u, hi);
+            m.custom().write16(0x0E2 + p * 4u, 0x0000u);
+        }
+
+        // Paula Audio ch0: 4 words at $050000, period=124, vol=64
+        for (uint32_t i = 0; i < 4; ++i) {
+            m.bus().write16(0x050000 + i * 2u, 0x7F81u);
+        }
+        m.custom().write16(0x0A0, 0x0005); // AUD0LCH
+        m.custom().write16(0x0A2, 0x0000); // AUD0LCL
+        m.custom().write16(0x0A4, 4);      // AUD0LEN
+        m.custom().write16(0x0A6, 124);    // AUD0PER
+        m.custom().write16(0x0A8, 64);     // AUD0VOL
+        m.custom().write16(0x096, 0x8201); // DMAEN + AUD0EN
+
+        m.step_frame();
+        const uint32_t* fb = m.custom().framebuffer();
+        const uint32_t px = fb[100u * amiga::CustomChips::FB_WIDTH + 200u];
+        EXPECT_EQ(px, 0xFF770000u); // EHB halved red (0xFF -> 0x77)
+
+        std::vector<float> audio(2048);
+        const size_t got = m.custom().read_audio(audio.data(), audio.size() / 2);
+        bool any_audio = false;
+        for (size_t i = 0; i < got * 2; ++i) {
+            if (audio[i] != 0.0f) { any_audio = true; break; }
+        }
+        EXPECT_EQ(any_audio, true);
+        EXPECT_EQ((m.custom().read16(0x01E) & (1u << 7)) != 0u, true); // INTREQR AUD0
+    }
+
+    // 3. OCS Floppy ADF bootblock DMA read (DF0:)
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A500);
+        std::vector<uint8_t> rom(256 * 1024, 0xFF);
+        rom[0] = 0x00; rom[1] = 0x04; rom[2] = 0x00; rom[3] = 0x00;
+        rom[4] = 0x00; rom[5] = 0xF8; rom[6] = 0x00; rom[7] = 0x08;
+        rom[8] = 0x60; rom[9] = 0xFE;
+        m.load_rom(rom.data(), rom.size());
+        std::vector<uint8_t> adf(amiga::FloppyDrive::ADF_SIZE, 0);
+        adf[0] = 'D'; adf[1] = 'O'; adf[2] = 'S'; adf[3] = 0;
+        m.floppy().set_enabled(true);
+        EXPECT_EQ(m.floppy().insert_adf(adf.data(), adf.size()), true);
+        m.reset();
+        m.bus().write8(0xBFE201, 0x01);
+        m.bus().write8(0xBFE001, 0x00);
+
+        // Select DF0 + motor ON (active-low bits in CIA-B PRB: MTR=0 first, then SEL0 falling edge)
+        m.bus().write8(0xBFD300, 0xFF); // DDRB = output
+        m.bus().write8(0xBFD100, 0xFF); // All deselected, motor off
+        m.step_frame();
+        m.bus().write8(0xBFD100, 0x7F); // MTR=0
+        m.step_frame();
+        m.bus().write8(0xBFD100, 0x77); // SEL0 falling edge with MTR=0
+        for (int f = 0; f < 21; ++f) m.step_frame(); // ~420 ms > 400 ms spin-up
+        EXPECT_EQ(m.floppy().motor_on(), true);
+        EXPECT_EQ(m.floppy().motor_ready(), true);
+        EXPECT_EQ(m.floppy().cylinder(), 0u);
+    }
+}
+
+void test_a600_full_ecs_suite() {
+    // 1. ECS Chip IDs (VPOSR=$20, DENISEID=$00FC), no Slow RAM at $C00000, and 1MB vs 2MB Chip RAM
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A600);
+        m.set_a600_chip_ram_2mb(true);
+        std::vector<uint8_t> rom(256 * 1024, 0xFF);
+        rom[0] = 0x00; rom[1] = 0x04; rom[2] = 0x00; rom[3] = 0x00;
+        rom[4] = 0x00; rom[5] = 0xF8; rom[6] = 0x00; rom[7] = 0x08;
+        rom[8] = 0x60; rom[9] = 0xFE;
+        m.load_rom(rom.data(), rom.size());
+        m.reset();
+        m.bus().write8(0xBFE201, 0x01);
+        m.bus().write8(0xBFE001, 0x00);
+
+        EXPECT_EQ((m.custom().read16(0x004) & 0x7F00u), 0x2000u); // Super Agnus 8375 PAL
+        EXPECT_EQ(m.custom().read16(0x07C), 0x00FCu);             // Super Denise 8373
+        // No Slow RAM at $C00000 on A600 (open-bus read must not return written 0x55AA)
+        m.bus().write16(0xC00000, 0x55AAu);
+        EXPECT_EQ(m.bus().read16(0xC00000) != 0x55AAu, true);
+        // 2 MB continuous Chip RAM at $180000
+        m.bus().write16(0x180100, 0x7788u);
+        EXPECT_EQ(m.bus().read16(0x180100), 0x7788u);
+    }
+
+    // 2. ECS Blitter large-size registers (BLTSIZV $05C / BLTSIZH $05E) + BRDRBLNK with active bitplane
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A600);
+        std::vector<uint8_t> rom(256 * 1024, 0xFF);
+        rom[0] = 0x00; rom[1] = 0x04; rom[2] = 0x00; rom[3] = 0x00;
+        rom[4] = 0x00; rom[5] = 0xF8; rom[6] = 0x00; rom[7] = 0x08;
+        rom[8] = 0x60; rom[9] = 0xFE;
+        m.load_rom(rom.data(), rom.size());
+        m.reset();
+        m.bus().write8(0xBFE201, 0x01);
+        m.bus().write8(0xBFE001, 0x00);
+
+        m.bus().write16(0x020000, 0xBEEFu);
+        m.bus().write16(0x020002, 0xCAFEu);
+        m.custom().write16(0x096, 0x8340); // DMAEN + BPLEN + BLTEN
+        m.custom().write16(0x040, 0x09F0);
+        m.custom().write16(0x042, 0x0000);
+        m.custom().write16(0x044, 0xFFFF);
+        m.custom().write16(0x046, 0xFFFF);
+        m.custom().write16(0x050, 0x0002); m.custom().write16(0x052, 0x0000);
+        m.custom().write16(0x054, 0x0002); m.custom().write16(0x056, 0x2000);
+        m.custom().write16(0x064, 0x0000);
+        m.custom().write16(0x066, 0x0000);
+        m.custom().write16(0x05C, 0x0001); // BLTSIZV: 1 line
+        m.custom().write16(0x05E, 0x0002); // BLTSIZH: 2 words -> triggers ECS Blitter!
+
+        // 1 bitplane zeroed at $040000 + BRDRBLNK + COLOR00 = Blue
+        m.custom().write16(0x08E, 0x2C81);
+        m.custom().write16(0x090, 0xF4C1);
+        m.custom().write16(0x092, 0x0038);
+        m.custom().write16(0x094, 0x00D0);
+        m.custom().write16(0x100, 0x1200); // 1 bitplane
+        m.custom().write16(0x106, 0x0020); // BRDRBLNK=1
+        m.custom().write16(0x180, 0x000F); // COLOR00 = Blue
+        m.custom().write16(0x0E0, 0x0004); m.custom().write16(0x0E2, 0x0000);
+
+        m.step_frame();
+        EXPECT_EQ(m.bus().read16(0x022000), 0xBEEFu);
+        EXPECT_EQ(m.bus().read16(0x022002), 0xCAFEu);
+        const uint32_t* fb = m.custom().framebuffer();
+        EXPECT_EQ(fb[0], 0xFF000000u); // Border black
+        EXPECT_EQ(fb[100u * amiga::CustomChips::FB_WIDTH + 300u], 0xFF0000FFu); // Inner window COLOR00 blue
+    }
+
+    // 3. ECS Gayle ID ($DE1000 -> 0xD0) & PCMCIA NE2000 detection ($DA8000)
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A600);
+        std::vector<uint8_t> rom(512 * 1024, 0xFF);
+        rom[0] = 0x00; rom[1] = 0x04; rom[2] = 0x00; rom[3] = 0x00;
+        rom[4] = 0x00; rom[5] = 0xF8; rom[6] = 0x00; rom[7] = 0x08;
+        rom[8] = 0x60; rom[9] = 0xFE;
+        m.load_rom(rom.data(), rom.size());
+        m.set_pcmcia_nic_inserted(true);
+        m.reset();
+
+        // Gayle serial ID shift register at $DE1000: 8 reads produce 0xD0
+        m.bus().write8(0xDE1000, 0x00);
+        uint8_t gayle_id = 0;
+        for (int i = 0; i < 8; ++i) {
+            gayle_id = static_cast<uint8_t>((gayle_id << 1) | ((m.bus().read8(0xDE1000) & 0x80u) ? 1u : 0u));
+        }
+        EXPECT_EQ(gayle_id, 0xD0u);
+        EXPECT_EQ((m.bus().read8(0xDA8000) & 0x70u), 0x70u); // PCMCIA card present
+    }
+}
+
+void test_a1200_full_aga_suite() {
+    // 1. 68EC020 24-bit address bus & I-Cache (no CPU write bus-snooping)
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A1200);
+        std::vector<uint8_t> rom(512 * 1024, 0xFF);
+        rom[0] = 0x00; rom[1] = 0x04; rom[2] = 0x00; rom[3] = 0x00; // SSP = $040000
+        rom[4] = 0x00; rom[5] = 0xF8; rom[6] = 0x00; rom[7] = 0x10; // PC  = $F80010
+        rom[0x10] = 0x4E; rom[0x11] = 0xF9;
+        rom[0x12] = 0x00; rom[0x13] = 0x02; rom[0x14] = 0x00; rom[0x15] = 0x00; // JMP $020000
+        m.load_rom(rom.data(), rom.size());
+        m.reset();
+        m.bus().write8(0xBFE201, 0x01);
+        m.bus().write8(0xBFE001, 0x00); // OVL off
+
+        // 24-bit bus aliasing: $01010000 wraps to $00010000
+        m.bus().write16(0x00010000u, 0x4242u);
+        EXPECT_EQ(m.bus().read16(0x01010000u), 0x4242u);
+
+        // Program at $020000:
+        //   $020000: MOVEQ #1, D0; MOVEC D0, CACR (enable I-Cache)
+        //   $020006: BRA.S loop ($020008)
+        //   $020008: MOVEQ #$11, D2
+        //   $02000A: MOVE.W #$7422, $020008 (self-modify to MOVEQ #$22, D2)
+        //   $020010: MOVEQ #$11, D3 -> patched? No, jump back to $020008 once via DBRA!
+        m.bus().write16(0x020000, 0x7001); // MOVEQ #1, D0
+        m.bus().write16(0x020002, 0x4E7B); m.bus().write16(0x020004, 0x0002); // MOVEC D0, CACR
+        m.bus().write16(0x020006, 0x7201); // MOVEQ #1, D1 (loop counter = 2 iterations)
+        m.bus().write16(0x020008, 0x7411); // MOVEQ #$11, D2
+        m.bus().write16(0x02000A, 0x33FC); m.bus().write16(0x02000C, 0x7422);
+        m.bus().write32(0x02000E, 0x00020008u); // MOVE.W #$7422, $020008
+        m.bus().write16(0x020012, 0x51C9); m.bus().write16(0x020014, 0xFFF4); // DBRA D1, $020008
+        m.bus().write16(0x020016, 0x60FE); // BRA.S *
+
+        m.step_frame();
+        // Without explicit cache flush, 2nd iteration still executes cached MOVEQ #$11, D2
+        EXPECT_EQ(m.cpu().d(2), 0x11u);
+    }
+
+    // 2. AGA 24-bit LOCT palette, HAM-8 (with BPLAM + lower-2-bit preservation), and PF2OF=0
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A1200);
+        std::vector<uint8_t> rom(512 * 1024, 0xFF);
+        rom[0] = 0x00; rom[1] = 0x04; rom[2] = 0x00; rom[3] = 0x00;
+        rom[4] = 0x00; rom[5] = 0xF8; rom[6] = 0x00; rom[7] = 0x08;
+        rom[8] = 0x60; rom[9] = 0xFE;
+        m.load_rom(rom.data(), rom.size());
+        m.reset();
+        m.bus().write8(0xBFE201, 0x01);
+        m.bus().write8(0xBFE001, 0x00);
+
+        // 24-bit palette entry 16 (via BPLAM=0x10): upper = $0ABC, lower (LOCT=1) = $0123 -> $A1B2C3
+        m.custom().write16(0x106, 0x0000); // LOCT=0
+        m.custom().write16(0x180, 0x0000); // COLOR00
+        m.custom().write16(0x1A0, 0x0ABC); // COLOR16 upper
+        m.custom().write16(0x106, 0x0200); // LOCT=1
+        m.custom().write16(0x1A0, 0x0123); // COLOR16 lower -> R=$A1, G=$B2, B=$C3
+        m.custom().write16(0x106, 0x0000); // LOCT=0
+        m.custom().write16(0x10C, 0x1000); // BPLCON4: BPLAM = $10
+
+        // HAM-8 (bpu=8): pixel 0 = $00 (ctrl=0, val=0 -> colors_aga_[0 ^ $10] = $A1B2C3),
+        // pixel 1 = $41 (ctrl=1 modify Blue, val6=1 -> B = (1<<2) | (0xC3 & 3) = $07)
+        for (uint32_t i = 0; i < 4000; ++i) {
+            // Word = $4000 (pixel 0 = 0, pixel 1 = 1 in plane 0 -> val6=1; plane 6 = 1 for pixel 1)
+            m.bus().write16(0x030000 + i * 2u, 0x4000u); // plane 0: bit 14 set (pixel 1)
+            m.bus().write16(0x040000 + i * 2u, 0x4000u); // plane 6: bit 14 set (pixel 1 -> ctrl=1)
+        }
+        m.custom().write16(0x096, 0x8300); // DMAEN + BPLEN
+        m.custom().write16(0x08E, 0x2C81);
+        m.custom().write16(0x090, 0xF4C1);
+        m.custom().write16(0x092, 0x0038);
+        m.custom().write16(0x094, 0x00D0);
+        m.custom().write16(0x100, 0x0A10); // 8 bitplanes (BPU=0 + BPU3=1) + HAM + COLOR
+        for (uint16_t p = 0; p < 8; ++p) {
+            const uint16_t hi = (p == 0) ? 0x0003u : ((p == 6) ? 0x0004u : 0x0005u);
+            m.custom().write16(0x0E0 + p * 4u, hi);
+            m.custom().write16(0x0E2 + p * 4u, 0x0000u);
+        }
+        m.step_frame();
+        const uint32_t* fb = m.custom().framebuffer();
+        // Inside display window at y=100, x=32 (pixel 0) is $FFA1B2C3, x=34 (pixel 1) is $FFA1B207
+        const uint32_t row = (100u - 28u) * 2u;
+        EXPECT_EQ(fb[row * amiga::CustomChips::FB_WIDTH + 32u], 0xFFA1B2C3u);
+        EXPECT_EQ(fb[row * amiga::CustomChips::FB_WIDTH + 34u], 0xFFA1B207u);
+    }
+
+    // 3. Copper CDANG=1 unlocks registers < $0040 on AGA (e.g. $0034 POTGO)
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A1200);
+        std::vector<uint8_t> rom(512 * 1024, 0xFF);
+        rom[0] = 0x00; rom[1] = 0x04; rom[2] = 0x00; rom[3] = 0x00;
+        rom[4] = 0x00; rom[5] = 0xF8; rom[6] = 0x00; rom[7] = 0x08;
+        rom[8] = 0x60; rom[9] = 0xFE;
+        m.load_rom(rom.data(), rom.size());
+        m.reset();
+        m.bus().write8(0xBFE201, 0x01);
+        m.bus().write8(0xBFE001, 0x00);
+
+        m.custom().write16(0x02E, 0x0002); // COPCON: CDANG=1
+        m.custom().write16(0x034, 0x0000); // POTGO = 0
+        m.bus().write16(0x010000, 0x0034); m.bus().write16(0x010002, 0xAA00); // MOVE $0034 (POTGO)
+        m.bus().write16(0x010004, 0xFFFF); m.bus().write16(0x010006, 0xFFFE); // CEND
+        m.custom().write16(0x080, 0x0001); m.custom().write16(0x082, 0x0000);
+        m.custom().write16(0x088, 0x0000);
+        m.custom().write16(0x096, 0x8280); // DMAEN + COPEN
+        m.step_frame();
+        EXPECT_EQ(m.custom().potgo(), 0xAA00u);
+    }
+}
+
+void test_chipset_video_pot_lof_bplcon4_and_auddat() {
+    // 1. POT0DAT / POT1DAT counters reset on POTGO START ($034 bit 0) and respect RMB/Fire2 pull-down
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A500);
+        m.reset();
+        m.custom().write16(0x034, 0x0001); // POTGO START
+        EXPECT_EQ(m.custom().read16(0x012), 0x0000u);
+        m.set_mouse_buttons(false, true);  // Hold RMB (pulls POT0Y low)
+        m.step_frame();
+        const uint16_t p0 = m.custom().read16(0x012);
+        EXPECT_EQ((p0 >> 8) > 0x80u, true);  // X counter counted up
+        EXPECT_EQ((p0 & 0xFFu), 0x00u);      // Y counter held at 0 by RMB
+    }
+
+    // 2. Interlaced LOF alternates 312 / 313 lines per PAL frame
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A500);
+        m.reset();
+        m.custom().write16(0x100, 0x0204); // BPLCON0: LACE=1 | COLOR=1
+        m.custom().write16(0x02A, 0x8000); // VPOSW: LOF=1 -> 313 lines
+        m.step_frame();
+        const bool lof1 = (m.custom().read16(0x004) & 0x8000u) != 0u;
+        m.step_frame();
+        const bool lof2 = (m.custom().read16(0x004) & 0x8000u) != 0u;
+        EXPECT_EQ(lof1 != lof2, true);
+    }
+
+    // 3. Manual AUD0DAT write without DMA triggers AUD0 interrupt (INTREQ bit 7)
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A500);
+        m.reset();
+        m.custom().write16(0x09C, 0x7FFF); // Clear INTREQ
+        m.custom().write16(0x096, 0x0001); // Ensure AUD0 DMA is OFF
+        m.custom().write16(0x0AA, 0x1234); // Write AUD0DAT manually
+        EXPECT_EQ((m.custom().read16(0x01E) & (1u << 7)) != 0u, true);
+    }
+
+    // 4. AGA mid-scanline BPLCON4 ($10C) split via Copper
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A1200);
+        std::vector<uint8_t> rom(512 * 1024, 0xFF);
+        rom[0] = 0x00; rom[1] = 0x04; rom[2] = 0x00; rom[3] = 0x00;
+        rom[4] = 0x00; rom[5] = 0xF8; rom[6] = 0x00; rom[7] = 0x08;
+        rom[8] = 0x60; rom[9] = 0xFE;
+        m.load_rom(rom.data(), rom.size());
+        m.reset();
+        m.bus().write8(0xBFE201, 0x01);
+        m.bus().write8(0xBFE001, 0x00);
+
+        for (uint32_t i = 0; i < 4000; ++i) {
+            m.bus().write16(0x030000 + i * 2u, 0xFFFFu); // plane 0 = 1 -> color_idx = 1
+        }
+        m.custom().write16(0x182, 0x0F00); // COLOR01 = Red
+        m.custom().write16(0x106, 0x2000); // Bank 1
+        m.custom().write16(0x182, 0x00F0); // COLOR33 (idx 1 ^ 0x20) = Green
+        m.custom().write16(0x106, 0x0000); // Bank 0
+
+        // Copper: set BPLCON4=$0011 (BPLAM=0), WAIT line 100 HP $48, set BPLCON4=$2011 (BPLAM=$20)
+        m.bus().write16(0x010000, 0x010C); m.bus().write16(0x010002, 0x0011);
+        m.bus().write16(0x010004, 0x6491); m.bus().write16(0x010006, 0xFFFE);
+        m.bus().write16(0x010008, 0x010C); m.bus().write16(0x01000A, 0x2011);
+        m.bus().write16(0x01000C, 0xFFFF); m.bus().write16(0x01000E, 0xFFFE);
+
+        m.custom().write16(0x08E, 0x2C81);
+        m.custom().write16(0x090, 0xF4C1);
+        m.custom().write16(0x092, 0x0038);
+        m.custom().write16(0x094, 0x00D0);
+        m.custom().write16(0x100, 0x1200); // 1 bitplane
+        m.custom().write16(0x0E0, 0x0003); m.custom().write16(0x0E2, 0x0000);
+        m.custom().write16(0x080, 0x0001); m.custom().write16(0x082, 0x0000);
+        m.custom().write16(0x088, 0x0000);
+        m.custom().write16(0x096, 0x8380); // DMAEN + BPLEN + COPEN
+        m.step_frame();
+
+        const uint32_t row = (100u - 28u) * 2u;
+        const uint32_t* fb = m.custom().framebuffer();
+        EXPECT_EQ(fb[row * amiga::CustomChips::FB_WIDTH + 300u], 0xFFFF0000u); // Red before HP=$48
+        EXPECT_EQ(fb[row * amiga::CustomChips::FB_WIDTH + 500u], 0xFF00FF00u); // Green after HP=$48
+    }
+
+    // 5. ECS/AGA BEAMCON0 ($1DC) PAL <-> NTSC switching (262 lines + VPOSR NTSC bit 12)
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A1200);
+        m.reset();
+        EXPECT_EQ((m.custom().read16(0x004) & 0x7F00u), 0x2300u); // Alice PAL
+        m.custom().write16(0x1DC, 0x0000u); // Clear PAL bit -> NTSC
+        EXPECT_EQ((m.custom().read16(0x004) & 0x7F00u), 0x3300u); // Alice NTSC
+        // Step 262 lines * 454 CPU cycles -> VERTB (bit 5) must fire at 262 lines
+        m.custom().write16(0x09C, 0x7FFF);
+        bool idx = false;
+        for (int l = 0; l < 262; ++l) {
+            m.custom().tick_cpu_cycles(amiga::CustomChips::CPU_CYCLES_PER_LINE, false, false, idx);
+        }
+        EXPECT_EQ((m.custom().read16(0x01E) & (1u << 5)) != 0u, true);
+    }
+
+    // 6. Mid-line Copper horizontal sprite multiplexing (SPR0POS + SPR0DATA twice on line 100)
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A500);
+        std::vector<uint8_t> rom(256 * 1024, 0xFF);
+        rom[0] = 0x00; rom[1] = 0x04; rom[2] = 0x00; rom[3] = 0x00;
+        rom[4] = 0x00; rom[5] = 0xF8; rom[6] = 0x00; rom[7] = 0x08;
+        rom[8] = 0x60; rom[9] = 0xFE;
+        m.load_rom(rom.data(), rom.size());
+        m.reset();
+        m.bus().write8(0xBFE201, 0x01);
+        m.bus().write8(0xBFE001, 0x00);
+
+        m.custom().write16(0x1A2, 0x0F00); // COLOR17 (Sprite 0 color 1) = Red
+        // Copper at $010000: on line 100, draw SPR0 at hstart=$90 ($0140=$2C90, $0144=$FFFF)
+        // then WAIT HP $58 ($64B1), move SPR0 to hstart=$D0 ($0140=$2CD0, $0144=$FFFF)
+        m.bus().write16(0x010000, 0x6401); m.bus().write16(0x010002, 0xFFFE); // WAIT line 100
+        m.bus().write16(0x010004, 0x0140); m.bus().write16(0x010006, 0x2C90); // SPR0POS h=$90
+        m.bus().write16(0x010008, 0x0146); m.bus().write16(0x01000A, 0x0000); // SPR0DATB=0
+        m.bus().write16(0x01000C, 0x0144); m.bus().write16(0x01000E, 0xFFFF); // SPR0DATA=$FFFF
+        m.bus().write16(0x010010, 0x64B1); m.bus().write16(0x010012, 0xFFFE); // WAIT HP $58
+        m.bus().write16(0x010014, 0x0140); m.bus().write16(0x010016, 0x2CD0); // SPR0POS h=$D0
+        m.bus().write16(0x010018, 0x0144); m.bus().write16(0x01001A, 0xFFFF); // SPR0DATA=$FFFF
+        m.bus().write16(0x01001C, 0xFFFF); m.bus().write16(0x01001E, 0xFFFE); // CEND
+
+        m.custom().write16(0x08E, 0x2C81);
+        m.custom().write16(0x090, 0xF4C1);
+        m.custom().write16(0x092, 0x0038);
+        m.custom().write16(0x094, 0x00D0);
+        m.custom().write16(0x100, 0x1200);
+        m.custom().write16(0x0E0, 0x0003); m.custom().write16(0x0E2, 0x0000);
+        m.custom().write16(0x080, 0x0001); m.custom().write16(0x082, 0x0000);
+        m.custom().write16(0x088, 0x0000);
+        m.custom().write16(0x096, 0x8380); // DMAEN + BPLEN + COPEN
+        m.step_frame();
+
+        const uint32_t row = (100u - 28u) * 2u;
+        const uint32_t* fb = m.custom().framebuffer();
+        const uint32_t x1 = (0x90u * 2u - amiga::CustomChips::VISIBLE_HSTART) * 2u;
+        const uint32_t x2 = (0xD0u * 2u - amiga::CustomChips::VISIBLE_HSTART) * 2u;
+        EXPECT_EQ(fb[row * amiga::CustomChips::FB_WIDTH + x1], 0xFFFF0000u);
+        EXPECT_EQ(fb[row * amiga::CustomChips::FB_WIDTH + x2], 0xFFFF0000u);
+    }
+
+    // 7. Early DDFSTRT ($0028) steals Sprite 5..7 DMA slots while Sprite 0..4 still render
+    {
+        amiga::Amiga500 m;
+        m.set_model(amiga::AmigaModel::A500);
+        std::vector<uint8_t> rom(256 * 1024, 0xFF);
+        rom[0] = 0x00; rom[1] = 0x04; rom[2] = 0x00; rom[3] = 0x00;
+        rom[4] = 0x00; rom[5] = 0xF8; rom[6] = 0x00; rom[7] = 0x08;
+        rom[8] = 0x60; rom[9] = 0xFE;
+        m.load_rom(rom.data(), rom.size());
+        m.reset();
+        m.bus().write8(0xBFE201, 0x01);
+        m.bus().write8(0xBFE001, 0x00);
+
+        // Sprite 0 data at $020000 (x=$A0), Sprite 7 data at $020100 (x=$B0)
+        m.bus().write16(0x020000, 0x60A0); m.bus().write16(0x020002, 0x7000);
+        m.bus().write16(0x020100, 0x60B0); m.bus().write16(0x020102, 0x7000);
+        for (uint32_t i = 0; i < 16; ++i) {
+            m.bus().write16(0x020004 + i * 4u, 0xFFFF); m.bus().write16(0x020006 + i * 4u, 0x0000);
+            m.bus().write16(0x020104 + i * 4u, 0xFFFF); m.bus().write16(0x020106 + i * 4u, 0x0000);
+        }
+        m.custom().write16(0x1A2, 0x0F00); // COLOR17 (Sprite 0 col 1) = Red
+        m.custom().write16(0x1BA, 0x00F0); // COLOR29 (Sprite 7 col 1) = Green
+
+        m.custom().write16(0x08E, 0x2C81);
+        m.custom().write16(0x090, 0xF4C1);
+        m.custom().write16(0x092, 0x0028); // Early DDFSTRT = $28 -> steals Sprite 5..7 ($28..$33)
+        m.custom().write16(0x094, 0x00D0);
+        m.custom().write16(0x100, 0x1200); // 1 bitplane at $030000
+        m.custom().write16(0x0E0, 0x0003); m.custom().write16(0x0E2, 0x0000);
+        m.custom().write16(0x120, 0x0002); m.custom().write16(0x122, 0x0000); // SPR0PT
+        m.custom().write16(0x13C, 0x0002); m.custom().write16(0x13E, 0x0100); // SPR7PT
+        m.custom().write16(0x096, 0x8320); // DMAEN + BPLEN + SPREN
+        m.step_frame();
+
+        const uint32_t row = (100u - 28u) * 2u;
+        const uint32_t* fb = m.custom().framebuffer();
+        const uint32_t x0 = (0xA0u * 2u - amiga::CustomChips::VISIBLE_HSTART) * 2u;
+        const uint32_t x7 = (0xB0u * 2u - amiga::CustomChips::VISIBLE_HSTART) * 2u;
+        EXPECT_EQ(fb[row * amiga::CustomChips::FB_WIDTH + x0], 0xFFFF0000u); // Sprite 0 visible
+        EXPECT_EQ(fb[row * amiga::CustomChips::FB_WIDTH + x7], 0xFF000000u); // Sprite 7 killed by DDFSTRT=$28
+    }
+}
+
+void test_cia_sdr_output_and_sp_irq() {
+    amiga::Cia8520 cia;
+    cia.reset();
+    // Enable Timer A + SP interrupts in ICR mask
+    cia.write(0x0D, 0x89); // bit 0 (TA) + bit 3 (SP)
+    // Timer A period = 4 E-clocks
+    cia.write(0x04, 0x04);
+    cia.write(0x05, 0x00);
+    // CRA: SPMODE=1 (bit 6 = output), START=1 (bit 0), LOAD=1 (bit 4)
+    cia.write(0x0E, 0x51);
+    cia.write(0x0C, 0xA5); // Write SDR -> starts 16-underflow (64 E-clock) shift
+
+    // After 60 E-clocks (15 Timer A underflows), SP interrupt must NOT be set yet
+    cia.tick_e_clocks(60);
+    EXPECT_EQ(cia.sp_pending(), false);
+
+    // After 4 more E-clocks (16th underflow = 8 bits shifted), SP interrupt fires
+    cia.tick_e_clocks(4);
+    EXPECT_EQ(cia.sp_pending(), true);
+    EXPECT_EQ(cia.irq_active(), true);
+}
+
+void test_cia_pb6_pb7_and_cnt() {
+    amiga::Cia8520 cia;
+    cia.reset();
+    cia.write(0x03, 0xFF); // DDRB = all output
+    cia.write(0x01, 0x00); // PRB = 0
+
+    // 1. Timer A PB6 toggle output (CRA: PBON=0x02 | OUTMODE=0x04 | START=0x01 | LOAD=0x10 = 0x17)
+    cia.write(0x04, 3);
+    cia.write(0x05, 0);
+    cia.write(0x0E, 0x17);
+    EXPECT_EQ((cia.port_b() & 0x40u) != 0u, true);  // PB6 starts high on START
+    cia.tick_e_clocks(3);
+    EXPECT_EQ((cia.port_b() & 0x40u) != 0u, false); // PB6 toggles low on 1st underflow
+    cia.tick_e_clocks(3);
+    EXPECT_EQ((cia.port_b() & 0x40u) != 0u, true);  // PB6 toggles high on 2nd underflow
+
+    // 2. Timer B counting CNT pulses (CRB: INMODE=01 -> 0x20 | PBON=0x02 | OUTMODE=0x04 | START=0x01 | LOAD=0x10 = 0x37)
+    cia.write(0x0D, 0x82); // Enable TB IRQ
+    cia.write(0x06, 2);
+    cia.write(0x07, 0);
+    cia.write(0x0F, 0x37);
+    cia.pulse_cnt(1);
+    EXPECT_EQ((cia.icr_data() & 0x02u), 0u);
+    cia.pulse_cnt(1);
+    EXPECT_EQ((cia.icr_data() & 0x02u), 0x02u); // Underflow on 2nd CNT pulse
+    EXPECT_EQ((cia.port_b() & 0x80u) != 0u, false); // PB7 toggled low
+}
+
+void test_floppy_background_rotation_and_settle_noise() {
+    amiga::Amiga500 m;
+    m.set_model(amiga::AmigaModel::A500);
+    std::vector<uint8_t> rom(256 * 1024, 0xFF);
+    rom[0] = 0x00; rom[1] = 0x04; rom[2] = 0x00; rom[3] = 0x00;
+    rom[4] = 0x00; rom[5] = 0xF8; rom[6] = 0x00; rom[7] = 0x08;
+    rom[8] = 0x60; rom[9] = 0xFE;
+    m.load_rom(rom.data(), rom.size());
+    std::vector<uint8_t> adf(amiga::FloppyDrive::ADF_SIZE, 0);
+    adf[0] = 'D'; adf[1] = 'O'; adf[2] = 'S'; adf[3] = 0;
+    m.set_floppy_enabled(0, true);
+    m.set_floppy_enabled(1, true);
+    EXPECT_EQ(m.floppy(0).insert_adf(adf.data(), adf.size()), true);
+    EXPECT_EQ(m.floppy(1).insert_adf(adf.data(), adf.size()), true);
+    m.reset();
+
+    // Start motor on DF1 first, then deselect DF1 and select DF0 -> DF1 keeps spinning in background!
+    m.bus().write8(0xBFD300, 0xFF);
+    m.bus().write8(0xBFD100, 0xFF);
+    m.step_frame();
+    m.bus().write8(0xBFD100, 0x7F); // MTR=0
+    m.step_frame();
+    m.bus().write8(0xBFD100, 0x6F); // SEL1=0 (DF1 selected, MTR=0 -> motor_on=true)
+    m.step_frame();
+    m.bus().write8(0xBFD100, 0x77); // SEL1=1, SEL0=0 (DF0 active, DF1 deselected with motor still ON)
+    const uint32_t df1_pos_before = m.floppy(1).capture_state().track_pos;
+    for (int f = 0; f < 5; ++f) m.step_frame();
+    const uint32_t df1_pos_after = m.floppy(1).capture_state().track_pos;
+    EXPECT_EQ(df1_pos_after != df1_pos_before, true);
+}
+
+void test_adf_write_checksum_and_rtc_gating() {
+    // 1. CD32 does NOT have an onboard RTC at $DC0000 (open-bus read)
+    {
+        amiga::Amiga500 cd32;
+        cd32.set_model(amiga::AmigaModel::CD32);
+        cd32.reset();
+        (void)cd32.bus().read16(0x00DFF006u); // seed open bus from Custom (VHPOSR)
+        const uint16_t open_w = cd32.bus().read16(0x00DC003Eu);
+        EXPECT_EQ(open_w, cd32.bus().read16(0x00DFF006u));
+    }
+
+    // 2. Corrupted MFM checksum must NOT overwrite ADF sector
+    {
+        amiga::FloppyDrive fd;
+        std::vector<uint8_t> adf(amiga::FloppyDrive::ADF_SIZE, 0x11u);
+        EXPECT_EQ(fd.insert_adf(adf.data(), adf.size()), true);
+        fd.write_mfm_word(0x4489u);
+        for (int k = 0; k < 540; ++k) {
+            fd.write_mfm_word(0xAAAAu); // Invalid info/checksum
+        }
+        fd.finish_write_track();
+        bool idx = false;
+        // Track still readable (not corrupted by invalid write)
+        EXPECT_EQ(fd.sync_to_word(0x4489u, 8000u, idx), true);
+    }
+}
+
 int main() {
     test_ovl_boot_and_cia_irq();
     test_zorro2_fast_ram_autoconfig();
@@ -3073,6 +3875,16 @@ int main() {
     test_cd32_akiko_subcode_q_and_arf();
     test_cd32_fmv_mpeg_decoder_and_autoconfig();
     test_sd_amiga_format_and_rdb_hd();
+    test_a600_ecs_brdrblnk_and_killehb();
+    test_demanding_hardware_stress();
+    test_a500_full_ocs_suite();
+    test_a600_full_ecs_suite();
+    test_a1200_full_aga_suite();
+    test_chipset_video_pot_lof_bplcon4_and_auddat();
+    test_cia_sdr_output_and_sp_irq();
+    test_cia_pb6_pb7_and_cnt();
+    test_floppy_background_rotation_and_settle_noise();
+    test_adf_write_checksum_and_rtc_gating();
 
     if (g_failures == 0) {
         std::printf("All Amiga boot tests passed.\n");

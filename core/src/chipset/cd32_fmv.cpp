@@ -516,10 +516,20 @@ void Cd32Fmv::composite_scanline(uint32_t* dst, int fb_row, size_t fb_width, siz
         video_width_ == 0 || video_height_ == 0 || video_bgra_.empty()) {
         return;
     }
-    const size_t src_y = (static_cast<size_t>(fb_row) * video_height_) / fb_height;
+    const size_t dst_x0 = (win_w_ > 0u) ? std::min<size_t>(static_cast<size_t>(win_x_) * 2u, fb_width) : 0u;
+    const size_t dst_x1 = (win_w_ > 0u) ? std::min<size_t>(dst_x0 + static_cast<size_t>(win_w_) * 2u, fb_width) : fb_width;
+    const size_t dst_y0 = (win_h_ > 0u) ? std::min<size_t>(static_cast<size_t>(win_y_) * 2u, fb_height) : 0u;
+    const size_t dst_y1 = (win_h_ > 0u) ? std::min<size_t>(dst_y0 + static_cast<size_t>(win_h_) * 2u, fb_height) : fb_height;
+    const size_t row = static_cast<size_t>(fb_row);
+    if (row < dst_y0 || row >= dst_y1 || dst_x1 <= dst_x0) {
+        return;
+    }
+    const size_t win_px_w = dst_x1 - dst_x0;
+    const size_t win_px_h = dst_y1 - dst_y0;
+    const size_t src_y = ((row - dst_y0) * video_height_) / win_px_h;
     const uint32_t* src_row = &video_bgra_[src_y * video_width_];
-    for (size_t x = 0; x < fb_width; ++x) {
-        const size_t src_x = (x * video_width_) / fb_width;
+    for (size_t x = dst_x0; x < dst_x1; ++x) {
+        const size_t src_x = ((x - dst_x0) * video_width_) / win_px_w;
         dst[x] = src_row[src_x];
     }
 }

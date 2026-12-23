@@ -34,6 +34,7 @@ public:
     }
     bool serial_input_mode() const { return (cra_ & 0x40u) == 0; }
     bool sp_pending() const { return (icr_data_ & 0x08u) != 0; }
+    void pulse_cnt(uint32_t edges = 1u);
     uint8_t icr_mask() const { return icr_mask_; }
     uint8_t icr_data() const { return icr_data_; }
     uint32_t tod() const { return tod_; }
@@ -139,6 +140,14 @@ private:
     bool tod_running_ = true;
 
     uint8_t sdr_ = 0;
+    uint8_t sdr_tx_edges_ = 0;
+    bool sdr_pending_ = false;
+    bool pb6_out_ = false;
+    bool pb7_out_ = false;
+    uint8_t pb6_pulse_ = 0;
+    uint8_t pb7_pulse_ = 0;
+    uint8_t ta_delay_ = 0;
+    uint8_t tb_delay_ = 0;
     uint8_t icr_data_ = 0;
     uint8_t icr_mask_ = 0;
     uint8_t cra_ = 0;

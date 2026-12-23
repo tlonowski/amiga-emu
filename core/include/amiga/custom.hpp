@@ -21,6 +21,7 @@ class ToccataAudio;
 class CustomChips {
 public:
     static constexpr uint16_t PAL_LINES = 312;
+    static constexpr uint16_t NTSC_LINES = 262;
     static constexpr uint32_t CPU_CYCLES_PER_LINE = 454;
     static constexpr uint16_t FB_WIDTH = 704;       // PAL overscan (352 lores px: $71..$1D1)
     static constexpr uint16_t VISIBLE_LINES = 284;  // PAL overscan (lines 28..311)
@@ -505,7 +506,12 @@ private:
         color_events_.clear();
         color_events_overflow_ = false;
         bplcon1_snap_ = bplcon1_;
+        bplcon2_snap_ = bplcon2_;
+        bplcon4_snap_ = bplcon4_;
         bplcon1_events_.clear();
+        bplcon2_events_.clear();
+        bplcon4_events_.clear();
+        midline_sprites_.clear();
         deferred_bplpt_.clear();
     }
     void run_blitter(uint16_t bltsize);
@@ -604,6 +610,8 @@ private:
     uint16_t bplcon2_ = 0;
     uint16_t bplcon3_ = 0x0C00;
     uint16_t bplcon4_ = 0x0011;
+    uint16_t pot0dat_ = 0xFFFF;
+    uint16_t pot1dat_ = 0xFFFF;
     uint16_t fmode_ = 0;
     bool ecs_enabled_ = false;
     bool aga_enabled_ = false;
@@ -653,6 +661,21 @@ private:
     };
     std::vector<Bplcon1Event> bplcon1_events_;
     uint16_t bplcon1_snap_ = 0;
+    std::vector<Bplcon1Event> bplcon2_events_;
+    uint16_t bplcon2_snap_ = 0x0024;
+    std::vector<Bplcon1Event> bplcon4_events_;
+    uint16_t bplcon4_snap_ = 0x0011;
+    struct MidlineSprite {
+        uint8_t idx;
+        uint16_t hstart;
+        uint8_t hfine;
+        bool attached;
+        uint16_t data_a;
+        uint16_t data_b;
+    };
+    std::vector<MidlineSprite> midline_sprites_;
+    std::array<uint16_t, 8> spr_data_a_{};
+    std::array<uint16_t, 8> spr_data_b_{};
     struct DeferredBplptWrite {
         uint16_t reg;
         uint16_t val;

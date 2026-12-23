@@ -129,6 +129,8 @@ void M68k::reset() {
   msp_ = 0;
   sr_ = 0x2700;
   halted_ = false;
+  stopped_ = false;
+  processing_exception_ = false;
   pending_ipl_ = 0;
   total_cycles_ = 0;
 
@@ -218,7 +220,8 @@ uint16_t M68k::icache_read16(uint32_t logical_addr) {
                       ((mmu_tt0_ | mmu_tt1_) & 0x8000u) != 0u))
           ? translate_mmu_addr(logical_addr, false, mmu_ci, nullptr, nullptr, true)
           : logical_addr;
-  if (!is_020() || (cacr_ & 0x0001u) == 0u || mmu_ci) {
+  if (!is_020() || (cacr_ & 0x0001u) == 0u || mmu_ci ||
+      (is_32bit() && !bus_.is_data_cacheable(addr))) {
     if (in_step_) bus_.on_bus_access(4u);
     return bus_.read16(addr);
   }
@@ -232,8 +235,10 @@ uint16_t M68k::icache_read16(uint32_t logical_addr) {
                                             : (entry.data >> 16));
   }
   if ((cacr_ & 0x0002u) != 0u) { // Freeze cache: miss does not allocate
+    if (in_step_) bus_.on_bus_access(4u);
     return bus_.read16(eff);
   }
+  if (in_step_) bus_.on_bus_access(4u);
   if (is_32bit() &&
       (cacr_ & 0x0010u) != 0u) { // IBE: 16-byte instruction burst fill
     const uint32_t base16 = eff & ~0xFu;
@@ -466,9 +471,11 @@ uint32_t M68k::dcache_read(uint32_t logical_addr, Size s) {
     ++dcache_hits_in_step_;
     word32 = entry.data;
   } else if ((cacr_ & 0x0200u) != 0u) { // FD (Freeze Data Cache)
+    if (in_step_) bus_.on_bus_access((s == Size::Long) ? 8u : 4u);
     return read_sized(bus_, addr, s);
   } else if ((cacr_ & 0x1000u) !=
              0u) { // DBE: 16-byte (4-longword) data burst fill
+    if (in_step_) bus_.on_bus_access(8u);
     const uint32_t base16 = addr & ~0xFu;
     for (uint32_t k = 0; k < 4u; ++k) {
       const uint32_t a = base16 + k * 4u;
@@ -479,6 +486,7 @@ uint32_t M68k::dcache_read(uint32_t logical_addr, Size s) {
     }
     word32 = entry.data;
   } else {
+    if (in_step_) bus_.on_bus_access(4u);
     word32 = bus_.read32(addr & ~3u);
     entry.tag = tag;
     entry.data = word32;
@@ -509,17 +517,6 @@ void M68k::dcache_write(uint32_t logical_addr, Size s, uint32_t val) {
   // 68030 D-Cache is always write-through to the external bus
   if (in_step_) bus_.on_bus_access((s == Size::Long) ? 8u : 4u);
   write_sized(bus_, addr, s, val);
-  if (is_020() && (cacr_ & 0x0001u) != 0u) {
-    const uint32_t eff = is_32bit() ? addr : (addr & 0x00FFFFFFu);
-    const uint32_t nbytes = static_cast<uint32_t>(s);
-    for (uint32_t b = 0; b < nbytes; ++b) {
-      const uint32_t a = eff + b;
-      ICacheEntry &ie = icache_[(a >> 2) & 0x3Fu];
-      if (ie.valid && ie.tag == (a >> 8)) {
-        ie.valid = false;
-      }
-    }
-  }
   if (!is_32bit() || (cacr_ & 0x0100u) == 0u || mmu_ci ||
       !bus_.is_data_cacheable(addr)) {
     return;
@@ -612,12 +609,20 @@ void M68k::raise_exception(uint8_t vector) {
   }
   const uint16_t old_sr = sr_;
   set_sr(static_cast<uint16_t>((sr_ | FLAG_S) & ~FLAG_T));
+  struct ScopeGuard {
+    bool& flag;
+    ~ScopeGuard() { flag = false; }
+  } guard{processing_exception_};
+  processing_exception_ = true;
   if (is_020()) {
     push16(static_cast<uint16_t>(vector) * 4u); // Format $0 + vector offset
   }
   push32(pc_);
   push16(old_sr);
   pc_ = bus_.read32(vbr_ + static_cast<uint32_t>(vector) * 4u);
+  if (!is_020() && in_step_ && (pc_ & 1u) != 0u) {
+    throw HardwareFault{3u, pc_, false, true};
+  }
   flush_prefetch();
   if (!in_step_) {
     total_cycles_ += 34;
@@ -653,7 +658,7 @@ void M68k::raise_hardware_fault(const HardwareFault& fault) {
     const uint16_t fc = static_cast<uint16_t>(((old_sr & FLAG_S) != 0 ? 4u : 0u) |
                                               (fault.is_instruction ? 2u : 1u));
     const uint16_t rw_bit = fault.is_write ? 0x0000u : 0x0010u;
-    const uint16_t in_bit = 0x0000u;  // 68000 I/N bit: 0 during normal instruction execution, 1 only during exception processing.
+    const uint16_t in_bit = processing_exception_ ? 0x0008u : 0x0000u;
     const uint16_t status_word =
         static_cast<uint16_t>((current_ir_ & 0xFFE0u) | rw_bit | in_bit | fc);
     push32(pc_);
@@ -990,8 +995,8 @@ bool M68k::test_condition(uint8_t cc) const {
 
 uint32_t M68k::step() {
   const uint8_t cur_ipl = static_cast<uint8_t>((sr_ >> 8) & 0x7u);
-  if (pending_ipl_ != 0 && (pending_ipl_ == 7 || pending_ipl_ > cur_ipl)) {
-    halted_ = false;
+  if (!halted_ && pending_ipl_ != 0 && (pending_ipl_ == 7 || pending_ipl_ > cur_ipl)) {
+    stopped_ = false;
     const uint8_t level = pending_ipl_;
     if (level == 7) {
       pending_ipl_ = 0; // NMI is edge-triggered
@@ -1024,7 +1029,7 @@ uint32_t M68k::step() {
     return 44;
   }
 
-  if (halted_) {
+  if (halted_ || stopped_) {
     total_cycles_ += 4;
     return 4;
   }
@@ -1070,7 +1075,7 @@ uint32_t M68k::step() {
     executed_op = op;
     current_ir_ = op;
     cycles = execute_opcode(op);
-    if (!is_020() && !halted_ && !exception_taken_) {
+    if (!is_020() && !halted_ && !stopped_ && !exception_taken_) {
       if (prefetch_pc_ != pc_) {
         flush_prefetch();
       } else if (prefetch_count_ == 0) {
@@ -1115,7 +1120,7 @@ uint32_t M68k::step() {
     cycles -= saved;
   }
   total_cycles_ += cycles;
-  if (trace && !exception_taken_ && !halted_) {
+  if (trace && !exception_taken_ && !halted_ && !stopped_) {
     raise_exception(9);
     return cycles + 34;
   }
@@ -1563,7 +1568,7 @@ uint32_t M68k::exec_group4(uint16_t op) {
       return 34;
     }
     set_sr(fetch16());
-    halted_ = true;
+    stopped_ = true;
     return 4;
   }
   if (op == 0x4E75u) { // RTS
@@ -1832,6 +1837,9 @@ uint32_t M68k::exec_group4(uint16_t op) {
   // MOVE from SR (0x40C0)
   if ((op & 0xFFC0u) == 0x40C0u) {
     const ResolvedEA ea = resolve_ea(ea_mode, ea_reg, Size::Word);
+    if (!is_020() && ea_mode != 0) {
+      (void)bus_.read16(ea.addr);
+    }
     write_ea(ea, Size::Word, sr_);
     return (ea_mode == 0 ? 6u : 8u) + ea.cycles;
   }
@@ -3608,6 +3616,7 @@ uint32_t M68k::exec_fpu(uint16_t op) {
   }
 
   // top == 0 (FPm -> FPn) or top == 2 (<ea> -> FPn)
+  fpiar_ = instr_pc_;
   const bool rm = (cmd & 0x4000u) != 0;
   const uint8_t src_field = (cmd >> 10) & 0x7u;
   const uint8_t dst_fp = (cmd >> 7) & 0x7u;
@@ -3784,6 +3793,11 @@ uint32_t M68k::exec_fpu(uint16_t op) {
 
   fp_[dst_fp] = res;
   update_fpcc(res);
+  if (src.is_snan() || (!rm && fp_[dst_fp].is_snan())) {
+    fpsr_ |= (1u << 14) | (1u << 7);  // EXC SNAN + AEXC IOP
+  } else if (res.is_nan()) {
+    fpsr_ |= (1u << 13) | (1u << 7);  // EXC OPERR + AEXC IOP
+  }
   return 16;
 }
 

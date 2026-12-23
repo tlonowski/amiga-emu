@@ -14,11 +14,12 @@ public:
     static constexpr size_t ADF_SIZE = 80 * 2 * 11 * 512;  // 901,120 bytes
     static constexpr size_t TRACK_WORDS = 6334;             // ~12,668 bytes per MFM track
     static constexpr size_t MAX_SCP_TRACKS = 168;
-    static constexpr uint32_t MOTOR_SPINUP_CYCLES = 354690u;  // ~50 ms at 7.09379 MHz
+    static constexpr uint32_t MOTOR_SPINUP_CYCLES = 2837516u; // ~400 ms at 7.09379 MHz
     static constexpr uint32_t STEP_SETTLE_CYCLES  = 21281u;   // ~3 ms Chinon FB-354 step settle
 
     void reset();
     void tick_cycles(uint32_t cpu_cycles);
+    void advance_background_rotation(uint32_t cpu_cycles);
     void set_enabled(bool enabled) { enabled_ = enabled; }
     bool enabled() const { return enabled_; }
     void set_select_mask(uint8_t sel_bit_mask) { sel_bit_mask_ = sel_bit_mask; }
@@ -149,6 +150,7 @@ private:
     bool motor_ready_ = false;
     uint32_t motor_spinup_cycles_ = 0;
     uint32_t step_settle_cycles_ = 0;
+    uint32_t bg_cycle_acc_ = 0;
     uint8_t cylinder_ = 0;
     uint8_t side_ = 0;
     uint8_t prev_prb_ = 0xFF;

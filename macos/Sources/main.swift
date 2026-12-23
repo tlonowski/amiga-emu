@@ -1106,12 +1106,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         window.makeFirstResponder(metalView)
     }
 
+    private func rememberedDirectory(forKey key: String, fallback: URL) -> URL {
+        if let saved = UserDefaults.standard.string(forKey: key), !saved.isEmpty {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: saved, isDirectory: &isDir), isDir.boolValue {
+                return URL(fileURLWithPath: saved, isDirectory: true)
+            }
+        }
+        return fallback
+    }
+
+    private func rememberDirectory(forKey key: String, fileURL: URL) {
+        UserDefaults.standard.set(fileURL.deletingLastPathComponent().path, forKey: key)
+    }
+
     @objc private func openMachineSnapshotDialog() {
         let panel = NSOpenPanel()
-        panel.directoryURL = URL(fileURLWithPath: AmigaPaths.savesDirectoryPath, isDirectory: true)
+        panel.directoryURL = rememberedDirectory(
+            forKey: "lastSnapshotDirectory",
+            fallback: URL(fileURLWithPath: AmigaPaths.savesDirectoryPath, isDirectory: true)
+        )
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url {
+            rememberDirectory(forKey: "lastSnapshotDirectory", fileURL: url)
             loadMachineSnapshot(path: url.path)
         }
     }
@@ -1166,10 +1184,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func sidebarDidRequestRomPick(for profile: AmigaProfileConfig) {
         let panel = NSOpenPanel()
-        panel.directoryURL = AmigaPaths.preferredDirectory(subpath: "Kickstart")
+        panel.directoryURL = rememberedDirectory(
+            forKey: "lastKickstartDirectory",
+            fallback: AmigaPaths.preferredDirectory(subpath: "Kickstart")
+        )
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url {
+            rememberDirectory(forKey: "lastKickstartDirectory", fileURL: url)
             let scan = KickstartScanner.identify(path: url.path)
             if !scan.valid {
                 let alert = NSAlert()
@@ -1252,10 +1274,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func sidebarDidRequestInsertFloppy(unit: Int, for profile: AmigaProfileConfig) {
         let panel = NSOpenPanel()
-        panel.directoryURL = URL(fileURLWithPath: DiskLibrary.rootPath)
+        panel.directoryURL = rememberedDirectory(
+            forKey: "lastFloppyDirectory",
+            fallback: URL(fileURLWithPath: DiskLibrary.rootPath, isDirectory: true)
+        )
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url {
+            rememberDirectory(forKey: "lastFloppyDirectory", fileURL: url)
             mountFloppy(path: url.path, unit: unit, in: profile, resetMachine: false)
         }
     }
@@ -1311,10 +1337,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func sidebarDidRequestAddHardDrive(for profile: AmigaProfileConfig) {
         let panel = NSOpenPanel()
-        panel.directoryURL = AmigaPaths.preferredDirectory(subpath: "Hard Drives")
+        panel.directoryURL = rememberedDirectory(
+            forKey: "lastHardDriveDirectory",
+            fallback: AmigaPaths.preferredDirectory(subpath: "Hard Drives")
+        )
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url {
+            rememberDirectory(forKey: "lastHardDriveDirectory", fileURL: url)
             profile.addHardDrive(path: url.path)
             leftVC.reloadUI()
             saveConfig()
@@ -1339,10 +1369,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let sizeMB = UInt32(max(20, sizePopup.selectedTag()))
 
         let panel = NSSavePanel()
-        panel.directoryURL = AmigaPaths.preferredDirectory(subpath: "Hard Drives")
+        panel.directoryURL = rememberedDirectory(
+            forKey: "lastHardDriveDirectory",
+            fallback: AmigaPaths.preferredDirectory(subpath: "Hard Drives")
+        )
         panel.nameFieldStringValue = "AmigaHD_\(sizeMB)MB.hdf"
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let url = panel.url {
+            rememberDirectory(forKey: "lastHardDriveDirectory", fileURL: url)
             let volName = url.deletingPathExtension().lastPathComponent
             if amiga_create_blank_hdf_path(url.path, sizeMB, volName) != 0 {
                 profile.addHardDrive(path: url.path)
@@ -1474,12 +1508,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.directoryURL = AmigaPaths.preferredDirectory(subpath: "CD")
+        panel.directoryURL = rememberedDirectory(
+            forKey: "lastCDDirectory",
+            fallback: AmigaPaths.preferredDirectory(subpath: "CD")
+        )
         var types: [UTType] = []
         if let isoType = UTType(filenameExtension: "iso") { types.append(isoType) }
         if let cueType = UTType(filenameExtension: "cue") { types.append(cueType) }
         if !types.isEmpty { panel.allowedContentTypes = types }
         if panel.runModal() == .OK, let url = panel.url {
+            rememberDirectory(forKey: "lastCDDirectory", fileURL: url)
             diskBrowserDidSelectCDImage(url.path)
         }
     }
@@ -1601,10 +1639,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func createBlankFloppy(unit: Int, in profile: AmigaProfileConfig) {
         let panel = NSSavePanel()
-        panel.directoryURL = URL(fileURLWithPath: DiskLibrary.rootPath)
+        panel.directoryURL = rememberedDirectory(
+            forKey: "lastFloppyDirectory",
+            fallback: URL(fileURLWithPath: DiskLibrary.rootPath, isDirectory: true)
+        )
         panel.nameFieldStringValue = "NowyDysk.adf"
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let url = panel.url {
+            rememberDirectory(forKey: "lastFloppyDirectory", fileURL: url)
             let volName = url.deletingPathExtension().lastPathComponent
             if amiga_create_blank_adf_path(url.path, volName) != 0 {
                 rightVC.reloadLibrary()

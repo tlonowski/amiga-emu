@@ -94,6 +94,9 @@ void GayleIde::reset() {
     status_ = attached() ? (ATA_SR_DRDY | ATA_SR_DSC) : 0xFFu;
     dev_ctrl_ = 0;
     irq_pending_ = false;
+    multiple_count_ = 0;
+    transfer_block_size_ = 1;
+    block_sectors_left_ = 0;
     buf_pos_ = 0;
     sectors_left_ = 0;
     cur_lba_ = 0;
@@ -127,8 +130,9 @@ void GayleIde::prepare_identify() {
     set_ata_string(sector_buf_, 10, 10, "AE000001");
     set_ata_string(sector_buf_, 23, 4, "1.0");
     set_ata_string(sector_buf_, 27, 20, "AmigaEmu Gayle IDE");
-    set_ata_word(sector_buf_, 47, 0x8001u);  // Max 1 sector per DRQ multiple
+    set_ata_word(sector_buf_, 47, 0x8010u);  // Max 16 sectors per DRQ multiple
     set_ata_word(sector_buf_, 49, 0x0200u);  // LBA supported
+    set_ata_word(sector_buf_, 59, (multiple_count_ > 0u) ? static_cast<uint16_t>(0x0100u | multiple_count_) : 0x0000u);
     const uint32_t lba28 = static_cast<uint32_t>(std::min<uint64_t>(total_sectors_, 0x0FFFFFFFull));
     set_ata_word(sector_buf_, 60, static_cast<uint16_t>(lba28 & 0xFFFFu));
     set_ata_word(sector_buf_, 61, static_cast<uint16_t>(lba28 >> 16));
@@ -139,7 +143,7 @@ void GayleIde::prepare_identify() {
     irq_pending_ = true;
 }
 
-bool GayleIde::load_next_sector() {
+bool GayleIde::load_next_sector(bool raise_irq) {
     if (!hdf_attached() || cur_lba_ >= total_sectors_) {
         error_ = 0x10u;  // IDNF
         status_ = ATA_SR_DRDY | ATA_SR_ERR;
@@ -158,7 +162,9 @@ bool GayleIde::load_next_sector() {
     buf_pos_ = 0;
     writing_sector_ = false;
     status_ = ATA_SR_DRDY | ATA_SR_DSC | ATA_SR_DRQ;
-    irq_pending_ = true;
+    if (raise_irq) {
+        irq_pending_ = true;
+    }
     return true;
 }
 
@@ -275,16 +281,34 @@ void GayleIde::execute_command(uint8_t cmd) {
             break;
         case 0x20u:  // READ SECTORS
         case 0x21u:
+            cur_lba_ = current_lba();
+            sectors_left_ = (sector_count_ == 0u) ? 256u : sector_count_;
+            transfer_block_size_ = 1u;
+            block_sectors_left_ = 1u;
+            load_next_sector(true);
+            break;
         case 0xC4u:  // READ MULTIPLE
             cur_lba_ = current_lba();
             sectors_left_ = (sector_count_ == 0u) ? 256u : sector_count_;
-            load_next_sector();
+            transfer_block_size_ = (multiple_count_ > 0u) ? multiple_count_ : 1u;
+            block_sectors_left_ = std::min(transfer_block_size_, sectors_left_);
+            load_next_sector(true);
             break;
         case 0x30u:  // WRITE SECTORS
         case 0x31u:
+            cur_lba_ = current_lba();
+            sectors_left_ = (sector_count_ == 0u) ? 256u : sector_count_;
+            transfer_block_size_ = 1u;
+            block_sectors_left_ = 1u;
+            buf_pos_ = 0;
+            writing_sector_ = true;
+            status_ = ATA_SR_DRDY | ATA_SR_DSC | ATA_SR_DRQ;
+            break;
         case 0xC5u:  // WRITE MULTIPLE
             cur_lba_ = current_lba();
             sectors_left_ = (sector_count_ == 0u) ? 256u : sector_count_;
+            transfer_block_size_ = (multiple_count_ > 0u) ? multiple_count_ : 1u;
+            block_sectors_left_ = std::min(transfer_block_size_, sectors_left_);
             buf_pos_ = 0;
             writing_sector_ = true;
             status_ = ATA_SR_DRDY | ATA_SR_DSC | ATA_SR_DRQ;
@@ -300,8 +324,17 @@ void GayleIde::execute_command(uint8_t cmd) {
             status_ = ATA_SR_DRDY | ATA_SR_DSC;
             irq_pending_ = true;
             break;
-        case 0x10u:  // RECALIBRATE
         case 0xC6u:  // SET MULTIPLE MODE
+            if (sector_count_ <= 16u) {
+                multiple_count_ = sector_count_;
+                status_ = ATA_SR_DRDY | ATA_SR_DSC;
+            } else {
+                error_ = 0x04u;  // ABRT
+                status_ = ATA_SR_DRDY | ATA_SR_ERR;
+            }
+            irq_pending_ = true;
+            break;
+        case 0x10u:  // RECALIBRATE
         case 0xE7u:  // FLUSH CACHE
             status_ = ATA_SR_DRDY | ATA_SR_DSC;
             irq_pending_ = true;
@@ -344,9 +377,14 @@ uint16_t GayleIde::read16(uint32_t addr24) {
         buf_pos_ += 2u;
         if (buf_pos_ >= 512u) {
             if (sectors_left_ > 0u) --sectors_left_;
+            if (block_sectors_left_ > 0u) --block_sectors_left_;
             if (sectors_left_ > 0u) {
+                const bool new_block = (block_sectors_left_ == 0u);
+                if (new_block) {
+                    block_sectors_left_ = std::min(transfer_block_size_, sectors_left_);
+                }
                 ++cur_lba_;
-                load_next_sector();
+                load_next_sector(new_block);
             } else {
                 status_ = ATA_SR_DRDY | ATA_SR_DSC;
             }
@@ -430,11 +468,15 @@ void GayleIde::write16(uint32_t addr24, uint16_t val) {
         if (buf_pos_ >= 512u) {
             if (!commit_current_sector()) return;
             if (sectors_left_ > 0u) --sectors_left_;
+            if (block_sectors_left_ > 0u) --block_sectors_left_;
             if (sectors_left_ > 0u) {
                 ++cur_lba_;
                 buf_pos_ = 0;
                 status_ = ATA_SR_DRDY | ATA_SR_DSC | ATA_SR_DRQ;
-                irq_pending_ = true;
+                if (block_sectors_left_ == 0u) {
+                    block_sectors_left_ = std::min(transfer_block_size_, sectors_left_);
+                    irq_pending_ = true;
+                }
             } else {
                 writing_sector_ = false;
                 status_ = ATA_SR_DRDY | ATA_SR_DSC;

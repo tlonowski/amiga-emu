@@ -82,6 +82,7 @@ public:
     void set_cd32_fmv(Cd32Fmv* fmv) { cd32_fmv_ = fmv; }
     void set_toccata(ToccataAudio* toc) { toccata_ = toc; }
     bool gayle_irq_active() const;
+    bool gayle_int6_active() const;
     void set_picasso(PicassoDevice* picasso) { picasso_ = picasso; }
     void set_cpu(M68k* cpu) { cpu_ = cpu; }
 
@@ -174,6 +175,7 @@ public:
 
 private:
     uint8_t read_rom8(uint32_t offset) const;
+    uint8_t read8_mapped(uint32_t a, bool& out_mapped);
     bool fast_ram_autoconfig_active() const {
         return !fast_ram_.empty() && !fast_ram_configured_ && !fast_ram_shut_up_;
     }
@@ -202,6 +204,9 @@ private:
     uint16_t rom_version_ = 0;
 
     bool expansion_diag_supported() const { return rom_version_ == 0 || rom_version_ >= 34; }
+    bool zorro_slots_supported() const {
+        return expansion_diag_supported() && model_ != AmigaModel::A600 && model_ != AmigaModel::CD32;
+    }
     GayleIde* gayle_ide_ = nullptr;
     PcmciaNe2000* pcmcia_nic_ = nullptr;
     A2065Ethernet* a2065_ = nullptr;
@@ -235,7 +240,7 @@ private:
     uint8_t ramsey_ctrl_ = 0x08u;
     uint8_t gary_coldstart_ = 0x80u;
     uint8_t gary_toenb_ = 0x80u;
-    uint8_t gary_timeout_ = 0x00u;
+    mutable uint8_t gary_timeout_ = 0x00u;
     uint8_t buster_ctrl_ = 0x0Bu;  // Super Buster rev 11
     uint8_t rtc_ctrl_d_ = 0x08u;
     uint8_t rtc_ctrl_e_ = 0x00u;
@@ -247,6 +252,7 @@ private:
     std::array<std::array<uint8_t, 16>, 2> rtc_nvram_{};
     uint32_t pending_wait_cycles_ = 0;
     bool suppress_wait_ = false;
+    uint16_t last_bus_data_ = 0xFFFFu;
 };
 
 }  // namespace amiga

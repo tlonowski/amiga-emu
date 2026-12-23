@@ -23,6 +23,8 @@ struct Float80 {
     constexpr bool is_zero() const { return exp() == 0 && mant == 0; }
     constexpr bool is_inf() const { return exp() == 0x7FFFu && (mant & 0x7FFFFFFFFFFFFFFFull) == 0; }
     constexpr bool is_nan() const { return exp() == 0x7FFFu && (mant & 0x7FFFFFFFFFFFFFFFull) != 0; }
+    constexpr bool is_snan() const { return is_nan() && (mant & 0x4000000000000000ull) == 0; }
+    constexpr bool is_qnan() const { return is_nan() && (mant & 0x4000000000000000ull) != 0; }
     constexpr bool is_finite() const { return exp() != 0x7FFFu; }
 
     static constexpr Float80 zero(bool neg = false) {

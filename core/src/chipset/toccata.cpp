@@ -212,8 +212,29 @@ void ToccataAudio::next_stereo_sample(float& out_l, float& out_r) {
         phase_acc_ -= 1.0;
         const uint8_t fmt = ad_regs_[8];
         const bool stereo = (fmt & 0x10u) != 0u;
-        const bool is_16bit = (fmt & 0x40u) != 0u;
+        const bool is_companded = (fmt & 0x20u) != 0u;
+        const bool is_16bit = !is_companded && ((fmt & 0x40u) != 0u);
         const bool big_endian = (fmt & 0x80u) != 0u;
+        const bool is_alaw = is_companded && ((fmt & 0x40u) != 0u);
+
+        auto decode_ulaw = [](uint8_t u) -> float {
+            u = static_cast<uint8_t>(~u);
+            const int sign = (u & 0x80) ? -1 : 1;
+            const int exponent = (u >> 4) & 0x07;
+            const int mantissa = u & 0x0F;
+            const int sample = ((mantissa << 3) + 0x84) << exponent;
+            return static_cast<float>(sign * (sample - 0x84)) / 32768.0f;
+        };
+        auto decode_alaw = [](uint8_t a) -> float {
+            a ^= 0x55u;
+            const int sign = (a & 0x80) ? 1 : -1;
+            int t = (a & 0x0F) << 4;
+            const int seg = (a & 0x70) >> 4;
+            if (seg == 0) t += 8;
+            else if (seg == 1) t += 0x108;
+            else t = (t + 0x108) << (seg - 1);
+            return static_cast<float>(sign * t) / 32768.0f;
+        };
 
         std::lock_guard<std::mutex> lk(fifo_mutex_);
         const size_t frame_bytes = (is_16bit ? 2u : 1u) * (stereo ? 2u : 1u);
@@ -221,6 +242,9 @@ void ToccataAudio::next_stereo_sample(float& out_l, float& out_r) {
             auto read_sample = [&]() -> float {
                 uint8_t b0 = 0, b1 = 0;
                 (void)pop_fifo_byte(b0);
+                if (is_companded) {
+                    return is_alaw ? decode_alaw(b0) : decode_ulaw(b0);
+                }
                 if (!is_16bit) {
                     return (static_cast<float>(b0) - 128.0f) / 128.0f;
                 }
@@ -230,8 +254,15 @@ void ToccataAudio::next_stereo_sample(float& out_l, float& out_r) {
                     : static_cast<int16_t>((static_cast<uint16_t>(b1) << 8) | b0);
                 return static_cast<float>(s) / 32768.0f;
             };
-            cur_l_ = read_sample();
-            cur_r_ = stereo ? read_sample() : cur_l_;
+            auto dac_gain = [](uint8_t reg) -> float {
+                if ((reg & 0x80u) != 0u) return 0.0f;  // Mute
+                const int atten = reg & 0x3Fu;
+                if (atten == 0) return 1.0f;
+                // AD1848: -1.5 dB per step (10^(-1.5*atten/20))
+                return std::pow(10.0f, -0.075f * static_cast<float>(atten));
+            };
+            cur_l_ = read_sample() * dac_gain(ad_regs_[6]);
+            cur_r_ = (stereo ? read_sample() : cur_l_) * dac_gain(ad_regs_[7]);
             if (irq_enable_ && fifo_count_ < 512u) {
                 fifo_irq_ = true;
             }

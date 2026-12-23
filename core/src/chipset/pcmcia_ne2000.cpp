@@ -15,6 +15,20 @@ uint32_t decode_io_reg(uint32_t offset) {
     return offset & 0x1Fu;
 }
 
+uint8_t ne2000_mcast_hash(const uint8_t* mac) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (int i = 0; i < 6; ++i) {
+        uint8_t cur = mac[i];
+        for (int b = 0; b < 8; ++b) {
+            const bool carry = ((crc >> 31) ^ (cur & 1u)) != 0u;
+            crc <<= 1;
+            if (carry) crc ^= 0x04C11DB7u;
+            cur >>= 1;
+        }
+    }
+    return static_cast<uint8_t>(crc >> 26);
+}
+
 }  // namespace
 
 PcmciaNe2000::PcmciaNe2000() {
@@ -120,6 +134,9 @@ void PcmciaNe2000::soft_reset_nic() {
     par_ = mac_;
     slirp_.set_guest_mac(par_);
     mar_.fill(0);
+    cntr0_ = 0;
+    cntr1_ = 0;
+    cntr2_ = 0;
 }
 
 bool PcmciaNe2000::irq_pending() const {
@@ -193,9 +210,9 @@ uint8_t PcmciaNe2000::read_io8(uint32_t offset) {
             case 0x0Au: return 0u;
             case 0x0Bu: return 0u;
             case 0x0Cu: return rsr_;
-            case 0x0Du: return 0u;    // CNTR0
-            case 0x0Eu: return 0u;    // CNTR1
-            case 0x0Fu: return 0u;    // CNTR2
+            case 0x0Du: { const uint8_t v = cntr0_; cntr0_ = 0; return v; }    // CNTR0
+            case 0x0Eu: { const uint8_t v = cntr1_; cntr1_ = 0; return v; }    // CNTR1
+            case 0x0Fu: { const uint8_t v = cntr2_; cntr2_ = 0; return v; }    // CNTR2
             default: return 0xFFu;
         }
     }
@@ -216,6 +233,9 @@ uint8_t PcmciaNe2000::read_io8(uint32_t offset) {
             case 0x0Fu: return imr_;
             default: return 0xFFu;
         }
+    }
+    if (page == 3u) {
+        return 0x00u;
     }
     return 0xFFu;
 }
@@ -301,6 +321,7 @@ void PcmciaNe2000::write_io8(uint32_t offset, uint8_t val) {
             case 0x02u: pstop_ = val; break;
             case 0x03u:
                 bnry_ = val;
+                deliver_pending_rx();
                 break;
             case 0x04u: tpsr_ = val; break;
             case 0x05u: tbcr_ = static_cast<uint16_t>((tbcr_ & 0xFF00u) | val); break;
@@ -370,6 +391,22 @@ void PcmciaNe2000::handle_tx_packet() {
 
 bool PcmciaNe2000::enqueue_rx_frame(const uint8_t* data, size_t len) {
     if (!inserted_ || len < 14u || len > 1518u) return false;
+    const bool promisc = (rcr_ & 0x10u) != 0u;
+    if (!promisc) {
+        const bool is_bcast = (data[0] == 0xFFu && data[1] == 0xFFu && data[2] == 0xFFu &&
+                               data[3] == 0xFFu && data[4] == 0xFFu && data[5] == 0xFFu);
+        const bool is_mcast = !is_bcast && ((data[0] & 0x01u) != 0u);
+        const bool is_unicast_self = (std::memcmp(data, par_.data(), 6) == 0);
+        if (is_bcast) {
+            if ((rcr_ & 0x04u) == 0u && rcr_ != 0u) return false;
+        } else if (is_mcast) {
+            if ((rcr_ & 0x08u) == 0u) return false;
+            const uint8_t h = ne2000_mcast_hash(data);
+            if ((mar_[h >> 3] & (1u << (h & 7u))) == 0u) return false;
+        } else if (!is_unicast_self) {
+            return false;
+        }
+    }
     std::vector<uint8_t> pkt(data, data + len);
     if (pkt.size() < 60u) pkt.resize(60u, 0);
     rx_queue_.push_back(std::move(pkt));
@@ -390,12 +427,19 @@ void PcmciaNe2000::deliver_pending_rx() {
 
 bool PcmciaNe2000::write_rx_ring(const uint8_t* data, size_t len) {
     if (pstop_ <= pstart_ || pstart_ < 0x40u || pstop_ > 0x80u) return false;
-    const uint8_t total_len = 0;  // unused
-    (void)total_len;
     const size_t packet_bytes = len + 4u;  // 4-byte NE2000 RX header
     const uint8_t pages_needed = static_cast<uint8_t>((packet_bytes + 255u) / 256u);
     const uint8_t ring_pages = static_cast<uint8_t>(pstop_ - pstart_);
     if (pages_needed >= ring_pages) return false;
+
+    const uint8_t free_pages = (curr_ >= bnry_)
+                                   ? static_cast<uint8_t>(ring_pages - (curr_ - bnry_))
+                                   : static_cast<uint8_t>(bnry_ - curr_);
+    if (free_pages <= pages_needed) {
+        isr_ |= 0x10u;  // OVW (Overwrite Warning)
+        if (cntr2_ < 0xFFu) ++cntr2_;  // Missed packet counter
+        return false;
+    }
 
     uint8_t next_page = static_cast<uint8_t>(curr_ + pages_needed);
     if (next_page >= pstop_) {

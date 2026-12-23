@@ -1047,6 +1047,30 @@ void test_mmu_030_movec_and_bus_error() {
     EXPECT_EQ(cpu.pc(), 0x7000u);
 }
 
+void test_a500_ocs_and_double_fault_halt() {
+    TestBus bus;
+    amiga::M68k cpu(bus);
+    bus.write32(0x000000, 0x00001001); // Odd SSP -> double bus fault on exception
+    bus.write32(0x000004, 0x00000400);
+    bus.write32(0x000008, 0x00002000); // Bus error vector
+    bus.write32(0x00000C, 0x00002000); // Address error vector
+    bus.write32(0x000068, 0x00003000); // Level 2 IRQ vector
+    cpu.reset();
+
+    // Trigger Address Error with odd SSP -> permanent double bus fault HALT
+    bus.write16(0x0400, 0x3010); // MOVE.W (A0), D0
+    cpu.set_a(0, 0x00000501); // A0 odd
+    cpu.step();
+    EXPECT_EQ(cpu.is_double_fault_halted(), true);
+    EXPECT_EQ(cpu.halted(), true);
+
+    // Interrupt must NOT wake up a double-bus-fault halted 68000
+    cpu.set_ipl(7);
+    cpu.step();
+    EXPECT_EQ(cpu.is_double_fault_halted(), true);
+    EXPECT_EQ(cpu.halted(), true);
+}
+
 }  // namespace
 
 int main() {
@@ -1068,6 +1092,7 @@ int main() {
     test_clean_box_edge_cases();
     test_hardware_exceptions_and_msp();
     test_68020_030_missing_instructions();
+    test_a500_ocs_and_double_fault_halt();
 
     if (g_failures == 0) {
         std::printf("All m68k tests passed.\n");

@@ -883,10 +883,15 @@ bool decode_ipf(const uint8_t* data, size_t size, std::vector<IpfTrack>& out_tra
                             prev_data_bit = bit;
                         }
                     } else if (ctype == 5u) {
-                        // Fuzzy / weak bits (5)
+                        // Fuzzy / weak bits (5) — pseudo-random weak-bit pattern
                         const uint32_t total_bits = count_in_bits ? count : (byte_len * 8u);
+                        uint32_t prng = static_cast<uint32_t>((total_bits * 0x9E3779B9u) ^ (b * 0x85EBCA6Bu) ^ 0xC2B2AE35u);
+                        if (prng == 0u) prng = 0x12345678u;
                         for (uint32_t bi = 0; bi < total_bits; ++bi) {
-                            const uint8_t bit = ((bi ^ b) & 1u);
+                            prng ^= prng << 13;
+                            prng ^= prng >> 17;
+                            prng ^= prng << 5;
+                            const uint8_t bit = static_cast<uint8_t>(prng & 1u);
                             ipf_push_bit(track_bits, bit);
                             prev_data_bit = bit;
                         }

@@ -90,6 +90,9 @@ private:
     uint8_t curr_ = 0x47;
     std::array<uint8_t, 6> par_{};
     std::array<uint8_t, 8> mar_{};
+    uint8_t cntr0_ = 0;
+    uint8_t cntr1_ = 0;
+    uint8_t cntr2_ = 0;
 
     std::deque<std::vector<uint8_t>> rx_queue_;
     SlirpNet slirp_;

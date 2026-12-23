@@ -64,9 +64,13 @@ void CustomChips::reset() {
   cop_waiting_ = false;
   diwhigh_ = 0;
   diwhigh_valid_ = false;
-  beamcon0_ = aga_enabled_ ? 0x0020u : 0x0000u;
+  beamcon0_ = (ecs_enabled_ || aga_enabled_) ? 0x0020u : 0x0000u;
   bplcon3_ = 0x0C00;
   bplcon4_ = 0x0011;
+  bplcon4_snap_ = 0x0011;
+  bplcon4_events_.clear();
+  pot0dat_ = 0xFFFF;
+  pot1dat_ = 0xFFFF;
   fmode_ = 0;
   colors_.fill(0);
   colors_aga_.fill(0xFF000000u);
@@ -93,6 +97,11 @@ void CustomChips::reset() {
   bplcon0_ = 0;
   bplcon1_ = 0;
   bplcon2_ = 0;
+  bplcon2_snap_ = 0;
+  bplcon2_events_.clear();
+  midline_sprites_.clear();
+  spr_data_a_.fill(0);
+  spr_data_b_.fill(0);
   bpl1mod_ = 0;
   bpl2mod_ = 0;
   bplpt_.fill(0);
@@ -254,9 +263,10 @@ uint16_t CustomChips::read16(uint16_t reg_offset) {
         (blt_zero_ ? 0x2000u : 0x0000u)); // DMACONR
   case 0x004: {                                                    // VPOSR
     const uint16_t lof_bit = lof_ ? 0x8000u : 0x0000u;
+    const bool ntsc = (ecs_enabled_ || aga_enabled_) && ((beamcon0_ & 0x0020u) == 0u);
     const uint16_t chip_id =
-        aga_enabled_ ? 0x2300u
-                     : (ecs_enabled_ ? 0x2000u : 0x0000u); // Alice=$23, ECS 2MB Super Agnus=$20
+        (aga_enabled_ ? 0x2300u : (ecs_enabled_ ? 0x2000u : 0x0000u)) |
+        (ntsc ? 0x1000u : 0x0000u); // Bit 12 = NTSC, Alice=$23, ECS Agnus (1MB/2MB)=$20
     return static_cast<uint16_t>(lof_bit | chip_id | ((vpos_ >> 8) & 0x0001u));
   }
   case 0x006:
@@ -280,6 +290,10 @@ uint16_t CustomChips::read16(uint16_t reg_offset) {
   }
   case 0x010:
     return adkcon_; // ADKCONR
+  case 0x012:
+    return pot0dat_; // POT0DAT
+  case 0x014:
+    return pot1dat_; // POT1DAT
   case 0x016: {
     uint16_t pot = 0xFF00u;
     if ((potgo_ & 0x0300u) == 0x0200u) pot &= static_cast<uint16_t>(~0x0100u);  // DATLX
@@ -379,6 +393,10 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
     return;
   }
 
+  const uint32_t dma_hi_mask =
+      (!ecs_enabled_ && !aga_enabled_ && chip_ram_mask_ <= 0x7FFFFu) ? 0x07u
+                                                                     : 0x1Fu;
+
   // Paula Audio registers ($0A0..$0DF: 4 channels * 16 bytes)
   if (reg >= 0x0A0 && reg <= 0x0DE) {
     const unsigned ch_idx = (reg - 0x0A0u) >> 4;
@@ -386,7 +404,7 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
     switch (reg & 0x0Eu) {
     case 0x0:
       ch.lc =
-          (ch.lc & 0x0000FFFFu) | (static_cast<uint32_t>(val & 0x1Fu) << 16);
+          (ch.lc & 0x0000FFFFu) | (static_cast<uint32_t>(val & dma_hi_mask) << 16);
       break;
     case 0x2:
       ch.lc = (ch.lc & 0xFFFF0000u) | (val & 0xFFFEu);
@@ -403,6 +421,10 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
     case 0xA:
       ch.sample_pair = val;
       ch.current_sample = static_cast<int8_t>(val >> 8);
+      if ((dmacon_ & (0x0200u | (1u << ch_idx))) !=
+          (0x0200u | (1u << ch_idx))) {
+        intreq_ |= static_cast<uint16_t>(1u << (7u + ch_idx));
+      }
       break;
     default:
       break;
@@ -416,7 +438,7 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
     auto &sp = sprites_[idx];
     if ((reg & 2u) == 0) {
       sp.pt = (sp.pt & 0x0000FFFFu) |
-              (static_cast<uint32_t>(val & 0x1Fu) << 16);
+              (static_cast<uint32_t>(val & dma_hi_mask) << 16);
     } else {
       sp.pt = (sp.pt & 0xFFFF0000u) | (val & 0xFFFEu);
     }
@@ -450,6 +472,15 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
       sp.attached = (val & 0x80u) != 0;
       sp.armed = true;
       sp.done = (val == 0u || sp.vstart >= PAL_LINES || sp.vstop == sp.vstart);
+    } else if (sub == 0x04u) { // SPRxDATA
+      spr_data_a_[idx] = val;
+      if (copper_writing_ && vpos_ >= VISIBLE_VSTART && vpos_ < PAL_LINES &&
+          midline_sprites_.size() < 256u) {
+        midline_sprites_.push_back({static_cast<uint8_t>(idx), sp.hstart, sp.hfine,
+                                    sp.attached, spr_data_a_[idx], spr_data_b_[idx]});
+      }
+    } else if (sub == 0x06u) { // SPRxDATB
+      spr_data_b_[idx] = val;
     }
     return;
   }
@@ -471,7 +502,7 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
     const unsigned plane = (reg - 0x0E0u) >> 2;
     if ((reg & 2u) == 0) {
       bplpt_[plane] = (bplpt_[plane] & 0x0000FFFFu) |
-                      (static_cast<uint32_t>(val & 0x1Fu) << 16);
+                      (static_cast<uint32_t>(val & dma_hi_mask) << 16);
     } else {
       bplpt_[plane] = (bplpt_[plane] & 0xFFFF0000u) | (val & 0xFFFEu);
     }
@@ -485,7 +516,7 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
   switch (reg) {
   case 0x020:
     dskpt_ =
-        (dskpt_ & 0x0000FFFFu) | (static_cast<uint32_t>(val & 0x1Fu) << 16);
+        (dskpt_ & 0x0000FFFFu) | (static_cast<uint32_t>(val & dma_hi_mask) << 16);
     break;
   case 0x022:
     dskpt_ = (dskpt_ & 0xFFFF0000u) | (val & 0xFFFEu);
@@ -536,6 +567,10 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
     break;
   case 0x034: { // POTGO
     potgo_ = val;
+    if ((val & 0x0001u) != 0u) {
+      pot0dat_ = 0x0000u;
+      pot1dat_ = 0x0000u;
+    }
     const bool p0_shift = ((val & 0x0200u) != 0u) && ((val & 0x0100u) == 0u);
     const bool p1_shift = ((val & 0x2000u) != 0u) && ((val & 0x1000u) == 0u);
     if (p0_shift && !cd32_shift_mode_[0]) cd32_shift_idx_[0] = 0;
@@ -561,28 +596,28 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
     break;
   case 0x048:
     bltcpt_ =
-        (bltcpt_ & 0x0000FFFFu) | (static_cast<uint32_t>(val & 0x1Fu) << 16);
+        (bltcpt_ & 0x0000FFFFu) | (static_cast<uint32_t>(val & dma_hi_mask) << 16);
     break;
   case 0x04A:
     bltcpt_ = (bltcpt_ & 0xFFFF0000u) | (val & 0xFFFEu);
     break;
   case 0x04C:
     bltbpt_ =
-        (bltbpt_ & 0x0000FFFFu) | (static_cast<uint32_t>(val & 0x1Fu) << 16);
+        (bltbpt_ & 0x0000FFFFu) | (static_cast<uint32_t>(val & dma_hi_mask) << 16);
     break;
   case 0x04E:
     bltbpt_ = (bltbpt_ & 0xFFFF0000u) | (val & 0xFFFEu);
     break;
   case 0x050:
     bltapt_ =
-        (bltapt_ & 0x0000FFFFu) | (static_cast<uint32_t>(val & 0x1Fu) << 16);
+        (bltapt_ & 0x0000FFFFu) | (static_cast<uint32_t>(val & dma_hi_mask) << 16);
     break;
   case 0x052:
     bltapt_ = (bltapt_ & 0xFFFF0000u) | (val & 0xFFFEu);
     break;
   case 0x054:
     bltdpt_ =
-        (bltdpt_ & 0x0000FFFFu) | (static_cast<uint32_t>(val & 0x1Fu) << 16);
+        (bltdpt_ & 0x0000FFFFu) | (static_cast<uint32_t>(val & dma_hi_mask) << 16);
     break;
   case 0x056:
     bltdpt_ = (bltdpt_ & 0xFFFF0000u) | (val & 0xFFFEu);
@@ -591,17 +626,22 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
     run_blitter(val);
     break;
   case 0x05A:
-    bltcon0_ = (bltcon0_ & 0xFF00u) | (val & 0x00FFu);
+    if (ecs_enabled_ || aga_enabled_) {
+      bltcon0_ = (bltcon0_ & 0xFF00u) | (val & 0x00FFu);
+    }
     break; // BLTCON0L
   case 0x05C:
-    bltsizv_ = val & 0x7FFFu;
+    if (ecs_enabled_ || aga_enabled_) {
+      bltsizv_ = val & 0x7FFFu;
+    }
     break;
-  case 0x05E: {
-    const uint16_t w = (val & 0x07FFu) ? (val & 0x07FFu) : 2048u;
-    const uint16_t h = (bltsizv_ & 0x7FFFu) ? (bltsizv_ & 0x7FFFu) : 32768u;
-    run_blitter_wh(w, h);
+  case 0x05E:
+    if (ecs_enabled_ || aga_enabled_) {
+      const uint16_t w = (val & 0x07FFu) ? (val & 0x07FFu) : 2048u;
+      const uint16_t h = (bltsizv_ & 0x7FFFu) ? (bltsizv_ & 0x7FFFu) : 32768u;
+      run_blitter_wh(w, h);
+    }
     break;
-  }
   case 0x060:
     bltcmod_ = static_cast<int16_t>(val & 0xFFFEu);
     break;
@@ -628,14 +668,14 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
     break;
   case 0x080:
     cop1lc_ =
-        (cop1lc_ & 0x0000FFFFu) | (static_cast<uint32_t>(val & 0x1Fu) << 16);
+        (cop1lc_ & 0x0000FFFFu) | (static_cast<uint32_t>(val & dma_hi_mask) << 16);
     break;
   case 0x082:
     cop1lc_ = (cop1lc_ & 0xFFFF0000u) | (val & 0xFFFEu);
     break;
   case 0x084:
     cop2lc_ =
-        (cop2lc_ & 0x0000FFFFu) | (static_cast<uint32_t>(val & 0x1Fu) << 16);
+        (cop2lc_ & 0x0000FFFFu) | (static_cast<uint32_t>(val & dma_hi_mask) << 16);
     break;
   case 0x086:
     cop2lc_ = (cop2lc_ & 0xFFFF0000u) | (val & 0xFFFEu);
@@ -684,7 +724,9 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
     adkcon_ = apply_set_clr(adkcon_, val);
     break;
   case 0x10E:
-    clxcon2_ = val;
+    if (ecs_enabled_ || aga_enabled_) {
+      clxcon2_ = val;
+    }
     break;
   case 0x100:
     bplcon0_ = val;
@@ -702,10 +744,20 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
     break;
   }
   case 0x104:
+    if (bplcon2_events_.size() < 1024u) {
+      const int32_t ex =
+          copper_writing_
+              ? copper_write_x_
+              : (static_cast<int32_t>(line_cycle_acc_) -
+                 static_cast<int32_t>(VISIBLE_HSTART)) * 2;
+      bplcon2_events_.push_back({ex, val});
+    }
     bplcon2_ = val;
     break;
   case 0x106:
-    bplcon3_ = val;
+    if (ecs_enabled_ || aga_enabled_) {
+      bplcon3_ = val;
+    }
     break;
   case 0x108:
     bpl1mod_ = static_cast<int16_t>(val & 0xFFFEu);
@@ -714,17 +766,33 @@ void CustomChips::write16(uint16_t reg_offset, uint16_t val) {
     bpl2mod_ = static_cast<int16_t>(val & 0xFFFEu);
     break;
   case 0x10C:
-    bplcon4_ = val;
+    if (aga_enabled_) {
+      if (bplcon4_events_.size() < 1024u) {
+        const int32_t ex =
+            copper_writing_
+                ? copper_write_x_
+                : (static_cast<int32_t>(line_cycle_acc_) -
+                   static_cast<int32_t>(VISIBLE_HSTART)) * 2;
+        bplcon4_events_.push_back({ex, val});
+      }
+      bplcon4_ = val;
+    }
     break;
   case 0x1DC:
-    beamcon0_ = val;
+    if (ecs_enabled_ || aga_enabled_) {
+      beamcon0_ = val;
+    }
     break;
   case 0x1E4:
-    diwhigh_ = val;
-    diwhigh_valid_ = true;
+    if (ecs_enabled_ || aga_enabled_) {
+      diwhigh_ = val;
+      diwhigh_valid_ = true;
+    }
     break;
   case 0x1FC:
-    fmode_ = val;
+    if (aga_enabled_) {
+      fmode_ = val;
+    }
     break;
   default:
     break;
@@ -1084,7 +1152,10 @@ void CustomChips::run_copper_line(uint16_t line) {
 
     if ((ir1 & 1u) == 0) { // MOVE
       const uint16_t reg = ir1 & 0x01FEu;
-      const uint16_t min_reg = (copcon_ & 0x0002u) ? 0x0040u : 0x0080u;
+      const uint16_t min_reg =
+          (copcon_ & 0x0002u)
+              ? ((ecs_enabled_ || aga_enabled_) ? 0x0000u : 0x0040u)
+              : 0x0080u;
       if (reg < min_reg) {
         cop_waiting_ = true;
         cop_wait_v_ = 0xFFFFu;
@@ -1171,6 +1242,24 @@ void CustomChips::render_scanline(uint16_t line) {
   // Copper palette writes made during this line are replayed lazily from the
   // palette as it was at line start, so changes land at the right pixel.
   size_t ev_i = 0;
+  size_t b2_i = 0;
+  size_t b4_i = 0;
+  uint16_t cur_bplcon2 = bplcon2_;
+  uint16_t cur_bplcon4 = bplcon4_;
+  if (!bplcon2_events_.empty()) {
+    std::stable_sort(bplcon2_events_.begin(), bplcon2_events_.end(),
+                     [](const Bplcon1Event &a, const Bplcon1Event &b) {
+                       return a.x < b.x;
+                     });
+    cur_bplcon2 = bplcon2_snap_;
+  }
+  if (!bplcon4_events_.empty()) {
+    std::stable_sort(bplcon4_events_.begin(), bplcon4_events_.end(),
+                     [](const Bplcon1Event &a, const Bplcon1Event &b) {
+                       return a.x < b.x;
+                     });
+    cur_bplcon4 = bplcon4_snap_;
+  }
   if (!color_events_.empty()) {
     if (color_events_overflow_) {
       ev_i = color_events_.size();  // too many writes: keep end-of-line palette
@@ -1185,6 +1274,12 @@ void CustomChips::render_scanline(uint16_t line) {
     while (ev_i < color_events_.size() && color_events_[ev_i].x <= x) {
       const ColorEvent &e = color_events_[ev_i++];
       apply_color_write(e.idx, e.bank, e.loct, e.val);
+    }
+    while (b2_i < bplcon2_events_.size() && bplcon2_events_[b2_i].x <= x) {
+      cur_bplcon2 = bplcon2_events_[b2_i++].val;
+    }
+    while (b4_i < bplcon4_events_.size() && bplcon4_events_[b4_i].x <= x) {
+      cur_bplcon4 = bplcon4_events_[b4_i++].val;
     }
   };
   struct EventFlush {
@@ -1243,6 +1338,23 @@ void CustomChips::render_scanline(uint16_t line) {
 
   if (!bpl_dma || bpu == 0 || bpu > max_bpu || line < v_start ||
       line >= v_stop) {
+    if (dst && brdrblnk && line >= v_start && line < v_stop) {
+      int32_t h_start = static_cast<int32_t>(diwstrt_ & 0x00FFu);
+      int32_t h_stop = static_cast<int32_t>(diwstop_ & 0x00FFu);
+      if ((aga_enabled_ || ecs_enabled_) && diwhigh_valid_) {
+        h_start |= static_cast<int32_t>((diwhigh_ & 0x0020u) << 3);
+        h_stop |= static_cast<int32_t>(((diwhigh_ >> 8) & 0x0020u) << 3);
+      } else {
+        h_stop |= 0x100;
+      }
+      if (h_start >= h_stop) h_start = 0;
+      const int32_t cx0 = std::clamp<int32_t>((h_start - static_cast<int32_t>(VISIBLE_HSTART)) * 2, 0, FB_WIDTH);
+      const int32_t cx1 = std::clamp<int32_t>((h_stop - static_cast<int32_t>(VISIBLE_HSTART)) * 2, 0, FB_WIDTH);
+      if (cx1 > cx0) {
+        const uint32_t bg_px = aga_enabled_ ? colors_aga_[0] : amiga_rgb12_to_bgra32(colors_[0]);
+        std::fill(dst + cx0, dst + cx1, bg_px);
+      }
+    }
     mirror_non_lace();
     return;
   }
@@ -1255,6 +1367,8 @@ void CustomChips::render_scanline(uint16_t line) {
       (ddf_stop >= ddf_start) ? (ddf_stop - ddf_start) : 0u;
   const uint8_t bpl_fmode =
       aga_enabled_ ? static_cast<uint8_t>(fmode_ & 0x03u) : 0u;
+  const uint32_t bpl_align_mask =
+      (bpl_fmode == 3u) ? ~7u : ((bpl_fmode != 0u) ? ~3u : ~1u);
   const uint16_t fetch_words =
       shres
           ? 4u
@@ -1273,10 +1387,12 @@ void CustomChips::render_scanline(uint16_t line) {
 
   const bool bscan2 = aga_enabled_ && ((fmode_ & 0x4000u) != 0u);
   auto line_bpl_mod = [&](uint8_t p) -> int16_t {
-    if (bscan2) {
-      return ((line & 1u) == (v_start & 1u)) ? bpl1mod_ : bpl2mod_;
-    }
-    return ((p & 1u) == 0u) ? bpl1mod_ : bpl2mod_;
+    const int16_t raw_mod =
+        bscan2 ? (((line & 1u) == (v_start & 1u)) ? bpl1mod_ : bpl2mod_)
+               : (((p & 1u) == 0u) ? bpl1mod_ : bpl2mod_);
+    return aga_enabled_
+               ? static_cast<int16_t>(raw_mod & static_cast<int16_t>(bpl_align_mask))
+               : raw_mod;
   };
 
   if (!dst) {
@@ -1352,6 +1468,16 @@ void CustomChips::render_scanline(uint16_t line) {
     }
   };
 
+  const bool ham = (bplcon0_ & 0x0800u) != 0;
+  const bool kill_ehb = (ecs_enabled_ || aga_enabled_) && ((bplcon2_ & 0x0200u) != 0);
+  const bool ehb = (bpu == 6 && (bplcon0_ & 0x0C00u) == 0 && !kill_ehb);
+  const bool dpf = (bplcon0_ & 0x0400u) != 0 && !ham;
+
+  std::array<uint32_t, 8> bpl_row_pt{};
+  for (uint8_t p = 0; p < bpu; ++p) {
+    bpl_row_pt[p] = bplpt_[p] & bpl_align_mask;
+  }
+
   std::array<uint8_t, FB_WIDTH> line_idx{};
   if (shres) {
     std::array<uint8_t, FB_WIDTH * 2> shres_idx{};
@@ -1361,7 +1487,8 @@ void CustomChips::render_scanline(uint16_t line) {
       const int32_t word_base = base_x * 2 + static_cast<int32_t>(w) * 16;
       apply_bplcon1_events(word_base / 2);
       for (uint8_t p = 0; p < bpu; ++p) {
-        const uint16_t word = read_chip16(bplpt_[p]);
+        const uint16_t word = read_chip16(bpl_row_pt[p]);
+        bpl_row_pt[p] += 2u;
         bplpt_[p] += 2u;
         if (word == 0)
           continue;
@@ -1380,33 +1507,89 @@ void CustomChips::render_scanline(uint16_t line) {
         }
       }
     }
-    const uint8_t bplam =
-        aga_enabled_ ? static_cast<uint8_t>((bplcon4_ >> 8) & 0xFFu) : 0u;
+    const uint8_t pf2of_bits = static_cast<uint8_t>((bplcon3_ >> 10) & 0x07u);
+    static constexpr std::array<uint8_t, 8> kPf2OfTable = {0, 2, 4, 8, 16, 32, 64, 128};
+    const uint8_t pf2_offset = kPf2OfTable[pf2of_bits];
     const uint32_t bg_px =
         aga_enabled_ ? colors_aga_[0] : amiga_rgb12_to_bgra32(colors_[0]);
     if (brdrblnk && clip_x1 > clip_x0) {
       std::fill(dst + clip_x0, dst + clip_x1, bg_px);
     }
-    auto shres_color = [&](uint8_t idx) -> uint32_t {
-      if (idx == 0)
-        return bg_px;
-      if (aga_enabled_)
+    uint32_t shres_hold = bg_px;
+    auto shres_pixel = [&](uint8_t idx, uint8_t bplam, bool pf2pri) -> uint32_t {
+      if (aga_enabled_) {
+        if (ham && (bpu == 8 || bpu == 7)) {
+          const uint8_t ctrl = (idx >> 6) & 0x3u;
+          const uint8_t val6 = idx & 0x3Fu;
+          if (ctrl == 0)
+            shres_hold = colors_aga_[static_cast<uint8_t>(val6 ^ bplam)];
+          else if (ctrl == 1)
+            shres_hold = (shres_hold & 0xFFFFFF03u) | (static_cast<uint32_t>(val6) << 2);
+          else if (ctrl == 2)
+            shres_hold = (shres_hold & 0xFF03FFFFu) | (static_cast<uint32_t>(val6) << 18);
+          else
+            shres_hold = (shres_hold & 0xFFFF03FFu) | (static_cast<uint32_t>(val6) << 10);
+          return shres_hold;
+        }
+        if (ham && (bpu == 6 || bpu == 5)) {
+          const uint8_t ctrl = (idx >> 4) & 0x3u;
+          const uint8_t val4 = idx & 0x0Fu;
+          const uint32_t val8 = static_cast<uint32_t>((val4 << 4) | val4);
+          if (ctrl == 0)
+            shres_hold = colors_aga_[val4];
+          else if (ctrl == 1)
+            shres_hold = (shres_hold & 0xFFFFFF00u) | val8;
+          else if (ctrl == 2)
+            shres_hold = (shres_hold & 0xFF00FFFFu) | (val8 << 16);
+          else
+            shres_hold = (shres_hold & 0xFFFF00FFu) | (val8 << 8);
+          return shres_hold;
+        }
+        if (dpf) {
+          const uint8_t pf1 = static_cast<uint8_t>(
+              ((idx >> 0) & 1u) | (((idx >> 2) & 1u) << 1) |
+              (((idx >> 4) & 1u) << 2) | (((idx >> 6) & 1u) << 3));
+          const uint8_t pf2 = static_cast<uint8_t>(
+              ((idx >> 1) & 1u) | (((idx >> 3) & 1u) << 1) |
+              (((idx >> 5) & 1u) << 2) | (((idx >> 7) & 1u) << 3));
+          if (pf1 == 0 && pf2 == 0) return colors_aga_[0];
+          const uint8_t final_idx =
+              (pf2pri && pf2 != 0) || (pf1 == 0)
+                  ? static_cast<uint8_t>((pf2 + pf2_offset) ^ bplam)
+                  : static_cast<uint8_t>(pf1 ^ bplam);
+          return colors_aga_[final_idx];
+        }
+        if (idx == 0) return colors_aga_[0];
         return colors_aga_[static_cast<uint8_t>(idx ^ bplam)];
-      return amiga_rgb12_to_bgra32(colors_[idx & 31u]);
+      }
+      if (dpf) {
+        const uint8_t pf1 = static_cast<uint8_t>((idx & 1u) | ((idx >> 1) & 2u));
+        const uint8_t pf2 = static_cast<uint8_t>(((idx >> 1) & 1u) | ((idx >> 2) & 2u));
+        if (pf1 == 0 && pf2 == 0) return amiga_rgb12_to_bgra32(colors_[0]);
+        const uint8_t c_idx = (pf2pri && pf2 != 0) || (pf1 == 0) ? (pf2 & 3u) : (pf1 & 3u);
+        return amiga_rgb12_to_bgra32(colors_[c_idx]);
+      }
+      if (idx == 0) return bg_px;
+      return amiga_rgb12_to_bgra32(colors_[idx & 3u]);
     };
     for (int32_t x = clip_x0; x < clip_x1; ++x) {
       apply_events(x);
+      const uint8_t bplam =
+          aga_enabled_ ? static_cast<uint8_t>((cur_bplcon4 >> 8) & 0xFFu) : 0u;
+      const bool pf2pri = (cur_bplcon2 & 0x0040u) != 0;
       const uint8_t i0 = shres_idx[static_cast<size_t>(x * 2)];
       const uint8_t i1 = shres_idx[static_cast<size_t>(x * 2 + 1)];
       line_idx[static_cast<size_t>(x)] = static_cast<uint8_t>(i0 | i1);
-      if (i0 == 0 && i1 == 0)
+      if (i0 == 0 && i1 == 0 && !ham)
         continue;
-      const uint32_t c0 = shres_color(i0);
-      if (i0 == i1) {
+      const uint32_t c0 = shres_pixel(i0, bplam, pf2pri);
+      if (i0 == i1 && !ham) {
         dst[x] = c0;
       } else {
-        const uint32_t c1 = shres_color(i1);
-        dst[x] = 0xFF000000u | (((c0 & 0x00FEFEFEu) + (c1 & 0x00FEFEFEu)) >> 1);
+        const uint32_t c1 = shres_pixel(i1, bplam, pf2pri);
+        dst[x] = (c0 == c1)
+                     ? c0
+                     : (0xFF000000u | (((c0 & 0x00FEFEFEu) + (c1 & 0x00FEFEFEu)) >> 1));
       }
     }
   } else if (!bplcon1_events_.empty()) {
@@ -1419,7 +1602,8 @@ void CustomChips::render_scanline(uint16_t line) {
       const int32_t word_base =
           base_x + static_cast<int32_t>(w) * (hires ? 16 : 32);
       for (uint8_t p = 0; p < bpu; ++p) {
-        const uint16_t word = read_chip16(bplpt_[p]);
+        const uint16_t word = read_chip16(bpl_row_pt[p]);
+        bpl_row_pt[p] += 2u;
         bplpt_[p] += 2u;
         if (word == 0)
           continue;
@@ -1459,11 +1643,13 @@ void CustomChips::render_scanline(uint16_t line) {
       line_idx[static_cast<size_t>(x)] = static_cast<uint8_t>(p1 | p2);
     }
   } else {
+    const int32_t idx_x0 = ((bplcon0_ & 0x0800u) != 0) ? 0 : clip_x0;
     for (uint16_t w = 0; w < words_per_line; ++w) {
       const int32_t word_base =
           base_x + static_cast<int32_t>(w) * (hires ? 16 : 32);
       for (uint8_t p = 0; p < bpu; ++p) {
-        const uint16_t word = read_chip16(bplpt_[p]);
+        const uint16_t word = read_chip16(bpl_row_pt[p]);
+        bpl_row_pt[p] += 2u;
         bplpt_[p] += 2u;
         if (word == 0)
           continue;
@@ -1474,7 +1660,7 @@ void CustomChips::render_scanline(uint16_t line) {
           for (int bit = 15; bit >= 0; --bit) {
             if ((word & (1u << bit)) != 0) {
               const int32_t x = px_start + (15 - bit);
-              if (x >= clip_x0 && x < clip_x1) {
+              if (x >= idx_x0 && x < clip_x1) {
                 line_idx[static_cast<size_t>(x)] |= bit_mask;
               }
             }
@@ -1483,10 +1669,10 @@ void CustomChips::render_scanline(uint16_t line) {
           for (int bit = 15; bit >= 0; --bit) {
             if ((word & (1u << bit)) != 0) {
               const int32_t x = px_start + (15 - bit) * 2;
-              if (x >= clip_x0 && x < clip_x1) {
+              if (x >= idx_x0 && x < clip_x1) {
                 line_idx[static_cast<size_t>(x)] |= bit_mask;
               }
-              if (x + 1 >= clip_x0 && x + 1 < clip_x1) {
+              if (x + 1 >= idx_x0 && x + 1 < clip_x1) {
                 line_idx[static_cast<size_t>(x + 1)] |= bit_mask;
               }
             }
@@ -1496,19 +1682,13 @@ void CustomChips::render_scanline(uint16_t line) {
     }
   }
 
-  const bool ham = (bplcon0_ & 0x0800u) != 0;
-  const bool ehb = (bpu == 6 && (bplcon0_ & 0x0C00u) == 0);
-  const bool dpf = (bplcon0_ & 0x0400u) != 0 && !ham;
   if (shres) {
     // Already rendered with 2x horizontal supersampling above.
   } else if (aga_enabled_) {
-    const uint8_t bplam = static_cast<uint8_t>((bplcon4_ >> 8) & 0xFFu);
-    const bool pf2pri = (bplcon2_ & 0x0040u) != 0;
     const uint8_t pf2of_bits = static_cast<uint8_t>((bplcon3_ >> 10) & 0x07u);
     static constexpr std::array<uint8_t, 8> kPf2OfTable = {0,  2,  4,  8,
                                                            16, 32, 64, 128};
-    const uint8_t pf2_offset =
-        (pf2of_bits != 0) ? kPf2OfTable[pf2of_bits] : ((bpu > 6) ? 16u : 8u);
+    const uint8_t pf2_offset = kPf2OfTable[pf2of_bits];
     const uint32_t hold_init = aga_enabled_ ? colors_aga_[0] : 0u;
     if (brdrblnk && clip_x1 > clip_x0) {
       std::fill(dst + clip_x0, dst + clip_x1, hold_init);
@@ -1516,19 +1696,20 @@ void CustomChips::render_scanline(uint16_t line) {
     uint32_t hold = hold_init;
     for (int32_t x = clip_x0; x < clip_x1; ++x) {
       apply_events(x);
+      const bool pf2pri = (cur_bplcon2 & 0x0040u) != 0;
+      const uint8_t bplam = static_cast<uint8_t>((cur_bplcon4 >> 8) & 0xFFu);
       const uint8_t color_idx = line_idx[static_cast<size_t>(x)];
-      if (ham && bpu == 8) {
+      if (ham && (bpu == 8 || bpu == 7)) {
         const uint8_t ctrl = (color_idx >> 6) & 0x3u;
         const uint8_t val6 = color_idx & 0x3Fu;
-        const uint32_t val8 = static_cast<uint32_t>((val6 << 2) | (val6 >> 4));
         if (ctrl == 0)
-          hold = colors_aga_[val6];
+          hold = colors_aga_[static_cast<uint8_t>(val6 ^ bplam)];
         else if (ctrl == 1)
-          hold = (hold & 0xFFFFFF00u) | val8;
+          hold = (hold & 0xFFFFFF03u) | (static_cast<uint32_t>(val6) << 2);
         else if (ctrl == 2)
-          hold = (hold & 0xFF00FFFFu) | (val8 << 16);
+          hold = (hold & 0xFF03FFFFu) | (static_cast<uint32_t>(val6) << 18);
         else
-          hold = (hold & 0xFFFF00FFu) | (val8 << 8);
+          hold = (hold & 0xFFFF03FFu) | (static_cast<uint32_t>(val6) << 10);
         dst[x] = hold;
       } else if (ham && (bpu == 6 || bpu == 5)) {
         const uint8_t ctrl = (color_idx >> 4) & 0x3u;
@@ -1569,10 +1750,29 @@ void CustomChips::render_scanline(uint16_t line) {
       }
     }
   } else {
-    const bool pf2pri = (bplcon2_ & 0x0040u) != 0;
+    if (brdrblnk && clip_x1 > clip_x0) {
+      std::fill(dst + clip_x0, dst + clip_x1, amiga_rgb12_to_bgra32(colors_[0]));
+    }
     uint16_t hold12 = colors_[0] & 0x0FFFu;
+    if (ham && (bpu == 6 || bpu == 5) && clip_x0 > 0) {
+      for (int32_t x = 0; x < clip_x0; ++x) {
+        apply_events(x);
+        const uint8_t color_idx = line_idx[static_cast<size_t>(x)];
+        const uint8_t ctrl = (color_idx >> 4) & 0x3u;
+        const uint16_t val4 = static_cast<uint16_t>(color_idx & 0x0Fu);
+        if (ctrl == 0)
+          hold12 = colors_[val4] & 0x0FFFu;
+        else if (ctrl == 1)
+          hold12 = static_cast<uint16_t>((hold12 & 0x0FF0u) | val4);
+        else if (ctrl == 2)
+          hold12 = static_cast<uint16_t>((hold12 & 0x00FFu) | (val4 << 8));
+        else
+          hold12 = static_cast<uint16_t>((hold12 & 0x0F0Fu) | (val4 << 4));
+      }
+    }
     for (int32_t x = clip_x0; x < clip_x1; ++x) {
       apply_events(x);
+      const bool pf2pri = (cur_bplcon2 & 0x0040u) != 0;
       const uint8_t color_idx = line_idx[static_cast<size_t>(x)];
       if (ham && (bpu == 6 || bpu == 5)) {
         const uint8_t ctrl = (color_idx >> 4) & 0x3u;
@@ -1619,9 +1819,11 @@ void CustomChips::render_scanline(uint16_t line) {
   // Hardware Sprites DMA (SPR0..SPR7, including 16-color attached, vertical
   // multiplexing, and AGA 32/64-bit)
   const bool spr_dma = (dmacon_ & 0x0220u) == 0x0220u; // DMAEN + SPREN
-  if (spr_dma && line >= 20) {
+  if ((spr_dma || !midline_sprites_.empty()) && line >= 20) {
     const uint8_t spr_fmode =
         aga_enabled_ ? static_cast<uint8_t>((fmode_ >> 2) & 0x03u) : 0u;
+    const uint32_t spr_align_mask =
+        (spr_fmode == 3u) ? ~7u : ((spr_fmode != 0u) ? ~3u : ~1u);
     const int spr_width =
         (spr_fmode == 3u) ? 64 : ((spr_fmode != 0u) ? 32 : 16);
     const uint32_t spr_stride = static_cast<uint32_t>(spr_width / 8) *
@@ -1657,8 +1859,9 @@ void CustomChips::render_scanline(uint16_t line) {
     };
 
     auto fetch_ctrl = [&](SpriteState &sp) {
-      const uint16_t pos = read_chip16(sp.pt);
-      const uint16_t ctl = read_chip16(sp.pt + (spr_stride / 2u));
+      const uint32_t aligned_pt = sp.pt & spr_align_mask;
+      const uint16_t pos = read_chip16(aligned_pt);
+      const uint16_t ctl = read_chip16(aligned_pt + (spr_stride / 2u));
       sp.pt += spr_stride;
       if (pos == 0 && ctl == 0) {
         sp.done = true;
@@ -1683,39 +1886,59 @@ void CustomChips::render_scanline(uint16_t line) {
       }
     };
 
-    for (unsigned s = 0; s < 8; ++s) {
-      auto &sp = sprites_[s];
-      if (sp.pt == 0)
-        continue;
-      if (!sp.armed) {
-        fetch_ctrl(sp);
-      }
-      int guard = 0;
-      while (!sp.done && line >= eff_vstop(sp) && guard++ < 32) {
-        fetch_ctrl(sp);
-      }
-      if (!sp.done && line >= sp.vstart && line < eff_vstop(sp)) {
-        spr_a[s] = read_spr_chan(sp.pt);
-        spr_b[s] = read_spr_chan(sp.pt + (spr_stride / 2u));
-        if (!sscan2 || ((line & 1u) != (sp.vstart & 1u))) {
-          sp.pt += spr_stride;
+    if (spr_dma) {
+      const bool bpl_active_line =
+          bpl_dma && bpu > 0 && bpu <= max_bpu && line >= v_start && line < v_stop;
+      const uint16_t eff_ddfstrt = std::max<uint16_t>(ddfstrt_ & 0x00FCu, 0x18u);
+      for (unsigned s = 0; s < 8; ++s) {
+        if (bpl_active_line && (0x14u + s * 4u) >= eff_ddfstrt) {
+          // Early DDFSTRT (wide overscan) steals Sprite s's DMA slots ($14 + s*4)
+          continue;
         }
-        spr_vis[s] = true;
+        auto &sp = sprites_[s];
+        if (sp.pt == 0)
+          continue;
+        if (!sp.armed) {
+          fetch_ctrl(sp);
+        }
+        int guard = 0;
+        while (!sp.done && line >= eff_vstop(sp) && guard++ < 32) {
+          fetch_ctrl(sp);
+        }
+        if (!sp.done && line >= sp.vstart && line < eff_vstop(sp)) {
+          const uint32_t aligned_pt = sp.pt & spr_align_mask;
+          spr_a[s] = read_spr_chan(aligned_pt);
+          spr_b[s] = read_spr_chan(aligned_pt + (spr_stride / 2u));
+          if (!sscan2 || ((line & 1u) != (sp.vstart & 1u))) {
+            sp.pt += spr_stride;
+          }
+          spr_vis[s] = true;
+        }
       }
     }
 
-    auto spr_color_px = [&](unsigned s, uint8_t c,
-                            bool is_attached) -> uint32_t {
+    auto bplcon4_at = [&](int32_t x) -> uint16_t {
+      if (bplcon4_events_.empty()) return bplcon4_;
+      uint16_t v = bplcon4_snap_;
+      for (const auto &ev : bplcon4_events_) {
+        if (ev.x > x) break;
+        v = ev.val;
+      }
+      return v;
+    };
+
+    auto spr_color_px = [&](unsigned s, uint8_t c, bool is_attached,
+                            int32_t x) -> uint32_t {
       if (!aga_enabled_) {
         const unsigned idx =
             is_attached ? (16u + c) : (16u + (s / 2u) * 4u + c);
         return amiga_rgb12_to_bgra32(colors_[idx]);
       }
+      const uint16_t b4 = bplcon4_at(x);
       const unsigned bank_nibble = (is_attached || (s & 1u))
-                                       ? (bplcon4_ & 0x0Fu)
-                                       : ((bplcon4_ >> 4) & 0x0Fu);
-      const unsigned base = is_attached ? (bank_nibble * 16u)
-                                        : (bank_nibble * 16u + (s / 2u) * 4u);
+                                       ? (b4 & 0x0Fu)
+                                       : ((b4 >> 4) & 0x0Fu);
+      const unsigned base = bank_nibble * 16u;
       return colors_aga_[(base + c) & 0xFFu];
     };
 
@@ -1734,24 +1957,31 @@ void CustomChips::render_scanline(uint16_t line) {
       return pf2p <= p;
     };
 
+    const bool brdsprt =
+        (ecs_enabled_ || aga_enabled_) && ((bplcon3_ & 0x0002u) != 0u) && !brdrblnk;
+    const int32_t spr_x0 = brdsprt ? 0 : clip_x0;
+    const int32_t spr_x1 = brdsprt ? static_cast<int32_t>(FB_WIDTH) : clip_x1;
+
     std::array<uint8_t, FB_WIDTH> spr_pair_mask{};
-    auto draw_spr_px = [&](int32_t p35, uint32_t px, int pair, bool col_en) {
+    auto draw_spr_px = [&](int32_t p35, unsigned s, uint8_t c, bool is_attached,
+                           int pair, bool col_en) {
       if (!dst)
         return;
       for (int32_t s35 = p35; s35 < p35 + spr_unit35; ++s35) {
         const int32_t px_x = s35 >> 1;
-        if (col_en && px_x >= clip_x0 && px_x < clip_x1) {
+        if (col_en && px_x >= spr_x0 && px_x < spr_x1) {
           spr_pair_mask[static_cast<size_t>(px_x)] |= static_cast<uint8_t>(1u << pair);
         }
         if ((s35 & 1) == 0 && (s35 + 1) < (p35 + spr_unit35)) {
-          if (px_x >= clip_x0 && px_x < clip_x1 &&
+          if (px_x >= spr_x0 && px_x < spr_x1 &&
               !pf_covers_sprite(px_x, pair)) {
-            dst[px_x] = px;
+            dst[px_x] = spr_color_px(s, c, is_attached, px_x);
           }
           ++s35;
         } else {
-          if (px_x >= clip_x0 && px_x < clip_x1 &&
+          if (px_x >= spr_x0 && px_x < spr_x1 &&
               !pf_covers_sprite(px_x, pair)) {
+            const uint32_t px = spr_color_px(s, c, is_attached, px_x);
             dst[px_x] = 0xFF000000u |
                         (((dst[px_x] & 0x00FEFEFEu) + (px & 0x00FEFEFEu)) >> 1);
           }
@@ -1778,9 +2008,8 @@ void CustomChips::render_scanline(uint16_t line) {
               (((a1 >> bit) & 1ull) << 2) | (((b1 >> bit) & 1ull) << 3));
           if (c == 0)
             continue;
-          const uint32_t px = spr_color_px(s0, c, true);
           const int32_t p35 = base35 + (spr_width - 1 - bit) * spr_unit35;
-          draw_spr_px(p35, px, pair, true);
+          draw_spr_px(p35, s0, c, true, pair, true);
         }
       } else {
         for (int k = 1; k >= 0; --k) {
@@ -1799,11 +2028,27 @@ void CustomChips::render_scanline(uint16_t line) {
                                                    (((b >> bit) & 1ull) << 1));
             if (c == 0)
               continue;
-            const uint32_t px = spr_color_px(s, c, false);
             const int32_t p35 = base35 + (spr_width - 1 - bit) * spr_unit35;
-            draw_spr_px(p35, px, pair, col_en);
+            draw_spr_px(p35, s, c, false, pair, col_en);
           }
         }
+      }
+    }
+
+    // Draw Copper mid-line multiplexed sprites (SPRxPOS / SPRxDATA writes)
+    for (const auto &ms : midline_sprites_) {
+      const unsigned s = ms.idx;
+      const int pair = static_cast<int>(s >> 1);
+      const bool col_en = ((s & 1u) == 0u) || ((clxcon_ & (1u << (12u + pair))) != 0u);
+      const int32_t base35 = (static_cast<int32_t>(ms.hstart) -
+                              static_cast<int32_t>(VISIBLE_HSTART)) * 4 +
+                             static_cast<int32_t>(ms.hfine);
+      for (int bit = 15; bit >= 0; --bit) {
+        const uint8_t c = static_cast<uint8_t>(((ms.data_a >> bit) & 1u) |
+                                               (((ms.data_b >> bit) & 1u) << 1));
+        if (c == 0) continue;
+        const int32_t p35 = base35 + (15 - bit) * spr_unit35;
+        draw_spr_px(p35, s, c, false, pair, col_en);
       }
     }
 
@@ -1814,7 +2059,7 @@ void CustomChips::render_scanline(uint16_t line) {
     const uint8_t en_pf2 = static_cast<uint8_t>(en_bp & 0xAAu);
     if (en_bp != 0u || spr_vis[0] || spr_vis[1] || spr_vis[2] || spr_vis[3] ||
         spr_vis[4] || spr_vis[5] || spr_vis[6] || spr_vis[7]) {
-      for (int32_t x = clip_x0; x < clip_x1; ++x) {
+      for (int32_t x = spr_x0; x < spr_x1; ++x) {
         const uint8_t raw = line_idx[static_cast<size_t>(x)];
         const bool pf1_hit = (en_pf1 != 0u) && ((raw & en_pf1) == (mv_bp & en_pf1));
         const bool pf2_hit = (en_pf2 != 0u) && ((raw & en_pf2) == (mv_bp & en_pf2));
@@ -1934,7 +2179,8 @@ void CustomChips::tick_audio(uint32_t cpu_cycles) {
         ch.per_counter -= static_cast<int32_t>(cck);
       }
 
-      const int32_t period = std::max<int32_t>(ch.per ? static_cast<int32_t>(ch.per) : 65536, 60);
+      const int32_t min_per = (!ecs_enabled_ && !aga_enabled_) ? 124 : 60;
+      const int32_t period = std::max<int32_t>(ch.per ? static_cast<int32_t>(ch.per) : 65536, min_per);
       while (ch.per_counter <= 0) {
         ch.per_counter += period;
         ch.byte_idx ^= 1u;
@@ -1987,9 +2233,9 @@ void CustomChips::tick_audio(uint32_t cpu_cycles) {
     float mix_l = 0.0f;
     float mix_r = 0.0f;
     if (!smart_stereo_enabled_) {
-      // Slight stereo crossfeed so headphones sound natural
-      mix_l = raw_l * 0.85f + raw_r * 0.15f;
-      mix_r = raw_r * 0.85f + raw_l * 0.15f;
+      // Authentic hard-panned Paula stereo (channels 0+3 left, 1+2 right)
+      mix_l = raw_l;
+      mix_r = raw_r;
     } else if (la_count_ < kLookaheadSize) {
       const float ch_vals[4] = {c0, c1, c2, c3};
       for (size_t ch = 0; ch < 4u; ++ch) {
@@ -2264,7 +2510,8 @@ bool CustomChips::tick_cpu_cycles(uint32_t cycles, bool cia_a_irq,
   tick_blitter(cycles);
   tick_audio(cycles);
 
-  if (FloppyDrive *floppy = active_floppy(); floppy && floppy->motor_on()) {
+  FloppyDrive *active = active_floppy();
+  if (FloppyDrive *floppy = active; floppy && floppy->motor_on()) {
     // 1 MFM disk byte arrives every ~16 us (~113.5 CPU cycles nominal, or exact SCP flux cell rate)
     dsk_byte_cycle_acc_ += cycles;
     uint32_t byte_period = std::max<uint32_t>(80u, floppy->current_byte_cpu_cycles());
@@ -2346,6 +2593,11 @@ bool CustomChips::tick_cpu_cycles(uint32_t cycles, bool cia_a_irq,
       dskbytr_ = static_cast<uint16_t>(flags | b);
     }
   }
+  for (FloppyDrive *f : floppies_) {
+    if (f && f != active && f->enabled() && f->motor_on()) {
+      f->advance_background_rotation(cycles);
+    }
+  }
 
   bool frame_done = false;
   line_cycle_acc_ += cycles;
@@ -2363,7 +2615,26 @@ bool CustomChips::tick_cpu_cycles(uint32_t cycles, bool cia_a_irq,
     sync_palette_snapshot();
 
     ++vpos_;
-    if (vpos_ >= PAL_LINES) {
+    auto step_pot = [](uint16_t &pot, bool pull_y_low) {
+      uint8_t x = static_cast<uint8_t>(pot >> 8);
+      uint8_t y = static_cast<uint8_t>(pot & 0xFFu);
+      if (x < 0xFFu) ++x;
+      if (!pull_y_low && y < 0xFFu) ++y;
+      pot = static_cast<uint16_t>((static_cast<uint16_t>(x) << 8) | y);
+    };
+    step_pot(pot0dat_, mouse_right_ || joy0_fire2_);
+    step_pot(pot1dat_, joy1_fire2_);
+    const bool ntsc = (ecs_enabled_ || aga_enabled_) && ((beamcon0_ & 0x0020u) == 0u);
+    const uint16_t base_lines = ntsc ? NTSC_LINES : PAL_LINES;
+    const uint16_t frame_lines =
+        ((bplcon0_ & 0x0004u) != 0 && lof_) ? (base_lines + 1u) : base_lines;
+    if (vpos_ >= frame_lines) {
+      if (ntsc) {
+        const size_t ntsc_rows = static_cast<size_t>(NTSC_LINES - VISIBLE_VSTART) * 2u;
+        if (ntsc_rows < FB_HEIGHT) {
+          std::fill(framebuffer_.begin() + ntsc_rows * FB_WIDTH, framebuffer_.end(), 0xFF000000u);
+        }
+      }
       vpos_ = 0;
       if ((bplcon0_ & 0x0004u) != 0) {
         lof_ = !lof_;
@@ -2453,7 +2724,7 @@ uint32_t CustomChips::cpu_chip_wait_cycles(bool is_32bit_access) const {
                 const uint32_t ddf_s = std::max<uint32_t>(ddfstrt_ & 0xFEu, 0x18u);
                 const uint32_t ddf_e = std::min<uint32_t>(ddfstop_ & 0xFEu, 0xE0u);
                 if (cck >= ddf_s && cck <= ddf_e) {
-                    const bool shres = aga_enabled_ && ((bplcon0_ & 0x0040u) != 0u);
+                    const bool shres = (aga_enabled_ || ecs_enabled_) && ((bplcon0_ & 0x0040u) != 0u);
                     const bool hires = !shres && ((bplcon0_ & 0x8000u) != 0u);
                     const uint32_t res_mult = shres ? 4u : (hires ? 2u : 1u);
                     uint32_t fmode_div = 1u;

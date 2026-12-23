@@ -17,6 +17,7 @@ void FloppyDrive::reset() {
     motor_ready_ = false;
     motor_spinup_cycles_ = 0;
     step_settle_cycles_ = 0;
+    bg_cycle_acc_ = 0;
     id_mode_ = false;
     cylinder_ = 0;
     side_ = 0;
@@ -578,7 +579,7 @@ uint16_t FloppyDrive::read_mfm_word(bool& out_index) {
             }
         }
         last_read_word_ = w;
-        return w;
+        return is_step_settling() ? static_cast<uint16_t>(w ^ 0x55AAu) : w;
     }
     if (track_mfm_.empty()) {
         out_index = true;
@@ -599,7 +600,18 @@ uint16_t FloppyDrive::read_mfm_word(bool& out_index) {
         track_pos_ = 0;
         out_index = true;
     }
-    return w;
+    return is_step_settling() ? static_cast<uint16_t>(w ^ 0x55AAu) : w;
+}
+
+void FloppyDrive::advance_background_rotation(uint32_t cpu_cycles) {
+    if (!enabled_ || !motor_on_ || !has_disk_) return;
+    bg_cycle_acc_ += cpu_cycles;
+    const uint32_t word_period = std::max<uint32_t>(80u, current_byte_cpu_cycles()) * 2u;
+    while (bg_cycle_acc_ >= word_period) {
+        bg_cycle_acc_ -= word_period;
+        bool idx = false;
+        (void)read_mfm_word(idx);
+    }
 }
 
 bool FloppyDrive::sync_to_word(uint16_t sync_word, size_t max_words, bool& out_index) {
@@ -717,6 +729,17 @@ void FloppyDrive::finish_write_track() {
             dst[i] = static_cast<uint8_t>(((mfm[i] & 0x55u) << 1) | (mfm[len + i] & 0x55u));
         }
     };
+    auto mfm_checksum = [](const uint8_t* mfm, size_t total_bytes) -> uint32_t {
+        uint32_t csum = 0;
+        for (size_t k = 0; k + 3u < total_bytes; k += 4u) {
+            const uint32_t lw = (static_cast<uint32_t>(mfm[k]) << 24) |
+                                (static_cast<uint32_t>(mfm[k + 1u]) << 16) |
+                                (static_cast<uint32_t>(mfm[k + 2u]) << 8) |
+                                static_cast<uint32_t>(mfm[k + 3u]);
+            csum ^= lw;
+        }
+        return csum & 0x55555555u;
+    };
 
     const uint8_t expected_track = static_cast<uint8_t>(cylinder_ * 2u + side_);
     bool any_written = false;
@@ -729,8 +752,22 @@ void FloppyDrive::finish_write_track() {
             }
             if (i + 1080u <= bytes.size()) {
                 uint8_t info[4]{};
+                uint8_t hdr_csum_bytes[4]{};
+                uint8_t dat_csum_bytes[4]{};
                 decode_mfm(&bytes[i], info, 4);
-                if (info[0] == 0xFFu && info[1] == expected_track && info[2] < 11u) {
+                decode_mfm(&bytes[i + 40u], hdr_csum_bytes, 4);
+                decode_mfm(&bytes[i + 48u], dat_csum_bytes, 4);
+                const uint32_t hdr_csum = ((static_cast<uint32_t>(hdr_csum_bytes[0]) << 24) |
+                                           (static_cast<uint32_t>(hdr_csum_bytes[1]) << 16) |
+                                           (static_cast<uint32_t>(hdr_csum_bytes[2]) << 8) |
+                                           static_cast<uint32_t>(hdr_csum_bytes[3])) & 0x55555555u;
+                const uint32_t dat_csum = ((static_cast<uint32_t>(dat_csum_bytes[0]) << 24) |
+                                           (static_cast<uint32_t>(dat_csum_bytes[1]) << 16) |
+                                           (static_cast<uint32_t>(dat_csum_bytes[2]) << 8) |
+                                           static_cast<uint32_t>(dat_csum_bytes[3])) & 0x55555555u;
+                const bool hdr_ok = (hdr_csum == mfm_checksum(&bytes[i], 40u));
+                const bool dat_ok = (dat_csum == mfm_checksum(&bytes[i + 56u], 1024u));
+                if (hdr_ok && dat_ok && info[0] == 0xFFu && info[1] == expected_track && info[2] < 11u) {
                     const size_t adf_off = (static_cast<size_t>(expected_track) * 11u + info[2]) * 512u;
                     if (adf_off + 512u <= adf_data_.size()) {
                         decode_mfm(&bytes[i + 56u], &adf_data_[adf_off], 512u);
