@@ -357,13 +357,16 @@ enum AmigaPaths {
                 try? fm.createDirectory(at: url, withIntermediateDirectories: true)
             }
         }
-        if let bundledAdfDir = Bundle.main.resourceURL?.appendingPathComponent("adf/System", isDirectory: true),
-           let items = try? fm.contentsOfDirectory(at: bundledAdfDir, includingPropertiesForKeys: nil) {
-            let destDir = URL(fileURLWithPath: appRoot).appendingPathComponent("Floppies/System", isDirectory: true)
-            for src in items where src.pathExtension.lowercased() == "adf" {
-                let dst = destDir.appendingPathComponent(src.lastPathComponent)
-                if !fm.fileExists(atPath: dst.path) {
-                    try? fm.copyItem(at: src, to: dst)
+        if let bundledAdfRoot = Bundle.main.resourceURL?.appendingPathComponent("adf", isDirectory: true) {
+            for folder in ["System", "Tools"] {
+                let srcDir = bundledAdfRoot.appendingPathComponent(folder, isDirectory: true)
+                guard let items = try? fm.contentsOfDirectory(at: srcDir, includingPropertiesForKeys: nil) else { continue }
+                let destDir = URL(fileURLWithPath: appRoot).appendingPathComponent("Floppies/\(folder)", isDirectory: true)
+                for src in items where src.pathExtension.lowercased() == "adf" {
+                    let dst = destDir.appendingPathComponent(src.lastPathComponent)
+                    if !fm.fileExists(atPath: dst.path) {
+                        try? fm.copyItem(at: src, to: dst)
+                    }
                 }
             }
         }

@@ -100,6 +100,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <array>
         <string>pl</string>
         <string>en</string>
+        <string>de</string>
     </array>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>

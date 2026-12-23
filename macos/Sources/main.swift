@@ -706,9 +706,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let enItem = NSMenuItem(title: "English", action: #selector(selectLanguage(_:)), keyEquivalent: "")
         enItem.tag = 2
         enItem.state = (L10n.setting == .en) ? .on : .off
+        let deItem = NSMenuItem(title: "Deutsch", action: #selector(selectLanguage(_:)), keyEquivalent: "")
+        deItem.tag = 3
+        deItem.state = (L10n.setting == .de) ? .on : .off
         langMenu.addItem(autoItem)
         langMenu.addItem(plItem)
         langMenu.addItem(enItem)
+        langMenu.addItem(deItem)
         langRoot.submenu = langMenu
         appMenu.addItem(langRoot)
         appMenu.addItem(NSMenuItem.separator())
@@ -721,6 +725,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         switch sender.tag {
         case 1: L10n.setting = .pl
         case 2: L10n.setting = .en
+        case 3: L10n.setting = .de
         default: L10n.setting = .auto
         }
         setupMenu()
