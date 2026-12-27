@@ -11,11 +11,34 @@
 #include "amiga/bus.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace amiga {
 
 namespace {
+
+bool p4_trace_enabled() {
+    static const bool enabled = std::getenv("AMI_PICASSO_IV_TRACE") != nullptr;
+    return enabled;
+}
+
+void trace_p4_vram_write(uint32_t off, unsigned size, uint32_t value) {
+    if (!p4_trace_enabled() || off < 0x00800000u || off >= 0x01800000u) return;
+    const uint32_t vram_off = off & 0x003FFFFFu;
+    if (vram_off >= 0x003F8000u && vram_off < 0x003F8400u) {
+        static unsigned glyph_writes = 0;
+        if (glyph_writes++ < 800u)
+            std::fprintf(stderr, "[PIV] glyph-write off=%08x size=%u value=%08x\n", off, size, value);
+    }
+    static unsigned counts[4][3]{};
+    const unsigned bank = (off - 0x00800000u) / 0x00400000u;
+    const unsigned width = size == 1u ? 0u : (size == 2u ? 1u : 2u);
+    if (counts[bank][width]++ < 4u) {
+        std::fprintf(stderr, "[PIV] vram-write off=%08x size=%u value=%08x\n", off, size, value);
+    }
+}
 
 inline uint32_t pack_host_bgra(uint8_t r, uint8_t g, uint8_t b) {
     return 0xFF000000u | (static_cast<uint32_t>(r) << 16) |
@@ -24,13 +47,6 @@ inline uint32_t pack_host_bgra(uint8_t r, uint8_t g, uint8_t b) {
 
 inline uint16_t bswap16(uint16_t v) {
     return static_cast<uint16_t>((v >> 8) | (v << 8));
-}
-
-inline uint32_t bswap32(uint32_t v) {
-    return ((v & 0x000000FFu) << 24) |
-           ((v & 0x0000FF00u) << 8) |
-           ((v & 0x00FF0000u) >> 8) |
-           ((v & 0xFF000000u) >> 24);
 }
 
 }  // namespace
@@ -68,8 +84,8 @@ bool PicassoDevice::load_p4_rom(const uint8_t* data, size_t size) {
     for (uint32_t i = 0; i < 32u && (192u + i) < size; ++i) {
         p4_automem_[i * 2u] = p4_rom_[192u + i];
     }
-    // DiagArea ROM loader from offset 256..4095 mapped to even bytes starting at 0x0200
-    for (uint32_t i = 0; i < (4096u - 256u) && (256u + i) < size; ++i) {
+    // DiagArea ROM loader from offset 256..8191 mapped to even bytes starting at 0x0200
+    for (uint32_t i = 0; i < (8192u - 256u) && (256u + i) < size; ++i) {
         p4_automem_[0x0200u + i * 2u] = p4_rom_[256u + i];
     }
     return true;
@@ -86,6 +102,7 @@ void PicassoDevice::reset() {
     monswitch_ = false;
     monswitch_reset_ = true;
     display_enable_ = false;
+    screen_off_ = false;
     width_ = 0;
     height_ = 0;
     pitch_ = 0;
@@ -118,7 +135,12 @@ void PicassoDevice::reset() {
     // Cirrus power-on defaults (GD5428 for Picasso II, GD5446 for Picasso IV)
     sr_[0x0Au] = 0x18u;
     sr_[0x0Fu] = (model_ == Model::PicassoIV) ? 0x98u : 0x18u;
+    cr_[0x11u] = 0x20u;  // Vertical interrupt disabled at reset (bit 5 = 1)
     cr_[0x27u] = chip_id();
+    if (model_ == Model::PicassoIV) {
+        // Default CR51 bit 3 = 1 (PAL bypass at reset) so monswitch_ doesn't deadlock on first RTG switch.
+        cr_[0x51u] = 0x08u;
+    }
 
     // Picasso IV Zorro III PCI bridge defaults (from WinUAE gfxboard.cpp)
     p4_bank_ = 0;
@@ -137,8 +159,9 @@ void PicassoDevice::reset() {
     cirrus_pci_[0x04u] = 0x02u;
     cirrus_pci_[0x08u] = 0x03u;
     cirrus_pci_[0x0Bu] = 68u;    // class/rev
-    // BAR0 (VRAM) & BAR1 (MMIO)
+    // BAR0 (VRAM) & BAR1 (MMIO = 0x00200000)
     cirrus_pci_[0x10u] = 0x00u; cirrus_pci_[0x13u] = 0x00u;
+    cirrus_pci_[0x15u] = 0x20u;
 
     cursor_enable_ = false;
     cursor_x_ = 0;
@@ -252,7 +275,8 @@ void PicassoDevice::write_autoconfig8(uint32_t offset, uint8_t val, bool is_z3) 
         if (offset == 0x44u) {
             base_addr_ = (base_addr_ & 0x00FF0000u) | (static_cast<uint32_t>(val) << 24);
             configured_ = true;
-        } else if (offset == 0x45u) {
+            if (p4_trace_enabled()) std::fprintf(stderr, "[PIV] autoconfig base=%08x\n", base_addr_);
+        } else if (offset == 0x45u || offset == 0x48u) {
             base_addr_ = (base_addr_ & 0xFF000000u) | (static_cast<uint32_t>(val) << 16);
         } else if (offset == 0x4Cu) {
             shut_up_ = true;
@@ -302,9 +326,9 @@ uint8_t PicassoDevice::read8(uint32_t addr) const {
     // Picasso IV Z3 32 MB map (WinUAE gfxboard.cpp):
     // +$00000000..+$005FFFFF: Special (PCI bridge / FlickerFixer / MMIO)
     // +$00600000..+$007FFFFF: PICASSOIV_REG (VGA I/O)
-    // +$00800000..+$00BFFFFF: PICASSOIV_VRAM2 (4 MB, long-swapped / native BE)
+    // +$00800000..+$00BFFFFF: PICASSOIV_VRAM2 (4 MB, direct BE / 8-bit unswapped)
     // +$00C00000..+$00FFFFFF: PICASSOIV_VRAM2 + 0x400000 (4 MB, word-swapped)
-    // +$01000000..+$013FFFFF: PICASSOIV_VRAM1 (4 MB, long-swapped / native BE)
+    // +$01000000..+$013FFFFF: PICASSOIV_VRAM1 (4 MB, direct)
     // +$01400000..+$017FFFFF: PICASSOIV_VRAM1 + 0x400000 (4 MB, word-swapped)
     const uint32_t off = addr - base_addr_;
     if (off < 0x00600000u) {
@@ -314,8 +338,9 @@ uint8_t PicassoDevice::read8(uint32_t addr) const {
         const uint16_t port = static_cast<uint16_t>(off & 0x0FFFu);
         return (port >= 0x03B0u && port <= 0x03DFu) ? vga_read8(port) : 0xFFu;
     }
-    const uint32_t voff = off & 0x007FFFFFu;
-    const uint32_t idx = (voff >= 0x00400000u) ? ((voff - 0x00400000u) ^ 1u) : (voff ^ 3u);
+    const uint32_t voff = off & 0x003FFFFFu;
+    const bool word_swap = ((off & 0x00400000u) != 0u);
+    const uint32_t idx = word_swap ? (voff ^ 1u) : voff;
     return (idx < vram_.size()) ? vram_[idx] : 0xFFu;
 }
 
@@ -335,11 +360,12 @@ uint16_t PicassoDevice::read16(uint32_t addr) const {
     if (off < 0x00800000u) {
         return static_cast<uint16_t>((static_cast<uint16_t>(read8(addr)) << 8) | read8(addr + 1u));
     }
-    const uint32_t voff = off & 0x007FFFFFu;
-    const uint32_t base_v = (voff >= 0x00400000u) ? (voff - 0x00400000u) : (voff ^ 2u);
+    const uint32_t voff = off & 0x003FFFFFu;
+    const bool word_swap = ((off & 0x00400000u) != 0u);
+    const uint32_t base_v = voff;
     if (base_v + 1u >= vram_.size()) return 0xFFFFu;
     const uint16_t val = static_cast<uint16_t>((static_cast<uint16_t>(vram_[base_v]) << 8) | vram_[base_v + 1u]);
-    return bswap16(val);
+    return word_swap ? bswap16(val) : val;
 }
 
 uint32_t PicassoDevice::read32(uint32_t addr) const {
@@ -361,14 +387,14 @@ uint32_t PicassoDevice::read32(uint32_t addr) const {
     if (off < 0x00800000u) {
         return (static_cast<uint32_t>(read16(addr)) << 16) | read16(addr + 2u);
     }
-    const uint32_t voff = off & 0x007FFFFFu;
-    const uint32_t base_v = (voff >= 0x00400000u) ? (voff - 0x00400000u) : voff;
-    if (base_v + 3u >= vram_.size()) return 0xFFFFFFFFu;
-    uint32_t val = (static_cast<uint32_t>(vram_[base_v]) << 24) |
-                   (static_cast<uint32_t>(vram_[base_v + 1u]) << 16) |
-                   (static_cast<uint32_t>(vram_[base_v + 2u]) << 8) |
-                   static_cast<uint32_t>(vram_[base_v + 3u]);
-    if (voff < 0x00400000u) val = bswap32(val);
+    const uint32_t voff = off & 0x003FFFFFu;
+    const bool word_swap = ((off & 0x00400000u) != 0u);
+    if (voff + 3u >= vram_.size()) return 0xFFFFFFFFu;
+    const uint32_t val = (static_cast<uint32_t>(vram_[voff]) << 24) |
+                         (static_cast<uint32_t>(vram_[voff + 1u]) << 16) |
+                         (static_cast<uint32_t>(vram_[voff + 2u]) << 8) |
+                         static_cast<uint32_t>(vram_[voff + 3u]);
+    if (word_swap) return ((val & 0x00FF00FFu) << 8) | ((val & 0xFF00FF00u) >> 8);
     return val;
 }
 
@@ -387,15 +413,13 @@ void PicassoDevice::write8(uint32_t addr, uint8_t val, Bus& /*bus*/) {
             // Picasso II monitor switch relay by address upper nibble (WinUAE gfxboard.cpp):
             // $8000/$A000 -> RTG ON, $9000/$B000 -> RTG OFF (regardless of byte value!)
             if (off >= 0x8000u) {
-                if ((off & 1u) == 0u) {
-                    const uint32_t idx = off >> 12;
-                    if (idx == 0x08u || idx == 0x0Au) {
-                        monswitch_ = true;
-                        update_display_mode();
-                    } else if (idx == 0x09u || idx == 0x0Bu) {
-                        monswitch_ = false;
-                        update_display_mode();
-                    }
+                const uint32_t idx = off >> 12;
+                if (idx == 0x08u || idx == 0x0Au) {
+                    monswitch_ = true;
+                    update_display_mode();
+                } else if (idx == 0x09u || idx == 0x0Bu) {
+                    monswitch_ = false;
+                    update_display_mode();
                 }
                 return;
             }
@@ -421,12 +445,14 @@ void PicassoDevice::write8(uint32_t addr, uint8_t val, Bus& /*bus*/) {
         }
         return;
     }
+    trace_p4_vram_write(off, 1, val);
     if (cpu_blt_active_) {
         blt_cpu_feed_byte(val);
         return;
     }
-    const uint32_t voff = off & 0x007FFFFFu;
-    const uint32_t idx = (voff >= 0x00400000u) ? ((voff - 0x00400000u) ^ 1u) : (voff ^ 3u);
+    const uint32_t voff = off & 0x003FFFFFu;
+    const bool word_swap = ((off & 0x00400000u) != 0u);
+    const uint32_t idx = word_swap ? (voff ^ 1u) : voff;
     if (idx < vram_.size()) vram_[idx] = val;
 }
 
@@ -458,15 +484,18 @@ void PicassoDevice::write16(uint32_t addr, uint16_t val, Bus& bus) {
         write8(addr + 1u, static_cast<uint8_t>(val & 0xFFu), bus);
         return;
     }
+    trace_p4_vram_write(off, 2, val);
+    const uint32_t voff = off & 0x003FFFFFu;
+    const bool word_swap = ((off & 0x00400000u) != 0u);
     if (cpu_blt_active_) {
-        blt_cpu_feed_byte(static_cast<uint8_t>(val >> 8));
-        blt_cpu_feed_byte(static_cast<uint8_t>(val & 0xFFu));
+        const uint16_t feed = word_swap ? bswap16(val) : val;
+        blt_cpu_feed_byte(static_cast<uint8_t>(feed >> 8));
+        blt_cpu_feed_byte(static_cast<uint8_t>(feed & 0xFFu));
         return;
     }
-    const uint32_t voff = off & 0x007FFFFFu;
-    const uint32_t base_v = (voff >= 0x00400000u) ? (voff - 0x00400000u) : (voff ^ 2u);
+    const uint32_t base_v = voff;
     if (base_v + 1u >= vram_.size()) return;
-    const uint16_t out = bswap16(val);
+    const uint16_t out = word_swap ? bswap16(val) : val;
     vram_[base_v] = static_cast<uint8_t>(out >> 8);
     vram_[base_v + 1u] = static_cast<uint8_t>(out & 0xFFu);
 }
@@ -503,21 +532,25 @@ void PicassoDevice::write32(uint32_t addr, uint32_t val, Bus& bus) {
         write16(addr + 2u, static_cast<uint16_t>(val & 0xFFFFu), bus);
         return;
     }
+    trace_p4_vram_write(off, 4, val);
+    const uint32_t voff = off & 0x003FFFFFu;
+    const bool word_swap = ((off & 0x00400000u) != 0u);
     if (cpu_blt_active_) {
-        blt_cpu_feed_byte(static_cast<uint8_t>((val >> 24) & 0xFFu));
-        blt_cpu_feed_byte(static_cast<uint8_t>((val >> 16) & 0xFFu));
-        blt_cpu_feed_byte(static_cast<uint8_t>((val >> 8) & 0xFFu));
-        blt_cpu_feed_byte(static_cast<uint8_t>(val & 0xFFu));
+        uint32_t feed = val;
+        if (word_swap) feed = ((val & 0x00FF00FFu) << 8) | ((val & 0xFF00FF00u) >> 8);
+        blt_cpu_feed_byte(static_cast<uint8_t>((feed >> 24) & 0xFFu));
+        blt_cpu_feed_byte(static_cast<uint8_t>((feed >> 16) & 0xFFu));
+        blt_cpu_feed_byte(static_cast<uint8_t>((feed >> 8) & 0xFFu));
+        blt_cpu_feed_byte(static_cast<uint8_t>(feed & 0xFFu));
         return;
     }
-    const uint32_t voff = off & 0x007FFFFFu;
-    const uint32_t base_v = (voff >= 0x00400000u) ? (voff - 0x00400000u) : voff;
-    if (base_v + 3u >= vram_.size()) return;
-    const uint32_t out = (voff < 0x00400000u) ? bswap32(val) : val;
-    vram_[base_v] = static_cast<uint8_t>((out >> 24) & 0xFFu);
-    vram_[base_v + 1u] = static_cast<uint8_t>((out >> 16) & 0xFFu);
-    vram_[base_v + 2u] = static_cast<uint8_t>((out >> 8) & 0xFFu);
-    vram_[base_v + 3u] = static_cast<uint8_t>(out & 0xFFu);
+    if (voff + 3u >= vram_.size()) return;
+    uint32_t out = val;
+    if (word_swap) out = ((val & 0x00FF00FFu) << 8) | ((val & 0xFF00FF00u) >> 8);
+    vram_[voff] = static_cast<uint8_t>((out >> 24) & 0xFFu);
+    vram_[voff + 1u] = static_cast<uint8_t>((out >> 16) & 0xFFu);
+    vram_[voff + 2u] = static_cast<uint8_t>((out >> 8) & 0xFFu);
+    vram_[voff + 3u] = static_cast<uint8_t>(out & 0xFFu);
 }
 
 uint32_t PicassoDevice::p4_special_read(uint32_t off, int size) const {
@@ -553,22 +586,21 @@ uint32_t PicassoDevice::p4_special_read(uint32_t off, int size) const {
         return v;
     }
 
-    if (off == 0u) return p4_bank_;
-    if (!(p4_bank_ & 0x02u) && !p4_rom_.empty() && off < 0x20000u) {
+    if (size > 1) {
         uint32_t v = 0;
         for (int i = 0; i < size; ++i) {
-            const uint32_t a = off + static_cast<uint32_t>(i);
-            uint8_t b = 0xFFu;
-            if (a < 0x4000u) {
-                b = p4_automem_[a];
-            } else {
-                const uint32_t foff = (a >> 1) + ((p4_bank_ & 0x80u) ? 0x10000u : 0u);
-                if (foff < p4_rom_.size()) b = p4_rom_[foff];
-            }
-            v = (v << 8) | b;
+            v = (v << 8) | (p4_special_read(off + static_cast<uint32_t>(i), 1) & 0xFFu);
         }
         return v;
     }
+    if (!(p4_bank_ & 0x02u) && !p4_rom_.empty() && off < 0x20000u) {
+        if (off < 0x4000u && !(p4_bank_ & 0x80u)) {
+            return p4_automem_[off];
+        }
+        const uint32_t foff = (off >> 1) + ((p4_bank_ & 0x80u) ? 0x10000u : 0u);
+        return (foff < p4_rom_.size()) ? p4_rom_[foff] : 0xFFu;
+    }
+    if (off == 0u) return p4_bank_;
     if (off == 0x0404u) return 0x7Cu;  // FLIFI revision + AGA
     if (off == 0x0406u) {
         uint8_t v = p4_i2c_ & 3u;
@@ -582,7 +614,7 @@ uint32_t PicassoDevice::p4_special_read(uint32_t off, int size) const {
 
 void PicassoDevice::on_vblank() {
     if (!enabled_ || model_ != Model::PicassoIV) return;
-    if (!(cr_[0x11u] & 0x20u) && (cr_[0x11u] & 0x10u) && !(gr_[0x17u] & 0x04u)) {
+    if (!(cr_[0x11u] & 0x20u) && (cr_[0x11u] & 0x10u)) {
         intreq_ = true;
     }
 }
@@ -600,6 +632,35 @@ void PicassoDevice::p4_special_write(uint32_t off, uint32_t val, int size) {
             for (int i = 0; i < size && idx + i < 64u; ++i) {
                 cirrus_pci_[idx + i] = static_cast<uint8_t>((val >> ((size - 1 - i) * 8)) & 0xFFu);
             }
+            // Handle PCI BAR0/BAR1 size probing (0xFFFFFFFF) and BAR1 MMIO relocation
+            auto pci_be32 = [&](uint32_t off4) -> uint32_t {
+                return (static_cast<uint32_t>(cirrus_pci_[off4]) << 24) |
+                       (static_cast<uint32_t>(cirrus_pci_[off4 + 1u]) << 16) |
+                       (static_cast<uint32_t>(cirrus_pci_[off4 + 2u]) << 8) |
+                       static_cast<uint32_t>(cirrus_pci_[off4 + 3u]);
+            };
+            auto set_pci_be32 = [&](uint32_t off4, uint32_t v) {
+                cirrus_pci_[off4] = static_cast<uint8_t>(v >> 24);
+                cirrus_pci_[off4 + 1u] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+                cirrus_pci_[off4 + 2u] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+                cirrus_pci_[off4 + 3u] = static_cast<uint8_t>(v & 0xFFu);
+            };
+            if (idx <= 0x13u && idx + static_cast<uint32_t>(size) > 0x10u) {
+                const uint32_t bar0 = pci_be32(0x10u);
+                set_pci_be32(0x10u, (bar0 == 0xFFFFFFFFu) ? 0xFE000000u : (bar0 & 0xFE000000u));
+            }
+            if (idx <= 0x17u && idx + static_cast<uint32_t>(size) > 0x14u) {
+                const uint32_t bar1 = pci_be32(0x14u);
+                if (bar1 == 0xFFFFFFFFu) {
+                    set_pci_be32(0x14u, 0xFFFF8000u);
+                } else {
+                    const uint32_t aligned = bar1 & 0xFFFF8000u;
+                    set_pci_be32(0x14u, aligned);
+                    if ((aligned & 0x003F8000u) != 0u) {
+                        p4_mmiobase_ = aligned & 0x003F8000u;
+                    }
+                }
+            }
         }
         return;
     }
@@ -613,18 +674,28 @@ void PicassoDevice::p4_special_write(uint32_t off, uint32_t val, int size) {
         return;
     }
 
-    if (off == 0u) {
-        p4_bank_ = static_cast<uint8_t>(val & 0xFFu);
-    } else if (off == 0x0404u) {
-        p4_flifi_ = static_cast<uint8_t>(val & 0xFFu);
-        const bool rtg_active = ((p4_flifi_ & 1u) == 0u) || ((cr_[0x51u] & 0x08u) == 0u);
-        if (!(monswitch_reset_ && rtg_active)) {
-            monswitch_ = rtg_active;
-            monswitch_reset_ = false;
+    if (size > 1) {
+        for (int i = 0; i < size; ++i) {
+            const uint8_t b = static_cast<uint8_t>((val >> ((size - 1 - i) * 8)) & 0xFFu);
+            p4_special_write(off + static_cast<uint32_t>(i), b, 1);
         }
+        return;
+    }
+
+    const uint8_t b = static_cast<uint8_t>(val & 0xFFu);
+    if (off == 0u) {
+        p4_bank_ = b;
+        if (p4_trace_enabled()) std::fprintf(stderr, "[PIV] bank=%02x\n", b);
+    } else if (off == 0x0404u) {
+        p4_flifi_ = b;
+        monswitch_ = ((p4_flifi_ & 1u) == 0u) || ((cr_[0x51u] & 0x08u) == 0u);
+        monswitch_reset_ = false;
         update_display_mode();
+        if (p4_trace_enabled()) std::fprintf(stderr, "[PIV] flifi=%02x cr51=%02x switch=%d active=%d\n", b, cr_[0x51u], monswitch_, active());
     } else if (off == 0x0406u) {
-        p4_i2c_ = static_cast<uint8_t>(val & 0xFFu);
+        p4_i2c_ = b;
+    } else if (off == 0x0408u) {
+        intreq_ = false;
     }
 }
 
@@ -635,6 +706,8 @@ uint8_t PicassoDevice::vga_read8(uint16_t port) const {
         case 0x03C2u: return intreq_ ? 0x90u : 0x10u;
         case 0x03C4u: return sr_index_;
         case 0x03C5u: {
+            if ((sr_index_ & 0x1Fu) == 0x10u) return sr_[0x10u];
+            if ((sr_index_ & 0x1Fu) == 0x11u) return sr_[0x11u];
             const uint8_t idx = sr_index_ & 0x3Fu;
             if (idx == 0x06u) return (sr_[0x06u] == 0x12u) ? 0x12u : 0x0Fu;
             return sr_[idx];
@@ -671,7 +744,7 @@ uint8_t PicassoDevice::vga_read8(uint16_t port) const {
         case 0x03CEu: return gr_index_;
         case 0x03CFu: {
             const uint8_t idx = gr_index_ & 0x3Fu;
-            if (idx == 0x31u) return 0x00u;  // BitBLT always idle
+            if (idx == 0x31u) return static_cast<uint8_t>((gr_[idx] & 0xE0u) | (cpu_blt_active_ ? 0x01u : 0u));
             return gr_[idx];
         }
         case 0x03B4u:
@@ -717,6 +790,7 @@ void PicassoDevice::vga_write8(uint16_t port, uint8_t val) {
                 sr_[idx] = val;
                 if (idx == 0x01u || idx == 0x07u || idx == 0x12u || idx == 0x13u) {
                     update_display_mode();
+                    if (model_ == Model::PicassoIV && p4_trace_enabled()) std::fprintf(stderr, "[PIV] SR%02x=%02x mode=%ux%u active=%d\n", idx, val, width_, height_, active());
                 }
             }
             break;
@@ -727,6 +801,7 @@ void PicassoDevice::vga_write8(uint16_t port, uint8_t val) {
                 hidden_dac_ = val;
                 update_display_mode();
             } else {
+                dac_counter_ = 0u;
                 pel_mask_ = val;
             }
             break;
@@ -760,31 +835,9 @@ void PicassoDevice::vga_write8(uint16_t port, uint8_t val) {
         case 0x03CEu:
             gr_index_ = val;
             break;
-        case 0x03CFu: {
-            const uint8_t idx = gr_index_ & 0x3Fu;
-            gr_[idx] = val;
-            if (idx == 0x31u) {
-                if ((val & 0x04u) != 0u) {
-                    cpu_blt_active_ = false;
-                    gr_[0x31u] &= ~0x07u;
-                } else if ((val & 0x02u) != 0u) {
-                    if ((gr_[0x30u] & 0x04u) != 0u) {
-                        blt_cpu_start();
-                    } else {
-                        blt_execute();
-                        gr_[0x31u] &= ~0x03u;
-                    }
-                }
-            } else if (idx == 0x2Au && (gr_[0x31u] & 0x80u) != 0u) {
-                if ((gr_[0x30u] & 0x04u) != 0u) {
-                    blt_cpu_start();
-                } else {
-                    blt_execute();
-                    gr_[0x31u] &= ~0x03u;
-                }
-            }
+        case 0x03CFu:
+            write_gr_reg(gr_index_ & 0x3Fu, val);
             break;
-        }
         case 0x03B4u:
         case 0x03D4u:
             cr_index_ = val;
@@ -794,20 +847,21 @@ void PicassoDevice::vga_write8(uint16_t port, uint8_t val) {
             const uint8_t idx = cr_index_ & 0x7Fu;
             if (idx != 0x27u) {
                 cr_[idx] = val;
-                if (idx == 0x11u && !(val & 0x10u)) {
+                if (idx == 0x11u && ((val & 0x20u) != 0u || (val & 0x10u) == 0u)) {
                     intreq_ = false;
                 }
-                if (idx == 0x01u || idx == 0x07u || idx == 0x0Cu || idx == 0x0Du ||
+                if (idx == 0x01u || idx == 0x07u || idx == 0x09u || idx == 0x0Cu || idx == 0x0Du ||
                     idx == 0x12u || idx == 0x13u || idx == 0x1Au || idx == 0x1Bu ||
                     idx == 0x1Du) {
                     update_display_mode();
                 } else if (idx == 0x51u && model_ == Model::PicassoIV) {
-                    const bool rtg_active = ((p4_flifi_ & 1u) == 0u) || ((val & 0x08u) == 0u);
-                    if (!(monswitch_reset_ && rtg_active)) {
-                        monswitch_ = rtg_active;
-                        monswitch_reset_ = false;
-                    }
+                    monswitch_ = ((p4_flifi_ & 1u) == 0u) || ((val & 0x08u) == 0u);
+                    monswitch_reset_ = false;
                     update_display_mode();
+                }
+                if (model_ == Model::PicassoIV && p4_trace_enabled() &&
+                    (idx == 0x01u || idx == 0x07u || idx == 0x09u || idx == 0x11u || idx == 0x12u || idx == 0x13u || idx == 0x1bu || idx == 0x51u)) {
+                    std::fprintf(stderr, "[PIV] CR%02x=%02x mode=%ux%u switch=%d active=%d\n", idx, val, width_, height_, monswitch_, active());
                 }
             }
             break;
@@ -827,100 +881,88 @@ uint32_t PicassoDevice::mmio_read(uint32_t off, int size) const {
     }
     const uint32_t breg = (reg >= 0xB800u && reg < 0xB880u) ? (reg - 0xB800u)
                         : (reg >= 0x0100u && reg < 0x0180u) ? (reg - 0x0100u)
-                                                            : 0xFFFFu;
-    if (breg == 0x40u) return 0u;
+                                                            : reg;
+    if (breg == 0x40u) return static_cast<uint8_t>((gr_[0x31u] & 0xE0u) | (cpu_blt_active_ ? 0x01u : 0u));
+    if (breg < 0x20u) {
+        static constexpr uint8_t kMmioToGr[0x20u] = {
+            0x00u, 0x10u, 0x12u, 0x14u,
+            0x01u, 0x11u, 0x13u, 0x15u,
+            0x20u, 0x21u, 0x22u, 0x23u,
+            0x24u, 0x25u, 0x26u, 0x27u,
+            0x28u, 0x29u, 0x2Au, 0xFFu,
+            0x2Cu, 0x2Du, 0x2Eu, 0x2Fu,
+            0x30u, 0xFFu, 0x32u, 0x33u,
+            0x34u, 0x35u, 0x38u, 0x39u,
+        };
+        const uint8_t gr_idx = kMmioToGr[breg];
+        if (gr_idx != 0xFFu) return gr_[gr_idx];
+    }
     return 0u;
 }
 
+void PicassoDevice::write_gr_reg(uint8_t idx, uint8_t val) {
+    gr_[idx] = val;
+    if (model_ == Model::PicassoIV && p4_trace_enabled() && (idx == 0x17u || idx == 0x30u || idx == 0x31u)) {
+        std::fprintf(stderr, "[PIV] GR%02x=%02x\n", idx, val);
+    }
+    if (idx == 0x31u) {
+        if ((val & 0x04u) != 0u) {
+            cpu_blt_active_ = false;
+            gr_[0x31u] &= ~0x07u;
+        } else if ((val & 0x02u) != 0u) {
+            if ((gr_[0x30u] & 0x04u) != 0u) {
+                blt_cpu_start();
+            } else {
+                blt_execute();
+                gr_[0x31u] &= ~0x03u;
+            }
+        }
+    } else if (idx == 0x2Au && (gr_[0x31u] & 0x80u) != 0u) {
+        if ((gr_[0x30u] & 0x04u) != 0u) {
+            blt_cpu_start();
+        } else {
+            blt_execute();
+            gr_[0x31u] &= ~0x03u;
+        }
+    }
+}
+
 void PicassoDevice::mmio_write(uint32_t off, uint32_t val, int size) {
-    const uint32_t reg = off & 0xFFFFu;
-    if (reg >= 0x03B0u && reg <= 0x03DFu && size == 1) {
-        vga_write8(static_cast<uint16_t>(reg), static_cast<uint8_t>(val & 0xFFu));
+    if (size > 1) {
+        for (int i = 0; i < size; ++i) {
+            const uint8_t b = static_cast<uint8_t>((val >> ((size - 1 - i) * 8)) & 0xFFu);
+            mmio_write(off + static_cast<uint32_t>(i), b, 1);
+        }
         return;
     }
-    if (reg >= 0x03A0u && reg <= 0x03CFu && size == 1) {
-        vga_write8(static_cast<uint16_t>(reg + 0x10u), static_cast<uint8_t>(val & 0xFFu));
+    const uint32_t reg = off & 0xFFFFu;
+    const uint8_t b = static_cast<uint8_t>(val & 0xFFu);
+    if (reg >= 0x03B0u && reg <= 0x03DFu) {
+        vga_write8(static_cast<uint16_t>(reg), b);
+        return;
+    }
+    if (reg >= 0x03A0u && reg <= 0x03CFu) {
+        vga_write8(static_cast<uint16_t>(reg + 0x10u), b);
         return;
     }
     const uint32_t breg = (reg >= 0xB800u && reg < 0xB880u) ? (reg - 0xB800u)
                         : (reg >= 0x0100u && reg < 0x0180u) ? (reg - 0x0100u)
                                                             : reg;
-    if (size == 1) {
-        const uint8_t b = static_cast<uint8_t>(val & 0xFFu);
-        static constexpr uint8_t kMmioToGr[0x20u] = {
-            0x00u, 0x10u, 0x12u, 0x14u,  // 0x00..0x03: BG
-            0x01u, 0x11u, 0x13u, 0x15u,  // 0x04..0x07: FG
-            0x20u, 0x21u, 0x22u, 0x23u,  // 0x08..0x0B: WIDTH, HEIGHT
-            0x24u, 0x25u, 0x26u, 0x27u,  // 0x0C..0x0F: DST PITCH, SRC PITCH
-            0x28u, 0x29u, 0x2Au, 0xFFu,  // 0x10..0x13: DST ADDR
-            0x2Cu, 0x2Du, 0x2Eu, 0xFFu,  // 0x14..0x17: SRC ADDR
-            0x2Fu, 0x30u, 0x32u, 0x33u,  // 0x18..0x1B: MASK, MODE, ROP, MODEEXT
-            0x34u, 0x35u, 0x38u, 0x39u,  // 0x1C..0x1F: TRANSP COLOR & MASK
-        };
-        uint8_t gr_idx = 0xFFu;
-        if (breg < 0x20u) gr_idx = kMmioToGr[breg];
-        else if (breg == 0x40u) gr_idx = 0x31u;
-        if (gr_idx != 0xFFu) {
-            vga_write8(0x03CEu, gr_idx);
-            vga_write8(0x03CFu, b);
-        }
-        return;
-    }
-    switch (breg) {
-        case 0x00u:
-            gr_[0x00u] = static_cast<uint8_t>(val & 0xFFu);
-            gr_[0x10u] = static_cast<uint8_t>((val >> 8) & 0xFFu);
-            gr_[0x12u] = static_cast<uint8_t>((val >> 16) & 0xFFu);
-            gr_[0x14u] = static_cast<uint8_t>((val >> 24) & 0xFFu);
-            break;
-        case 0x04u:
-            gr_[0x01u] = static_cast<uint8_t>(val & 0xFFu);
-            gr_[0x11u] = static_cast<uint8_t>((val >> 8) & 0xFFu);
-            gr_[0x13u] = static_cast<uint8_t>((val >> 16) & 0xFFu);
-            gr_[0x15u] = static_cast<uint8_t>((val >> 24) & 0xFFu);
-            break;
-        case 0x08u:
-            gr_[0x20u] = static_cast<uint8_t>(val & 0xFFu);
-            gr_[0x21u] = static_cast<uint8_t>((val >> 8) & 0xFFu);
-            gr_[0x22u] = static_cast<uint8_t>((val >> 16) & 0xFFu);
-            gr_[0x23u] = static_cast<uint8_t>((val >> 24) & 0xFFu);
-            break;
-        case 0x0Cu:
-            gr_[0x24u] = static_cast<uint8_t>(val & 0xFFu);
-            gr_[0x25u] = static_cast<uint8_t>((val >> 8) & 0xFFu);
-            gr_[0x26u] = static_cast<uint8_t>((val >> 16) & 0xFFu);
-            gr_[0x27u] = static_cast<uint8_t>((val >> 24) & 0xFFu);
-            break;
-        case 0x10u:
-            gr_[0x28u] = static_cast<uint8_t>(val & 0xFFu);
-            gr_[0x29u] = static_cast<uint8_t>((val >> 8) & 0xFFu);
-            gr_[0x2Au] = static_cast<uint8_t>((val >> 16) & 0xFFu);
-            break;
-        case 0x14u:
-            gr_[0x2Cu] = static_cast<uint8_t>(val & 0xFFu);
-            gr_[0x2Du] = static_cast<uint8_t>((val >> 8) & 0xFFu);
-            gr_[0x2Eu] = static_cast<uint8_t>((val >> 16) & 0xFFu);
-            break;
-        case 0x18u:
-            gr_[0x2Fu] = static_cast<uint8_t>(val & 0xFFu);
-            gr_[0x30u] = static_cast<uint8_t>((val >> 8) & 0xFFu);
-            gr_[0x32u] = static_cast<uint8_t>((val >> 16) & 0xFFu);
-            break;
-        case 0x40u:
-            if ((val & 0x04u) != 0u) {
-                cpu_blt_active_ = false;
-                gr_[0x31u] &= ~0x07u;
-            } else if ((val & 0x02u) != 0u) {
-                if ((gr_[0x30u] & 0x04u) != 0u) {
-                    blt_cpu_start();
-                } else {
-                    blt_execute();
-                    gr_[0x31u] &= ~0x03u;
-                }
-            }
-            break;
-        default:
-            break;
+    static constexpr uint8_t kMmioToGr[0x20u] = {
+        0x00u, 0x10u, 0x12u, 0x14u,  // 0x00..0x03: BG
+        0x01u, 0x11u, 0x13u, 0x15u,  // 0x04..0x07: FG
+        0x20u, 0x21u, 0x22u, 0x23u,  // 0x08..0x0B: WIDTH, HEIGHT
+        0x24u, 0x25u, 0x26u, 0x27u,  // 0x0C..0x0F: DST PITCH, SRC PITCH
+        0x28u, 0x29u, 0x2Au, 0xFFu,  // 0x10..0x13: DST ADDR
+        0x2Cu, 0x2Du, 0x2Eu, 0x2Fu,  // 0x14..0x17: SRC ADDR, MASK
+        0x30u, 0xFFu, 0x32u, 0x33u,  // 0x18..0x1B: MODE, reserved, ROP, MODEEXT
+        0x34u, 0x35u, 0x38u, 0x39u,  // 0x1C..0x1F: TRANSP COLOR & MASK
+    };
+    uint8_t gr_idx = 0xFFu;
+    if (breg < 0x20u) gr_idx = kMmioToGr[breg];
+    else if (breg == 0x40u) gr_idx = 0x31u;
+    if (gr_idx != 0xFFu) {
+        write_gr_reg(gr_idx, b);
     }
 }
 
@@ -932,16 +974,14 @@ void PicassoDevice::update_display_mode() {
     uint32_t vde = cr_[0x12u];
     if (cr_[0x07u] & 0x02u) vde |= 0x100u;
     if (cr_[0x07u] & 0x40u) vde |= 0x200u;
-    if (cr_[0x1Au] & 0x02u) vde |= 0x400u;
-    const uint32_t h = vde + 1u;
+    uint32_t h = vde + 1u;
+    if ((cr_[0x09u] & 0x80u) != 0u && h >= 128u) {
+        h >>= 1;
+    }
 
     const uint8_t sr07_depth = (sr_[0x07u] >> 1) & 0x07u;
     uint32_t bpp = 1u;
-    if (sr07_depth == 0x00u) {
-        format_ = PixelFormat::Clut8;
-        bpp = 1u;
-    } else if (sr07_depth == 0x01u || sr07_depth == 0x03u ||
-               ((hidden_dac_ & 0xC0u) == 0xC0u && (hidden_dac_ & 0x0Fu) <= 0x01u)) {
+    if (sr07_depth == 0x01u || sr07_depth == 0x03u) {
         bpp = 2u;
         format_ = ((hidden_dac_ & 0x0Fu) == 0x01u || sr07_depth == 0x03u)
                       ? PixelFormat::Rgb565
@@ -949,9 +989,23 @@ void PicassoDevice::update_display_mode() {
     } else if (sr07_depth == 0x02u) {
         bpp = 3u;
         format_ = PixelFormat::Rgb24;
-    } else {
+    } else if (sr07_depth >= 0x04u) {
         bpp = 4u;
         format_ = PixelFormat::Bgra32;
+    } else if ((hidden_dac_ & 0xC0u) == 0xC0u) {
+        // CL-GD5428 selects 15/16/24-bit modes via hidden DAC while SR07[3:1] stays 0.
+        if ((hidden_dac_ & 0x0Fu) == 0x05u) {
+            bpp = 3u;
+            format_ = PixelFormat::Rgb24;
+        } else {
+            bpp = 2u;
+            format_ = ((hidden_dac_ & 0x0Fu) == 0x01u)
+                          ? PixelFormat::Rgb565
+                          : PixelFormat::Rgb555;
+        }
+    } else {
+        format_ = PixelFormat::Clut8;
+        bpp = 1u;
     }
 
     const uint32_t cr13 = cr_[0x13u] | ((cr_[0x1Bu] & 0x10u) ? 0x100u : 0u);
@@ -967,7 +1021,8 @@ void PicassoDevice::update_display_mode() {
     height_ = static_cast<uint16_t>(std::min<uint32_t>(h, 1536u));
     pitch_ = calc_pitch;
     fb_offset_ = start * 4u;
-    display_enable_ = svga_enabled && !screen_off && width_ >= 64u && height_ >= 64u;
+    screen_off_ = screen_off;
+    display_enable_ = svga_enabled && width_ >= 64u && height_ >= 64u;
 
     cursor_enable_ = (sr_[0x12u] & 0x01u) != 0u;
     cursor_w_ = (sr_[0x12u] & 0x04u) ? 64u : 32u;
@@ -975,15 +1030,24 @@ void PicassoDevice::update_display_mode() {
 }
 
 uint32_t PicassoDevice::apply_rop(uint32_t src, uint32_t dst, uint8_t rop) const {
+    // Full 16-entry Cirrus Logic CL-GD54xx BLTROP table (GR32).
     switch (rop) {
-        case 0x00u: return 0x00000000u;
-        case 0x0Eu: return 0xFFFFFFFFu;
-        case 0x0Du: return src;
-        case 0xD0u: return ~src;
-        case 0x59u: return src ^ dst;
-        case 0x0Bu: return ~dst;
-        case 0x05u: return src & dst;
-        case 0x6Du: return src | dst;
+        case 0x00u: return 0x00000000u;       // 0
+        case 0x05u: return src & dst;         // SRC & DST
+        case 0x06u: return dst;               // NOP (leave DST untouched)
+        case 0x09u: return src & (~dst);      // SRC & ~DST
+        case 0x0Bu: return ~dst;              // ~DST
+        case 0x0Du: return src;               // SRC
+        case 0x0Eu: return 0xFFFFFFFFu;       // 1
+        case 0x50u: return (~src) & dst;      // ~SRC & DST
+        case 0x59u: return src ^ dst;         // SRC ^ DST
+        case 0x6Du: return src | dst;         // SRC | DST
+        case 0x90u: return (~src) | (~dst);   // ~SRC | ~DST
+        case 0x95u: return ~(src ^ dst);      // ~(SRC ^ DST)
+        case 0xADu: return src | (~dst);      // SRC | ~DST
+        case 0xD0u: return ~src;              // ~SRC
+        case 0xD6u: return (~src) | dst;      // ~SRC | DST
+        case 0xDAu: return (~src) & (~dst);   // ~SRC & ~DST
         default:    return src;
     }
 }
@@ -1013,46 +1077,53 @@ void PicassoDevice::blt_cpu_start() {
 
     if (cpu_blt_expand_) {
         const uint32_t width_px = std::max<uint32_t>(1u, cpu_blt_width_bytes_ / cpu_blt_bpp_);
-        cpu_blt_src_row_bytes_ = (modeext & 0x01u)
-                                     ? (((width_px + 31u) >> 5) * 4u)
-                                     : ((width_px + 7u) >> 3);
+        // Cirrus CPU-to-Screen color-expand scanlines are always 32-bit (DWORD) padded.
+        cpu_blt_src_row_bytes_ = ((width_px + 31u) >> 5) * 4u;
     } else {
         cpu_blt_src_row_bytes_ = (cpu_blt_width_bytes_ + 3u) & ~3u;
     }
     cpu_blt_x_byte_ = 0u;
     cpu_blt_y_ = 0u;
     cpu_blt_active_ = (cpu_blt_height_ > 0u && cpu_blt_src_row_bytes_ > 0u);
+    if (model_ == Model::PicassoIV && p4_trace_enabled() && width_ >= 1000u && height_ >= 700u) {
+        static unsigned trace_cpu_count = 0;
+        if (trace_cpu_count++ < 40u) {
+            std::fprintf(stderr, "[PIV] cpu-blit dst=%06x pitch=%u width=%u height=%u mode=%02x rop=%02x\n",
+                         cpu_blt_dst_addr_, cpu_blt_dst_pitch_, cpu_blt_width_bytes_, cpu_blt_height_, mode, cpu_blt_rop_);
+        }
+    }
     gr_[0x31u] &= ~0x03u;
 }
 
 void PicassoDevice::blt_cpu_feed_byte(uint8_t byte) {
     if (!cpu_blt_active_ || vram_.empty()) return;
 
+    const uint32_t vram_mask = static_cast<uint32_t>(vram_.size() - 1u);
     const uint32_t row_dst = cpu_blt_dst_addr_ + cpu_blt_y_ * cpu_blt_dst_pitch_;
     if (cpu_blt_expand_) {
         const uint32_t start_px = cpu_blt_x_byte_ * 8u;
         const uint32_t max_px = cpu_blt_width_bytes_ / cpu_blt_bpp_;
+        const uint32_t skip_left = gr_[0x2Fu] & (cpu_blt_bpp_ == 3u ? 0x1Fu : 0x07u);
         for (uint32_t bit = 0; bit < 8u; ++bit) {
             const uint32_t px = start_px + bit;
             if (px >= max_px) break;
+            if (cpu_blt_bpp_ != 3u && px < skip_left) continue;
             const bool bit_set = ((byte >> (7u - bit)) & 1u) != 0u;
             const bool is_fg = cpu_blt_invert_ ? !bit_set : bit_set;
             if (!is_fg && cpu_blt_transparent_) continue;
             const uint32_t color = is_fg
-                                       ? ((cpu_blt_invert_ && cpu_blt_transparent_) ? cpu_blt_bg_ : cpu_blt_fg_)
+                                       ? ((model_ != Model::PicassoIV && cpu_blt_invert_ && cpu_blt_transparent_) ? cpu_blt_bg_ : cpu_blt_fg_)
                                        : cpu_blt_bg_;
             for (uint32_t b = 0; b < cpu_blt_bpp_; ++b) {
-                const uint32_t d_off = row_dst + px * cpu_blt_bpp_ + b;
-                if (d_off >= vram_.size()) continue;
+                if (cpu_blt_bpp_ == 3u && px * 3u + b < skip_left) continue;
+                const uint32_t d_off = (row_dst + px * cpu_blt_bpp_ + b) & vram_mask;
                 const uint8_t s_byte = static_cast<uint8_t>((color >> (b * 8u)) & 0xFFu);
                 vram_[d_off] = static_cast<uint8_t>(apply_rop(s_byte, vram_[d_off], cpu_blt_rop_) & 0xFFu);
             }
         }
     } else if (cpu_blt_x_byte_ < cpu_blt_width_bytes_) {
-        const uint32_t d_off = row_dst + cpu_blt_x_byte_;
-        if (d_off < vram_.size()) {
-            vram_[d_off] = static_cast<uint8_t>(apply_rop(byte, vram_[d_off], cpu_blt_rop_) & 0xFFu);
-        }
+        const uint32_t d_off = (row_dst + cpu_blt_x_byte_) & vram_mask;
+        vram_[d_off] = static_cast<uint8_t>(apply_rop(byte, vram_[d_off], cpu_blt_rop_) & 0xFFu);
     }
 
     if (++cpu_blt_x_byte_ >= cpu_blt_src_row_bytes_) {
@@ -1081,6 +1152,16 @@ void PicassoDevice::blt_execute() {
     const uint8_t mode = gr_[0x30u];
     const uint8_t modeext = gr_[0x33u];
     const uint8_t rop = gr_[0x32u];
+    if (model_ == Model::PicassoIV && p4_trace_enabled() && width_ >= 1000u && height_ >= 700u) {
+        static unsigned trace_blt_count[5]{};
+        const unsigned f = static_cast<unsigned>(format_);
+        if (trace_blt_count[f]++ < 40u) {
+            std::fprintf(stderr, "[PIV] blit src=%06x dst=%06x sp=%u dp=%u width=%u height=%u mode=%02x ext=%02x rop=%02x mask=%02x fg=%02x,%02x,%02x,%02x data=%02x,%02x,%02x,%02x\n",
+                         src_addr, dst_addr, src_pitch, dst_pitch, width_bytes, height_lines, mode, modeext, rop, gr_[0x2Fu],
+                         gr_[0x01u], gr_[0x11u], gr_[0x13u], gr_[0x15u], vram_[src_addr],
+                         vram_[(src_addr + 1u) & vram_mask], vram_[(src_addr + 2u) & vram_mask], vram_[(src_addr + 3u) & vram_mask]);
+        }
+    }
     const bool backward = (mode & 0x01u) != 0u;
     const bool transparent = (mode & 0x08u) != 0u;
     const bool color_expand = (mode & 0x80u) != 0u;
@@ -1104,22 +1185,40 @@ void PicassoDevice::blt_execute() {
     const uint32_t width_px = std::max<uint32_t>(1u, width_bytes / bpp);
     const uint32_t expand_src_pitch = (width_px + 7u) >> 3;
 
+    if (p4_trace_enabled() && model_ == Model::PicassoIV && color_expand && !pattern &&
+        src_addr == 0x003F8000u && width_px == 145u && height_lines == 17u) {
+        static bool dumped[4]{};
+        const unsigned f = static_cast<unsigned>(format_);
+        if (f < 4u && !dumped[f]) {
+            dumped[f] = true;
+            for (uint32_t y = 0; y < height_lines; ++y) {
+                std::fprintf(stderr, "[PIV] glyph-row format=%u row=%u data=", f, y);
+                for (uint32_t x = 0; x < expand_src_pitch; ++x)
+                    std::fprintf(stderr, "%02x", vram_[(src_addr + y * expand_src_pitch + x) & vram_mask]);
+                std::fputc('\n', stderr);
+            }
+        }
+    }
+
+    const uint32_t skip_left = gr_[0x2Fu] & (bpp == 3u ? 0x1Fu : 0x07u);
     for (uint32_t y = 0; y < height_lines; ++y) {
         const uint32_t row_dst = backward ? (dst_addr - y * dst_pitch) : (dst_addr + y * dst_pitch);
         const uint32_t row_src = backward ? (src_addr - y * src_pitch) : (src_addr + y * src_pitch);
-        const uint32_t expand_row_src = src_addr + y * expand_src_pitch;
+        const uint32_t expand_row_src = backward ? (src_addr - y * expand_src_pitch) : (src_addr + y * expand_src_pitch);
+        const uint32_t pat_y = backward ? (7u - (y & 7u)) : (y & 7u);
         const uint8_t mono_pat = (color_expand && pattern && !solid_fill)
-                                     ? vram_[((src_addr & ~7u) + (y & 7u)) & vram_mask]
+                                     ? vram_[((src_addr & ~7u) + pat_y) & vram_mask]
                                      : 0u;
         for (uint32_t bx = 0; bx < width_bytes; ++bx) {
-            const uint32_t d_off = backward ? (row_dst - bx) : (row_dst + bx);
-            if (d_off >= vram_.size()) continue;
+            const uint32_t d_off = (backward ? (row_dst - bx) : (row_dst + bx)) & vram_mask;
 
             uint8_t s_byte = 0;
             if (solid_fill) {
                 s_byte = static_cast<uint8_t>((fg >> ((bx % bpp) * 8u)) & 0xFFu);
             } else if (color_expand) {
-                const uint32_t px = bx / bpp;
+                const uint32_t px_raw = bx / bpp;
+                const uint32_t px = backward ? (width_px - 1u - px_raw) : px_raw;
+                if ((bpp == 3u ? bx : px) < skip_left) continue;
                 const uint8_t mono_byte = pattern
                                               ? mono_pat
                                               : vram_[(expand_row_src + (px >> 3)) & vram_mask];
@@ -1127,16 +1226,17 @@ void PicassoDevice::blt_execute() {
                 const bool is_fg = invert_expand ? !bit_set : bit_set;
                 if (transparent && !is_fg) continue;
                 const uint32_t color = is_fg
-                                           ? ((invert_expand && transparent) ? bg : fg)
+                                           ? ((model_ != Model::PicassoIV && invert_expand && transparent) ? bg : fg)
                                            : bg;
                 s_byte = static_cast<uint8_t>((color >> ((bx % bpp) * 8u)) & 0xFFu);
             } else if (pattern) {
                 const uint32_t pat_stride = 8u * bpp;
-                const uint32_t pat_off = pat_base + (y & 7u) * pat_stride + (bx % pat_stride);
-                if (pat_off < vram_.size()) s_byte = vram_[pat_off];
+                const uint32_t pat_x = backward ? (pat_stride - 1u - (bx % pat_stride)) : (bx % pat_stride);
+                const uint32_t pat_off = (pat_base + pat_y * pat_stride + pat_x) & vram_mask;
+                s_byte = vram_[pat_off];
             } else {
-                const uint32_t s_off = backward ? (row_src - bx) : (row_src + bx);
-                if (s_off < vram_.size()) s_byte = vram_[s_off];
+                const uint32_t s_off = (backward ? (row_src - bx) : (row_src + bx)) & vram_mask;
+                s_byte = vram_[s_off];
                 if (transparent && bpp <= 2u) {
                     if (bpp == 1u) {
                         if ((s_byte & static_cast<uint8_t>(transp_mask)) ==
@@ -1161,9 +1261,25 @@ void PicassoDevice::blt_execute() {
 void PicassoDevice::render_frame() {
     if (!active() || vram_.empty()) return;
 
+    if (model_ == Model::PicassoIV && p4_trace_enabled()) {
+        static uint32_t previous_width = 0, previous_height = 0, previous_pitch = 0, previous_offset = 0;
+        static int previous_format = -1;
+        if (previous_width != width_ || previous_height != height_ || previous_pitch != pitch_ ||
+            previous_offset != fb_offset_ || previous_format != static_cast<int>(format_)) {
+            std::fprintf(stderr, "[PIV] framebuffer %ux%u pitch=%u offset=%06x format=%d dac=%02x\n",
+                         width_, height_, pitch_, fb_offset_, static_cast<int>(format_), hidden_dac_);
+            previous_width = width_; previous_height = height_; previous_pitch = pitch_;
+            previous_offset = fb_offset_; previous_format = static_cast<int>(format_);
+        }
+    }
+
     const size_t pixels = static_cast<size_t>(width_) * static_cast<size_t>(height_);
     if (framebuffer_.size() != pixels) {
         framebuffer_.resize(pixels);
+    }
+    if (screen_off_) {
+        std::fill(framebuffer_.begin(), framebuffer_.end(), 0xFF000000u);
+        return;
     }
 
     const uint32_t bpp = (format_ == PixelFormat::Clut8) ? 1u
@@ -1182,7 +1298,7 @@ void PicassoDevice::render_frame() {
         switch (format_) {
             case PixelFormat::Clut8:
                 for (uint32_t x = 0; x < width_; ++x) {
-                    dst[x] = 0xFF000000u | clut_[src[x]];
+                    dst[x] = 0xFF000000u | clut_[src[x] & pel_mask_];
                 }
                 break;
             case PixelFormat::Rgb565:

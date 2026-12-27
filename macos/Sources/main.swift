@@ -473,7 +473,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             profile.fastRamMB = 0
             saveConfig()
         }
-        amiga_set_fast_ram_mb(machine, UInt32(profile.fastRamMB))
+        let effectiveFastRamMB = (profile.model == .a1200 && profile.rtgCardMode >= 0 && profile.fastRamMB > 4)
+            ? 4
+            : profile.fastRamMB
+        amiga_set_fast_ram_mb(machine, UInt32(effectiveFastRamMB))
         if profile.model == .a1200 || profile.model == .a4000 {
             if profile.rtgCardMode < 0 {
                 amiga_set_rtg_enabled(machine, 0)
@@ -1465,6 +1468,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func sidebarDidChangeRtgCardMode(_ mode: Int, for profile: AmigaProfileConfig) {
         profile.rtgCardMode = mode
+        if profile.model == .a1200 && mode >= 0 && profile.fastRamMB > 4 {
+            profile.fastRamMB = 4
+            leftVC?.reloadUI()
+        }
         saveConfig()
         if profile.model == activeModel {
             applyProfileToMachine(profile)

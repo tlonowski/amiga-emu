@@ -186,7 +186,7 @@ final class AmigaProfileConfig {
         self.a500Chip512KB = false
         self.a500SlowRamEnabled = true
         self.a600Chip2MB = false
-        self.rtgCardMode = (model == .a4000) ? 1 : -1
+        self.rtgCardMode = (model == .a4000) ? 2 : -1
     }
 
     @discardableResult

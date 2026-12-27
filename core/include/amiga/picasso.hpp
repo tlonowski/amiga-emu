@@ -46,6 +46,7 @@ public:
 
     /// True when card is enabled, relay/flicker-fixer selects RTG, and SVGA mode is active.
     bool active() const { return enabled_ && display_enable_ && monswitch_ && width_ > 0 && height_ > 0; }
+    bool screen_off() const { return screen_off_; }
     void on_vblank();
     bool irq_active() const { return enabled_ && model_ == Model::PicassoIV && intreq_; }
     uint16_t width() const { return width_; }
@@ -83,6 +84,7 @@ private:
     // Cirrus VGA I/O ($3B0..$3DF) & GD5446 MMIO
     uint8_t vga_read8(uint16_t port) const;
     void vga_write8(uint16_t port, uint8_t val);
+    void write_gr_reg(uint8_t idx, uint8_t val);
     uint32_t mmio_read(uint32_t off, int size) const;
     void mmio_write(uint32_t off, uint32_t val, int size);
 
@@ -116,6 +118,7 @@ private:
     bool monswitch_ = false;
     bool monswitch_reset_ = true;
     bool display_enable_ = false;
+    bool screen_off_ = false;
     uint16_t width_ = 0;
     uint16_t height_ = 0;
     uint32_t pitch_ = 0;

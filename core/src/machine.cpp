@@ -1,6 +1,8 @@
 #include "amiga/machine.hpp"
 
 #include <fstream>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 namespace amiga {
@@ -99,6 +101,7 @@ void Amiga500::set_model(AmigaModel model) {
     if (model == AmigaModel::A4000) {
         cpu_.set_cpu_model(M68k::CpuModel::M68030);
         rtg_enabled_ = true;
+        rtg_card_type_ = PicassoDevice::Model::PicassoIV;
     } else if (model == AmigaModel::A1200 || model == AmigaModel::CD32) {
         cpu_.set_cpu_model(M68k::CpuModel::M68EC020);
         rtg_enabled_ = false;
@@ -612,6 +615,12 @@ void Amiga500::step_frame() {
     }
     if (rtg_enabled_ && picasso_.active()) {
         picasso_.render_frame();
+    }
+    if (std::getenv("AMI_PICASSO_IV_TRACE") && rtg_card_type_ == PicassoDevice::Model::PicassoIV && picasso_.active() && picasso_.screen_off()) {
+        static unsigned blank_frames = 0;
+        if (++blank_frames % 100u == 1u) {
+            std::fprintf(stderr, "[PIV] blank frame pc=%08x sr=%04x irq=%d\n", cpu_.pc(), cpu_.sr(), picasso_.irq_active());
+        }
     }
     pcmcia_nic_.poll();
 }

@@ -552,6 +552,9 @@ uint16_t AmigaBus::read16(uint32_t addr) {
             return gayle_ide_->read16(a);
         }
     }
+    if (zorro_slots_supported() && picasso_ && picasso_->handles_read(a)) {
+        return picasso_->read16(a);
+    }
     if ((model_ == AmigaModel::A1200 || model_ == AmigaModel::A600) &&
         pcmcia_nic_ && pcmcia_nic_->inserted() &&
         !(fast_ram_mapped() && a >= fast_ram_base_ && a < fast_ram_base_ + fast_ram_.size())) {
@@ -561,9 +564,6 @@ uint16_t AmigaBus::read16(uint32_t addr) {
         if (a >= 0x600000u && a < 0xA00000u) {
             return pcmcia_nic_->read_io16(a - 0x600000u);
         }
-    }
-    if (zorro_slots_supported() && picasso_ && picasso_->handles_read(a)) {
-        return picasso_->read16(a);
     }
     if (zorro_slots_supported() && a2065_ && a2065_->handles_read(a)) {
         return a2065_->read16(a);
@@ -888,6 +888,21 @@ void AmigaBus::write16(uint32_t addr, uint16_t val) {
             return;
         }
     }
+    if (fast_ram_autoconfig_active() && is_zorro3_fast_ram() && a == 0xFF000044u) {
+        fast_ram_base_ = static_cast<uint32_t>(val) << 16;
+        fast_ram_configured_ = true;
+        return;
+    }
+    if (picasso_ && zorro_slots_supported() && picasso_->handles_autoconfig_write(a, model_ == AmigaModel::A4000) &&
+        model_ == AmigaModel::A4000 && a == 0xFF000044u) {
+        picasso_->write_autoconfig8(0x45u, static_cast<uint8_t>(val & 0xFFu), true);
+        picasso_->write_autoconfig8(0x44u, static_cast<uint8_t>(val >> 8), true);
+        return;
+    }
+    if (zorro_slots_supported() && picasso_ && picasso_->handles_write(a)) {
+        picasso_->write16(a, val, *this);
+        return;
+    }
     if ((model_ == AmigaModel::A1200 || model_ == AmigaModel::A600) &&
         pcmcia_nic_ && pcmcia_nic_->inserted() &&
         !(fast_ram_mapped() && a >= fast_ram_base_ && a < fast_ram_base_ + fast_ram_.size())) {
@@ -899,21 +914,6 @@ void AmigaBus::write16(uint32_t addr, uint16_t val) {
             pcmcia_nic_->write_io16(a - 0x600000u, val);
             return;
         }
-    }
-    if (fast_ram_autoconfig_active() && is_zorro3_fast_ram() && a == 0xFF000044u) {
-        fast_ram_base_ = static_cast<uint32_t>(val) << 16;
-        fast_ram_configured_ = true;
-        return;
-    }
-    if (picasso_ && zorro_slots_supported() && picasso_->handles_autoconfig_write(a, model_ == AmigaModel::A4000) &&
-        model_ == AmigaModel::A4000 && a == 0xFF000044u) {
-        picasso_->write_autoconfig8(0x44u, static_cast<uint8_t>(val >> 8), true);
-        picasso_->write_autoconfig8(0x45u, static_cast<uint8_t>(val & 0xFFu), true);
-        return;
-    }
-    if (zorro_slots_supported() && picasso_ && picasso_->handles_write(a)) {
-        picasso_->write16(a, val, *this);
-        return;
     }
     if (zorro_slots_supported() && a2065_ && a2065_->handles_write(a)) {
         a2065_->write16(a, val);

@@ -1404,7 +1404,35 @@ void test_picasso_ii_and_iv_hardware() {
         a1200.bus().write8(vram + cur_vram + 128u, 0x80u);  // plane 1 pixel 0 = 1 -> color1
         a1200.picasso().render_frame();
         EXPECT_EQ(a1200.picasso().framebuffer()[2u * 800u + 1u], 0xFF00FF00u);
+        a1200.bus().write8(regs + 0x03C4u, 0x10u);
+        EXPECT_EQ(a1200.bus().read8(regs + 0x03C5u), 0x00u);  // SR10 readback
+        a1200.bus().write8(regs + 0x03C4u, 0x11u);
+        EXPECT_EQ(a1200.bus().read8(regs + 0x03C5u), 0x00u);  // SR11 readback
         a1200.bus().write8(regs + 0x03C4u, 0x12u); a1200.bus().write8(regs + 0x03C5u, 0x00u);  // hide cursor
+
+        // GR2F dstskipleft=1 masks first pixel in CPU-to-VRAM ColorExpand
+        a1200.bus().write8(vram + 9600u, 0xAAu);
+        a1200.bus().write8(vram + 9601u, 0xBBu);
+        wr_gr(0x2Fu, 0x01u);  // dstskipleft = 1 pixel
+        wr_gr(0x00u, 0x00u); wr_gr(0x10u, 0x00u);  // BG = black
+        wr_gr(0x01u, 0x1Fu); wr_gr(0x11u, 0x00u);  // FG = blue (0x001F LE)
+        wr_gr(0x20u, 0x03u); wr_gr(0x21u, 0x00u);  // width - 1 = 3 (4 bytes = 2 px @ 16bpp)
+        wr_gr(0x22u, 0x00u); wr_gr(0x23u, 0x00u);  // height - 1 = 0
+        wr_gr(0x28u, 0x80u); wr_gr(0x29u, 0x25u); wr_gr(0x2Au, 0x00u);  // dst = 9600 (0x2580)
+        wr_gr(0x30u, 0x94u);  // color_expand | 16bpp | memsyssrc
+        wr_gr(0x31u, 0x02u);
+        a1200.bus().write32(vram, 0xC0000000u);  // bits 7,6 = 1 -> px 0 skipped, px 1 = FG
+        EXPECT_EQ(a1200.bus().read8(vram + 9600u), 0xAAu);
+        EXPECT_EQ(a1200.bus().read8(vram + 9601u), 0xBBu);
+        EXPECT_EQ(a1200.bus().read8(vram + 9602u), 0x1Fu);
+        EXPECT_EQ(a1200.bus().read8(vram + 9603u), 0x00u);
+        wr_gr(0x2Fu, 0x00u);
+
+        // CR09 bit 7 scan-doubling halves reported display height
+        a1200.bus().write8(regs + 0x03D4u, 0x09u); a1200.bus().write8(regs + 0x03D5u, 0x80u);
+        EXPECT_EQ(a1200.picasso().height(), 300);
+        a1200.bus().write8(regs + 0x03D4u, 0x09u); a1200.bus().write8(regs + 0x03D5u, 0x00u);
+        EXPECT_EQ(a1200.picasso().height(), 600);
 
         // Switch relay OFF via $9000 (idx 0x09)
         a1200.bus().write8(regs + 0x9000u, 0x00u);
@@ -1459,9 +1487,11 @@ void test_picasso_ii_and_iv_hardware() {
         EXPECT_EQ(a4000.picasso().width(), 640);
         EXPECT_EQ(a4000.picasso().height(), 480);
 
-        // Write 32-bit pixel 0x00112233 via PICASSOIV_VRAM1 (+$01000000, long-swapped) -> LE B=33, G=22, R=11, A=00
-        a4000.bus().write32(base + 0x01000000u, 0x00112233u);
-        EXPECT_EQ(a4000.bus().read32(base + 0x01000000u), 0x00112233u);
+        // PICASSOIV_VRAM1 is the direct aperture: bytes are B, G, R, A.
+        a4000.bus().write32(base + 0x01000000u, 0x33221100u);
+        EXPECT_EQ(a4000.bus().read32(base + 0x01000000u), 0x33221100u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800000u), 0x33u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800001u), 0x22u);
 
         a4000.picasso().render_frame();
         EXPECT_EQ(a4000.picasso().framebuffer()[0], 0xFF112233u);
@@ -1471,10 +1501,166 @@ void test_picasso_ii_and_iv_hardware() {
         a4000.bus().write8(base + 0x006003D5u, 0x10u);
         a4000.picasso().on_vblank();
         EXPECT_EQ(a4000.picasso().irq_active(), true);
+        // BLT autostart is a readable control bit, not an idle-status bit.
+        a4000.bus().write8(base + 0x006003CEu, 0x31u);
+        a4000.bus().write8(base + 0x006003CFu, 0x80u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x006003CFu) & 0x80u, 0x80u);
         EXPECT_EQ(a4000.bus().read8(base + 0x0408u), 0x80u);
         EXPECT_EQ(a4000.bus().read8(base + 0x006003C2u), 0x90u);
         a4000.bus().write8(base + 0x006003D5u, 0x00u);
         EXPECT_EQ(a4000.picasso().irq_active(), false);
+        // CR11 bit 5 and +$0408 write also clear pending IRQ
+        a4000.bus().write8(base + 0x006003D5u, 0x10u);
+        a4000.picasso().on_vblank();
+        EXPECT_EQ(a4000.picasso().irq_active(), true);
+        a4000.bus().write8(base + 0x006003D5u, 0x30u);
+        EXPECT_EQ(a4000.picasso().irq_active(), false);
+        a4000.bus().write8(base + 0x006003D5u, 0x10u);
+        a4000.picasso().on_vblank();
+        a4000.bus().write8(base + 0x006003CEu, 0x17u);
+        a4000.bus().write8(base + 0x006003CFu, 0x04u);
+        EXPECT_EQ(a4000.picasso().irq_active(), true);
+        a4000.bus().write8(base + 0x006003CFu, 0x00u);
+        a4000.picasso().on_vblank();
+        EXPECT_EQ(a4000.picasso().irq_active(), true);
+        a4000.bus().write8(base + 0x0408u, 0x00u);
+        EXPECT_EQ(a4000.picasso().irq_active(), false);
+        // Real Picasso IV startup trace: GR17=0x0c must not suppress CR11-enabled VBlank.
+        a4000.bus().write8(base + 0x006003CEu, 0x17u);
+        a4000.bus().write8(base + 0x006003CFu, 0x0cu);
+        a4000.bus().write8(base + 0x006003D4u, 0x11u);
+        a4000.bus().write8(base + 0x006003D5u, 0x19u);
+        a4000.picasso().on_vblank();
+        EXPECT_EQ(a4000.picasso().irq_active(), true);
+
+        // Picasso IV VRAM2 unswapped (+$00800000) vs 16-bit word-swapped (+$00C00000)
+        a4000.bus().write8(base + 0x00800004u, 0xABu);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800004u), 0xABu);
+        a4000.bus().write32(base + 0x00C00008u, 0x11223344u);
+        EXPECT_EQ(a4000.bus().read32(base + 0x00C00008u), 0x11223344u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800008u), 0x22u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800009u), 0x11u);
+
+        // PCI BAR0/BAR1 size probing (0xFFFFFFFF) and MMIO readback
+        a4000.bus().write32(base + 0x00401010u, 0xFFFFFFFFu);
+        EXPECT_EQ(a4000.bus().read32(base + 0x00401010u), 0xFE000000u);
+        a4000.bus().write32(base + 0x00401014u, 0xFFFFFFFFu);
+        EXPECT_EQ(a4000.bus().read32(base + 0x00401014u), 0xFFFF8000u);
+        a4000.bus().write32(base + 0x00401014u, 0x00200000u);
+        a4000.bus().write8(base + 0x0000u, 0x06u);  // enable MMIO (bit 2) & disable AutoMem (bit 1)
+        a4000.bus().write8(base + 0x00200004u, 0x5Au);  // MMIO write to blt_fg_
+        EXPECT_EQ(a4000.bus().read8(base + 0x00200004u), 0x5Au);
+
+        // GD5446 MMIO: 0x17 is GR2F and 0x18 is GR30 (not the next byte).
+        const uint32_t mmio = base + 0x00200000u;
+        a4000.bus().write8(mmio + 0x17u, 0u);
+        a4000.bus().write8(mmio + 0x18u, 0xC0u);
+        EXPECT_EQ(a4000.bus().read8(mmio + 0x18u), 0xC0u);
+        a4000.bus().write8(mmio + 0x1Au, 0x0Du);
+        a4000.bus().write8(mmio + 0x1Bu, 0x04u);
+        a4000.bus().write8(mmio + 0x08u, 3u);
+        a4000.bus().write8(mmio + 0x09u, 0u);
+        a4000.bus().write8(mmio + 0x0Au, 0u);
+        a4000.bus().write8(mmio + 0x0Bu, 0u);
+        a4000.bus().write8(mmio + 0x0Cu, 4u);
+        a4000.bus().write8(mmio + 0x0Du, 0u);
+        a4000.bus().write8(mmio + 0x10u, 0x40u);
+        a4000.bus().write8(mmio + 0x11u, 0u);
+        a4000.bus().write8(mmio + 0x12u, 0u);  // autostart
+        for (uint32_t i = 0; i < 4u; ++i) {
+            EXPECT_EQ(a4000.bus().read8(base + 0x00800040u + i), 0x5Au);
+        }
+        // GR2F bits 4:3 extend the left mask only in packed 24-bit mode.
+        a4000.bus().write8(base + 0x00800100u, 0x80u);
+        a4000.bus().write8(base + 0x00800200u, 0x11u);
+        a4000.bus().write8(mmio + 0x04u, 0xA5u);
+        a4000.bus().write8(mmio + 0x17u, 0x18u);
+        a4000.bus().write8(mmio + 0x18u, 0x88u);
+        a4000.bus().write8(mmio + 0x1Bu, 0u);
+        a4000.bus().write8(mmio + 0x08u, 0u);
+        a4000.bus().write8(mmio + 0x14u, 0u);
+        a4000.bus().write8(mmio + 0x15u, 1u);
+        a4000.bus().write8(mmio + 0x16u, 0u);
+        a4000.bus().write8(mmio + 0x10u, 0u);
+        a4000.bus().write8(mmio + 0x11u, 2u);
+        a4000.bus().write8(mmio + 0x12u, 0u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800200u), 0xA5u);
+
+        // The driver uploads monochrome glyphs as longwords through VRAM1.
+        // Two 9-pixel rows exercise byte order across a 32-bit boundary.
+        a4000.bus().write32(base + 0x01000300u, 0x80804080u);
+        a4000.bus().write8(mmio + 0x17u, 0u);
+        a4000.bus().write8(mmio + 0x18u, 0x80u);
+        a4000.bus().write8(mmio + 0x1Bu, 0u);
+        a4000.bus().write8(mmio + 0x08u, 8u);
+        a4000.bus().write8(mmio + 0x0Au, 1u);
+        a4000.bus().write8(mmio + 0x0Cu, 16u);
+        a4000.bus().write8(mmio + 0x14u, 0u);
+        a4000.bus().write8(mmio + 0x15u, 3u);
+        a4000.bus().write8(mmio + 0x16u, 0u);
+        a4000.bus().write8(mmio + 0x10u, 0u);
+        a4000.bus().write8(mmio + 0x11u, 5u);
+        a4000.bus().write8(mmio + 0x12u, 0u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800500u), 0xA5u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800501u), 0u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800508u), 0xA5u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800510u), 0u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800511u), 0xA5u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800518u), 0xA5u);
+        a4000.bus().write8(mmio + 0x05u, 0x5Au);
+        a4000.bus().write8(mmio + 0x18u, 0x90u);
+        a4000.bus().write8(mmio + 0x08u, 17u);
+        a4000.bus().write8(mmio + 0x0Cu, 32u);
+        a4000.bus().write8(mmio + 0x11u, 6u);
+        a4000.bus().write8(mmio + 0x12u, 0u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800600u), 0xA5u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800601u), 0x5Au);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800602u), 0u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800620u), 0u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800622u), 0xA5u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800623u), 0x5Au);
+        a4000.bus().write8(mmio + 0x0Au, 0u);
+
+        // Inverted transparent expansion draws foreground for zero bits.
+        a4000.bus().write8(base + 0x00800300u, 0x40u);
+        for (uint32_t i = 0; i < 6u; ++i)
+            a4000.bus().write8(base + 0x00800400u + i, 0x11u);
+        a4000.bus().write8(mmio + 0x04u, 0xAAu);
+        a4000.bus().write8(mmio + 0x05u, 0x77u);
+        a4000.bus().write8(mmio + 0x06u, 0x55u);
+        a4000.bus().write8(mmio + 0x17u, 0u);
+        a4000.bus().write8(mmio + 0x18u, 0xA8u);
+        a4000.bus().write8(mmio + 0x1Bu, 0x02u);
+        a4000.bus().write8(mmio + 0x08u, 5u);
+        a4000.bus().write8(mmio + 0x14u, 0u);
+        a4000.bus().write8(mmio + 0x15u, 3u);
+        a4000.bus().write8(mmio + 0x16u, 0u);
+        a4000.bus().write8(mmio + 0x10u, 0u);
+        a4000.bus().write8(mmio + 0x11u, 4u);
+        a4000.bus().write8(mmio + 0x12u, 0u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800400u), 0xAAu);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800401u), 0x77u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800402u), 0x55u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x00800403u), 0x11u);
+
+        // AutoMem/Flash ROM takes priority over 0x0404 when p4_bank_ bit 1 is clear
+        std::vector<uint8_t> fake_rom(16384u, 0x00u);
+        fake_rom[256u + 0x0102u] = 0x5Au;  // maps to p4_automem_[0x0200 + 2 * 0x0102] = p4_automem_[0x0404]
+        EXPECT_EQ(a4000.picasso().load_p4_rom(fake_rom.data(), fake_rom.size()), true);
+        a4000.bus().write8(base + 0x0404u, 0x01u);  // switch native PAL so 0x0404 reg != 0x5A
+        a4000.bus().write8(base + 0x0000u, 0x04u);  // clear p4_bank_ bit 1 (AutoMem ON)
+        EXPECT_EQ(a4000.bus().read8(base + 0x0404u), 0x5Au);
+
+        // 16-bit write to p4_bank_ (0x0000) and FLIFI (0x0404) uses MSB byte lane
+        a4000.bus().write16(base + 0x0000u, 0x0600u);  // disable AutoMem (bit 1), enable MMIO (bit 2)
+        EXPECT_EQ(a4000.bus().read16(base + 0x0000u), 0x0600u);
+        a4000.bus().write16(base + 0x0404u, 0x0001u);  // MSB=0x00 -> FLIFI RTG ON
+        EXPECT_EQ(a4000.picasso().active(), true);
+
+        // MMIO write must not clobber VGA 0x03CE (gr_index_)
+        a4000.bus().write8(base + 0x006003CEu, 0x05u);
+        a4000.bus().write32(base + 0x00200000u, 0x12345678u);
+        EXPECT_EQ(a4000.bus().read8(base + 0x006003CEu), 0x05u);
     }
 }
 

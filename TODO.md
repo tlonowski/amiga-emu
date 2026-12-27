@@ -78,3 +78,4 @@
 - [ ] **Amiga 2000 (1987) / A500+ (1991):** profil dużej obudowy Zorro II (`68000` + `OCS`/`ECS`, RTC `$DC0000`, wielokartowe sloty Zorro II) oraz wariant `A500+` (`ECS` + 1 MB Chip RAM + KS 2.04).
 - [ ] **Commodore CDTV (1991):** baza A500 (`68000` + `OCS`) + kontroler CD **DMAC / Matsushita** + układ **6525 Triport** (pilot IR i panel przedni) + `CDTV Extended ROM`.
 - [ ] **Amiga 3000 (1990):** `68030` + `68882` + chipset **ECS** (`Super Agnus` / `Super Denise`) + pamięć `Ramsey` / `Super Buster` + wbudowany kontroler **SCSI (`WD33C93` + `SuperDMAC`)** pod `$DD0000`.
+ 

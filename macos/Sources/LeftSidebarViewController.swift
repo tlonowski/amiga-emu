@@ -462,11 +462,13 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
             return
         }
         let lockToNoneOr4MB = (selectedModel == .a600 || selectedModel == .a1200) && currentPcmciaNetState
+        let lock8MBForPicasso = (selectedModel == .a1200) && ((profiles[.a1200]?.rtgCardMode ?? -1) >= 0)
         if seg.segmentCount >= 4 {
             seg.setEnabled(true, forSegment: 0)                  // Brak
             seg.setEnabled(!lockToNoneOr4MB, forSegment: 1)     // 2 MB
             seg.setEnabled(true, forSegment: 2)                  // 4 MB
-            seg.setEnabled(!lockToNoneOr4MB, forSegment: 3)     // 8 MB
+            // Zorro II has 8 MB total ($200000-$9FFFFF), so 8 MB Fast RAM leaves no room for Picasso II's 2 MB VRAM.
+            seg.setEnabled(!lockToNoneOr4MB && !lock8MBForPicasso, forSegment: 3)
         }
         if lockToNoneOr4MB, let p = profiles[selectedModel] {
             let ramValues = [0, 2, 4, 8]
@@ -1197,6 +1199,7 @@ final class LeftSidebarViewController: NSViewController, NSTableViewDataSource, 
         let idx = sender.selectedSegment
         guard idx >= 0 && idx < rtgValues.count, let p = profiles[selectedModel] else { return }
         delegate?.sidebarDidChangeRtgCardMode(rtgValues[idx], for: p)
+        updateFastRamSegments()
     }
 
     @objc private func onApplyClicked() {
