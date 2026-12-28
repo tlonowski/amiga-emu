@@ -851,7 +851,7 @@ void PicassoDevice::vga_write8(uint16_t port, uint8_t val) {
                     intreq_ = false;
                 }
                 if (idx == 0x01u || idx == 0x07u || idx == 0x09u || idx == 0x0Cu || idx == 0x0Du ||
-                    idx == 0x12u || idx == 0x13u || idx == 0x1Au || idx == 0x1Bu ||
+                    idx == 0x12u || idx == 0x13u || idx == 0x17u || idx == 0x1Au || idx == 0x1Bu ||
                     idx == 0x1Du) {
                     update_display_mode();
                 } else if (idx == 0x51u && model_ == Model::PicassoIV) {
@@ -860,7 +860,7 @@ void PicassoDevice::vga_write8(uint16_t port, uint8_t val) {
                     update_display_mode();
                 }
                 if (model_ == Model::PicassoIV && p4_trace_enabled() &&
-                    (idx == 0x01u || idx == 0x07u || idx == 0x09u || idx == 0x11u || idx == 0x12u || idx == 0x13u || idx == 0x1bu || idx == 0x51u)) {
+                    (idx == 0x01u || idx == 0x07u || idx == 0x09u || idx == 0x11u || idx == 0x12u || idx == 0x13u || idx == 0x17u || idx == 0x1bu || idx == 0x51u)) {
                     std::fprintf(stderr, "[PIV] CR%02x=%02x mode=%ux%u switch=%d active=%d\n", idx, val, width_, height_, monswitch_, active());
                 }
             }
@@ -975,6 +975,12 @@ void PicassoDevice::update_display_mode() {
     if (cr_[0x07u] & 0x02u) vde |= 0x100u;
     if (cr_[0x07u] & 0x40u) vde |= 0x200u;
     uint32_t h = vde + 1u;
+    if ((cr_[0x17u] & 0x04u) != 0u) {
+        h *= 2u;
+    }
+    if ((cr_[0x1Au] & 0x01u) != 0u) {
+        h *= 2u;
+    }
     if ((cr_[0x09u] & 0x80u) != 0u && h >= 128u) {
         h >>= 1;
     }

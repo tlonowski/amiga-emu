@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/tlonowski/amiga-emu/actions/workflows/ci.yml/badge.svg)](https://github.com/tlonowski/amiga-emu/actions/workflows/ci.yml)
 
-**Version:** `1.5.2`
+**Version:** `1.5.3`
 
 Native Amiga emulator for **macOS** (Apple Silicon & Intel) and **iOS** (via the companion `amiga-emu-ios` frontend) written in **C++20** (`AmigaCore`) and **Swift / AppKit / Metal** (`AmigaEmuApp`), licensed under the **GNU General Public License v3.0 (GPL-3.0)**.
 

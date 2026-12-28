@@ -439,6 +439,26 @@ void test_rtc_clock_dc0000() {
     EXPECT_EQ(a4000.bus().read8(0x00DC0007u) & 0x0Fu, 0x05u);
     EXPECT_EQ(a4000.bus().read8(0x00DC000Bu) & 0x0Fu, 0x0Cu);
 
+    // RP5C01 Bank 1 detection probe (Kickstart 3.1 battclock.resource)
+    a4000.bus().write8(0x00DC0037u, 0x09u);  // Bank 1, TIMER EN = 1
+    a4000.bus().write8(0x00DC0033u, 0x05u);  // reg 0xC is unused on RP5C01 -> must read 0
+    EXPECT_EQ(a4000.bus().read8(0x00DC0033u) & 0x0Fu, 0x00u);
+    EXPECT_EQ(a4000.bus().read8(0x00DC002Bu) & 0x0Fu, 0x01u);  // reg 0xA 24h flag
+
+    // ALARM RESET clears alarm regs (0x2..0x8) without clearing 24h flag (0xA)
+    a4000.bus().write8(0x00DC000Bu, 0x07u);  // alarm reg 0x2
+    EXPECT_EQ(a4000.bus().read8(0x00DC000Bu) & 0x0Fu, 0x07u);
+    a4000.bus().write8(0x00DC003Fu, 0x01u);  // ALARM RESET strobe
+    EXPECT_EQ(a4000.bus().read8(0x00DC000Bu) & 0x0Fu, 0x00u);
+    EXPECT_EQ(a4000.bus().read8(0x00DC002Bu) & 0x0Fu, 0x01u);
+
+    // Atomic freeze on Bank 0 (TIMER EN = 0) still exposes valid host RTC month
+    a4000.bus().write8(0x00DC0037u, 0x00u);
+    const uint8_t fm1 = a4000.bus().read8(0x00DC0027u) & 0x0Fu;
+    const uint8_t fm10 = a4000.bus().read8(0x00DC002Bu) & 0x0Fu;
+    EXPECT_EQ(static_cast<uint8_t>(fm10 * 10u + fm1), month);
+    a4000.bus().write8(0x00DC0037u, 0x08u);  // restore TIMER EN = 1
+
     // 3. MSM6242B HOLD latch + A600 & A1200 host RTC sync
     a500.bus().write8(0x00DC0037u, 0x01u);  // HOLD=1
     EXPECT_EQ(a500.bus().read8(0x00DC0037u) & 0x01u, 0x01u);
@@ -1485,6 +1505,30 @@ void test_picasso_ii_and_iv_hardware() {
 
         EXPECT_EQ(a4000.picasso().active(), true);
         EXPECT_EQ(a4000.picasso().width(), 640);
+        EXPECT_EQ(a4000.picasso().height(), 480);
+
+        // CR17 bit 2 doubles vertical timing, including display end.
+        a4000.bus().write8(base + 0x006003D4u, 0x17u);
+        a4000.bus().write8(base + 0x006003D5u, 0x04u);
+        EXPECT_EQ(a4000.picasso().height(), 960);
+        a4000.bus().write8(base + 0x006003D5u, 0x00u);
+        EXPECT_EQ(a4000.picasso().height(), 480);
+        // 1280 x 1024 interlaced: 512 visible lines per field.
+        a4000.bus().write8(base + 0x006003D4u, 0x01u); a4000.bus().write8(base + 0x006003D5u, 159u);
+        a4000.bus().write8(base + 0x006003D4u, 0x12u); a4000.bus().write8(base + 0x006003D5u, 0xffu);
+        a4000.bus().write8(base + 0x006003D4u, 0x07u); a4000.bus().write8(base + 0x006003D5u, 0xbau);
+        a4000.bus().write8(base + 0x006003D4u, 0x1au); a4000.bus().write8(base + 0x006003D5u, 0x01u);
+        EXPECT_EQ(a4000.picasso().width(), 1280);
+        EXPECT_EQ(a4000.picasso().height(), 1024);
+        a4000.bus().write8(base + 0x006003D5u, 0u);
+        a4000.bus().write8(base + 0x006003D4u, 0x01u); a4000.bus().write8(base + 0x006003D5u, 79u);
+        a4000.bus().write8(base + 0x006003D4u, 0x12u); a4000.bus().write8(base + 0x006003D5u, 0xdfu);
+        a4000.bus().write8(base + 0x006003D4u, 0x07u); a4000.bus().write8(base + 0x006003D5u, 0x02u);
+        // Interlace timings count a field; both fields form the image.
+        a4000.bus().write8(base + 0x006003D4u, 0x1Au);
+        a4000.bus().write8(base + 0x006003D5u, 0x01u);
+        EXPECT_EQ(a4000.picasso().height(), 960);
+        a4000.bus().write8(base + 0x006003D5u, 0x00u);
         EXPECT_EQ(a4000.picasso().height(), 480);
 
         // PICASSOIV_VRAM1 is the direct aperture: bytes are B, G, R, A.

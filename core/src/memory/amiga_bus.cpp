@@ -1034,9 +1034,7 @@ uint8_t AmigaBus::read_rtc8(uint32_t addr) const {
     }
     const uint8_t reg = static_cast<uint8_t>((addr >> 2) & 0x0Fu);
 
-    std::time_t now = (model_ != AmigaModel::A4000 && rtc_hold_active_)
-                          ? rtc_hold_time_
-                          : std::time(nullptr);
+    std::time_t now = rtc_hold_active_ ? rtc_hold_time_ : std::time(nullptr);
     std::tm tm_val{};
     // localtime_r avoids races with host threads using libc's static tm buffer.
     localtime_r(&now, &tm_val);
@@ -1077,12 +1075,21 @@ uint8_t AmigaBus::read_rtc8(uint32_t addr) const {
                     default: break;
                 }
             } else if (bank == 1u) {
-                if (reg == 0xAu) {
-                    nib = rtc_24h_ ? 0x01u : 0x00u;
-                } else if (reg == 0xBu) {
-                    nib = static_cast<uint8_t>((tm_val.tm_year + 1900) & 3);
-                } else {
-                    nib = rtc_bank1_[reg] & 0x0Fu;
+                switch (reg) {
+                    case 0x0: nib = rtc_bank1_[0x0] & 0x07u; break;  // Clock Output
+                    case 0x1: nib = 0x00u; break;                    // Adjust (write-only)
+                    case 0x2: nib = rtc_bank1_[0x2] & 0x0Fu; break;  // Alarm 1-minute
+                    case 0x3: nib = rtc_bank1_[0x3] & 0x07u; break;  // Alarm 10-minute
+                    case 0x4: nib = rtc_bank1_[0x4] & 0x0Fu; break;  // Alarm 1-hour
+                    case 0x5: nib = rtc_bank1_[0x5] & 0x03u; break;  // Alarm 10-hour
+                    case 0x6: nib = rtc_bank1_[0x6] & 0x07u; break;  // Alarm day-of-week
+                    case 0x7: nib = rtc_bank1_[0x7] & 0x0Fu; break;  // Alarm 1-day
+                    case 0x8: nib = rtc_bank1_[0x8] & 0x03u; break;  // Alarm 10-day
+                    case 0x9: nib = 0x00u; break;                    // Unused
+                    case 0xA: nib = rtc_24h_ ? 0x01u : 0x00u; break; // 12/24-hour mode
+                    case 0xB: nib = static_cast<uint8_t>((tm_val.tm_year + 1900) & 3); break;  // Leap year
+                    case 0xC: nib = 0x00u; break;                    // Unused (RP5C01 vs MSM6242B probe)
+                    default: break;
                 }
             } else {
                 nib = rtc_nvram_[(bank - 2u) & 1u][reg] & 0x0Fu;
@@ -1122,21 +1129,43 @@ void AmigaBus::write_rtc8(uint32_t addr, uint8_t val) {
 
     if (model_ == AmigaModel::A4000) {
         if (reg == 0xDu) {
+            const bool prev_timer_en = (rtc_ctrl_d_ & 0x08u) != 0u;
+            const bool new_timer_en = (nib & 0x08u) != 0u;
+            if (prev_timer_en && !new_timer_en) {
+                rtc_hold_time_ = std::time(nullptr);
+                rtc_hold_active_ = true;
+            } else if (new_timer_en) {
+                rtc_hold_active_ = false;
+            }
             rtc_ctrl_d_ = nib;
         } else if (reg == 0xEu) {
             rtc_ctrl_e_ = nib;
         } else if (reg == 0xFu) {
             if ((nib & 0x01u) != 0u) {
-                rtc_bank1_.fill(0);
+                for (uint8_t r = 0x2u; r <= 0x8u; ++r) {
+                    rtc_bank1_[r] = 0u;
+                }
             }
             rtc_ctrl_f_ = nib & 0x0Cu;
         } else {
             const uint8_t bank = rtc_ctrl_d_ & 0x03u;
             if (bank == 1u) {
-                if (reg == 0xAu) {
-                    rtc_24h_ = (nib & 0x01u) != 0u;
+                switch (reg) {
+                    case 0x0: rtc_bank1_[0x0] = nib & 0x07u; break;
+                    case 0x2: rtc_bank1_[0x2] = nib & 0x0Fu; break;
+                    case 0x3: rtc_bank1_[0x3] = nib & 0x07u; break;
+                    case 0x4: rtc_bank1_[0x4] = nib & 0x0Fu; break;
+                    case 0x5: rtc_bank1_[0x5] = nib & 0x03u; break;
+                    case 0x6: rtc_bank1_[0x6] = nib & 0x07u; break;
+                    case 0x7: rtc_bank1_[0x7] = nib & 0x0Fu; break;
+                    case 0x8: rtc_bank1_[0x8] = nib & 0x03u; break;
+                    case 0xA:
+                        rtc_24h_ = (nib & 0x01u) != 0u;
+                        rtc_bank1_[0xA] = nib & 0x01u;
+                        break;
+                    case 0xB: rtc_bank1_[0xB] = nib & 0x03u; break;
+                    default: break;  // Ignore writes to 0x1, 0x9, 0xC
                 }
-                rtc_bank1_[reg] = nib;
             } else if (bank >= 2u) {
                 rtc_nvram_[(bank - 2u) & 1u][reg] = nib;
             }
