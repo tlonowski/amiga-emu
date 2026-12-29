@@ -11,6 +11,7 @@ protocol RightDiskBrowserDelegate: AnyObject {
     func diskBrowserDidRequestPickCD()
     func diskBrowserDidSelectMountedISO(path: String?, volumeName: String?)
     func diskBrowserDidRequestBlankDisk(unit: Int)
+    func diskBrowserDidDeleteDiskImage(_ path: String)
 }
 
 private final class DiskTreeNode {
@@ -52,7 +53,7 @@ private final class DiskTreeNode {
     }
 }
 
-final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldDelegate {
+final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldDelegate, NSMenuDelegate {
     weak var delegate: RightDiskBrowserDelegate?
 
     private var allItems: [DiskImageItem] = []
@@ -121,6 +122,9 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
         outlineView.delegate = self
         outlineView.target = self
         outlineView.doubleAction = #selector(onDoubleClick)
+        let ctxMenu = NSMenu()
+        ctxMenu.delegate = self
+        outlineView.menu = ctxMenu
 
         let scroll = NSScrollView()
         scroll.drawsBackground = false
@@ -655,15 +659,20 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
         cell.addSubview(icon)
         cell.addSubview(title)
 
-        if node.isSnapshot, let snapPath = node.path {
-            let delBtn = NSButton(title: "", target: self, action: #selector(onDeleteSnapshotClicked(_:)))
+        let isFloppyImage = !node.isFolder && !node.isWHDLoad && !node.isCDImage && !node.isSnapshot
+        if (node.isSnapshot || isFloppyImage), let itemPath = node.path {
+            let delBtn = NSButton(title: "", target: self, action: #selector(onDeleteItemClicked(_:)))
             delBtn.isBordered = false
             delBtn.bezelStyle = .inline
-            delBtn.image = NSImage(systemSymbolName: "minus.circle.fill", accessibilityDescription: L10n.t("Usuń zapis", "Delete save"))
+            let symbol = node.isSnapshot ? "minus.circle.fill" : "trash"
+            let tip = node.isSnapshot
+                ? L10n.t("Usuń ten zapis (.arf)", "Delete this save (.arf)")
+                : L10n.t("Przenieś obraz dyskietki do Kosza", "Move disk image to Trash")
+            delBtn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
             delBtn.imagePosition = .imageOnly
-            delBtn.contentTintColor = MonokaiTheme.pink.withAlphaComponent(0.85)
-            delBtn.toolTip = L10n.t("Usuń ten zapis (.arf)", "Delete this save (.arf)")
-            delBtn.identifier = NSUserInterfaceItemIdentifier(snapPath)
+            delBtn.contentTintColor = (node.isSnapshot ? MonokaiTheme.pink : MonokaiTheme.orange).withAlphaComponent(0.75)
+            delBtn.toolTip = tip
+            delBtn.identifier = NSUserInterfaceItemIdentifier(itemPath)
             delBtn.translatesAutoresizingMaskIntoConstraints = false
             cell.addSubview(delBtn)
 
@@ -697,14 +706,77 @@ final class RightDiskBrowserViewController: NSViewController, NSOutlineViewDataS
         return cell
     }
 
-    @objc private func onDeleteSnapshotClicked(_ sender: NSButton) {
+    // MARK: - Context Menu & Deletion
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let clickedRow = outlineView.clickedRow
+        guard clickedRow >= 0, let node = outlineView.item(atRow: clickedRow) as? DiskTreeNode,
+              !node.isFolder, let path = node.path else {
+            return
+        }
+        let revealItem = NSMenuItem(
+            title: L10n.t("Pokaż w Finderze", "Reveal in Finder"),
+            action: #selector(onRevealInFinder(_:)),
+            keyEquivalent: ""
+        )
+        revealItem.target = self
+        revealItem.representedObject = path
+        menu.addItem(revealItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let deleteTitle = node.isSnapshot
+            ? L10n.t("Usuń ten zapis (.arf)", "Delete this save (.arf)")
+            : L10n.t("Przenieś do Kosza…", "Move to Trash…")
+        let deleteItem = NSMenuItem(
+            title: deleteTitle,
+            action: #selector(onDeleteMenuItem(_:)),
+            keyEquivalent: ""
+        )
+        deleteItem.target = self
+        deleteItem.representedObject = path
+        menu.addItem(deleteItem)
+    }
+
+    @objc private func onRevealInFinder(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String, !path.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    @objc private func onDeleteMenuItem(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String, !path.isEmpty else { return }
+        deleteItem(at: path)
+    }
+
+    @objc private func onDeleteItemClicked(_ sender: NSButton) {
         guard let path = sender.identifier?.rawValue, !path.isEmpty else { return }
+        deleteItem(at: path)
+    }
+
+    private func deleteItem(at path: String) {
         let url = URL(fileURLWithPath: path)
+        let isSnapshot = url.pathExtension.lowercased() == "arf"
+        if !isSnapshot {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L10n.t("Usunąć obraz dyskietki?", "Delete disk image?")
+            alert.informativeText = L10n.t(
+                "Plik „\(url.lastPathComponent)” zostanie przeniesiony do Kosza. Jeśli jest włożony do napędu, zostanie najpierw wysunięty.",
+                "“\(url.lastPathComponent)” will be moved to Trash. If currently mounted, it will be ejected first."
+            )
+            alert.addButton(withTitle: L10n.t("Przenieś do Kosza", "Move to Trash"))
+            alert.addButton(withTitle: L10n.t("Anuluj", "Cancel"))
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        delegate?.diskBrowserDidDeleteDiskImage(path)
         let fm = FileManager.default
         if (try? fm.trashItem(at: url, resultingItemURL: nil)) == nil {
             try? fm.removeItem(at: url)
         }
         reloadLibrary()
-        expandSavesFolder()
+        if isSnapshot {
+            expandSavesFolder()
+        }
     }
 }

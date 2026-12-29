@@ -2404,10 +2404,19 @@ void CustomChips::tick_audio(uint32_t cpu_cycles) {
         }
       }
       floppy_step_env_ = 0.0f;
+      floppy_step_body_env_ = 0.0f;
+      floppy_step_age_ = 0xFFFFu;
       floppy_motor_env_ = 0.0f;
+      floppy_motor_rpm_ = 0.0f;
+      floppy_motor_startup_env_ = 0.0f;
+      floppy_prev_motor_ = false;
+      floppy_mode_re_.fill(0.0f);
+      floppy_mode_im_.fill(0.0f);
+      floppy_out_hp_prev_in_ = 0.0f;
+      floppy_out_hp_prev_out_ = 0.0f;
     } else {
       bool any_step = false;
-      uint8_t step_cyl = 0;
+      uint8_t step_cyl = floppy_prev_cyl_;
       bool step_has_disk = false;
       bool any_motor_with_disk = false;
       for (FloppyDrive *f : floppies_) {
@@ -2422,44 +2431,182 @@ void CustomChips::tick_audio(uint32_t cpu_cycles) {
           any_motor_with_disk = true;
         }
       }
-      if (any_step) {
-        floppy_step_env_ = 1.0f;
-        floppy_step_phase_ = 0.0f;
-        floppy_step_freq_ = 155.0f + static_cast<float>(step_cyl & 15u) * 2.5f;
-        floppy_step_gain_ = step_has_disk ? 0.14f : 0.07f;
-      }
-      const float target_motor = any_motor_with_disk ? 1.0f : 0.0f;
-      floppy_motor_env_ += (target_motor - floppy_motor_env_) * 0.004f;
 
+      // Deterministic PRNG for organic micro-variation and friction noise
       floppy_noise_rng_ = floppy_noise_rng_ * 1664525u + 1013904223u;
       const float noise =
           static_cast<float>(static_cast<int32_t>(floppy_noise_rng_ >> 16) -
                              32768) /
           32768.0f;
 
-      if (floppy_step_env_ > 0.001f) {
-        floppy_step_phase_ += floppy_step_freq_ / 48000.0f;
-        if (floppy_step_phase_ >= 1.0f)
-          floppy_step_phase_ -= 1.0f;
-        const float tri = (floppy_step_phase_ < 0.5f)
-                              ? (4.0f * floppy_step_phase_ - 1.0f)
-                              : (3.0f - 4.0f * floppy_step_phase_);
-        const float click =
-            (floppy_step_env_ > 0.72f) ? (noise * 0.55f) : (noise * 0.12f);
-        floppy_sample +=
-            (tri * 0.75f + click) * floppy_step_env_ * floppy_step_gain_;
-        floppy_step_env_ *= 0.9915f;
+      // Shaped noise banks (no raw white hiss):
+      // - bearing/friction band-limited noise (~350-1600 Hz)
+      // - crisp metallic tick sheen (~3400-6000 Hz)
+      floppy_noise_lp1_ += 0.22f * (noise - floppy_noise_lp1_);
+      floppy_noise_lp2_ += 0.085f * (floppy_noise_lp1_ - floppy_noise_lp2_);
+      const float bear_noise = floppy_noise_lp1_ - floppy_noise_lp2_;
+      floppy_noise_hp_out_ =
+          0.74f * (floppy_noise_hp_out_ + noise - floppy_noise_hp_prev_);
+      floppy_noise_hp_prev_ = noise;
+      floppy_tick_bp_ += 0.56f * (floppy_noise_hp_out_ - floppy_tick_bp_);
+      const float tick_noise = floppy_tick_bp_ - floppy_tick_bp_prev_ * 0.20f;
+      floppy_tick_bp_prev_ = floppy_tick_bp_;
+
+      if (any_step) {
+        const float dir = (step_cyl >= floppy_prev_cyl_) ? 1.0f : -1.0f;
+        const bool rapid_step = (floppy_step_age_ < 1200u); // < 25 ms since last step
+        floppy_prev_cyl_ = step_cyl;
+        floppy_step_dir_ = dir;
+        floppy_step_cyl_norm_ =
+            std::clamp(static_cast<float>(step_cyl) / 79.0f, 0.0f, 1.0f);
+        floppy_step_has_disk_ = step_has_disk;
+        floppy_step_age_ = 0u;
+        ++floppy_step_counter_;
+        // Organic micro-variation for isolated seeks, zero jitter for rapid
+        // stepper-motor tunes (e.g. DriveMusic) so pitch stays clean and true.
+        if (rapid_step) {
+          floppy_step_var_ = 1.0f;
+        } else {
+          const float jitter =
+              static_cast<float>(static_cast<int32_t>(floppy_noise_rng_ & 0xFFu) -
+                                 128) /
+              128.0f;
+          floppy_step_var_ = 1.0f + jitter * 0.025f;
+        }
+
+        // Dry, tight A1200 floppy click (strongly damped modes so there is no
+        // hollow "well" resonance — crisp broadband mechanical tick in front):
+        const float pitch_shift =
+            floppy_step_var_ * (1.0f + (floppy_step_cyl_norm_ - 0.5f) * 0.06f +
+                                (dir > 0.0f ? 0.01f : -0.01f));
+        const float freqs[5] = {
+            (step_has_disk ? 175.0f : 195.0f) * floppy_step_var_,
+            (step_has_disk ? 410.0f : 450.0f) * floppy_step_var_,
+            (step_has_disk ? 1480.0f : 1620.0f) * pitch_shift,
+            (step_has_disk ? 2450.0f : 2650.0f) * pitch_shift,
+            (step_has_disk ? 3850.0f : 4150.0f) * pitch_shift,
+        };
+        // Heavily damped decays (~0.8-2.0 ms) eliminate the hollow tubular ring
+        const float decays[5] = {
+            rapid_step ? 0.98200f : (step_has_disk ? 0.98900f : 0.98750f),
+            rapid_step ? 0.98400f : (step_has_disk ? 0.99000f : 0.98850f),
+            rapid_step ? 0.98400f : (step_has_disk ? 0.99000f : 0.98850f),
+            rapid_step ? 0.98100f : (step_has_disk ? 0.98750f : 0.98600f),
+            rapid_step ? 0.97800f : (step_has_disk ? 0.98500f : 0.98350f),
+        };
+        constexpr float kTwoPiOverSr = 6.28318530718f / 48000.0f;
+        for (int i = 0; i < 5; ++i) {
+          const float w = freqs[i] * kTwoPiOverSr;
+          floppy_mode_cos_[i] = std::cos(w);
+          floppy_mode_sin_[i] = std::sin(w);
+          floppy_mode_decay_[i] = decays[i];
+        }
+        // Subtle modal coloration underneath a dry mechanical impulse
+        const float drive_amp = step_has_disk ? 1.0f : 0.72f;
+        const float carry = rapid_step ? 0.0f : 0.05f;
+        floppy_mode_re_[0] = floppy_mode_re_[0] * carry + 0.008f * drive_amp;
+        floppy_mode_re_[1] = floppy_mode_re_[1] * carry + 0.015f * drive_amp;
+        floppy_mode_re_[2] = floppy_mode_re_[2] * carry + 0.068f * drive_amp;
+        floppy_mode_re_[3] = floppy_mode_re_[3] * carry + 0.048f * drive_amp;
+        floppy_mode_re_[4] = floppy_mode_re_[4] * carry + 0.042f * drive_amp;
+        if (rapid_step) {
+          floppy_mode_im_.fill(0.0f);
+        }
+
+        floppy_step_env_ = 1.0f;
+        floppy_step_body_env_ = 1.0f;
+        floppy_step_gain_ = drive_amp;
       }
 
-      if (floppy_motor_env_ > 0.001f) {
-        floppy_motor_phase_ += 55.0f / 48000.0f;
+      // Secondary subtle carriage-settle tick (~13 ms after isolated step)
+      if (floppy_step_age_ < 2000u) {
+        if (floppy_step_age_ == 624u) {
+          const float s_amp = floppy_step_has_disk_ ? 0.20f : 0.14f;
+          floppy_mode_re_[2] += 0.025f * s_amp;
+          floppy_mode_re_[4] += 0.040f * s_amp;
+        }
+        ++floppy_step_age_;
+      }
+
+      // Advance the 5 coupled-form damped modal resonators
+      float modal_sum = 0.0f;
+      for (int i = 0; i < 5; ++i) {
+        const float re = floppy_mode_re_[i];
+        const float im = floppy_mode_im_[i];
+        if (std::fabs(re) + std::fabs(im) > 1.0e-6f) {
+          const float d = floppy_mode_decay_[i];
+          const float c = floppy_mode_cos_[i];
+          const float s = floppy_mode_sin_[i];
+          floppy_mode_re_[i] = (re * c - im * s) * d;
+          floppy_mode_im_[i] = (re * s + im * c) * d;
+          modal_sum += floppy_mode_im_[i];
+        }
+      }
+
+      // Dry, crisp broadband click in front (no hollow ringing tail)
+      if (floppy_step_env_ > 0.001f) {
+        const float pulse = 0.22f * floppy_step_env_;
+        const float burst =
+            (bear_noise * 0.030f + tick_noise * 0.28f) * floppy_step_env_;
+        floppy_sample += (pulse + burst) * floppy_step_gain_;
+        floppy_step_env_ *= 0.9580f; // ~0.9 ms dry mechanical tick
+      }
+      floppy_sample += modal_sum;
+
+      // Motor startup surge detection (spindle catch-up on motor on edge)
+      if (any_motor_with_disk && !floppy_prev_motor_) {
+        floppy_motor_startup_env_ = 1.0f;
+      }
+      floppy_prev_motor_ = any_motor_with_disk;
+
+      // Spindle RPM ramp (300 RPM spin-up ~190 ms, spin-down ~420 ms)
+      const float target_rpm = any_motor_with_disk ? 1.0f : 0.0f;
+      const float rpm_rate = any_motor_with_disk ? 0.00052f : 0.00022f;
+      floppy_motor_rpm_ += (target_rpm - floppy_motor_rpm_) * rpm_rate;
+      const float target_motor = any_motor_with_disk ? 1.0f : 0.0f;
+      floppy_motor_env_ +=
+          (target_motor - floppy_motor_env_) * (any_motor_with_disk ? 0.0012f : 0.0005f);
+
+      if (floppy_motor_env_ > 0.001f || floppy_motor_startup_env_ > 0.001f) {
+        // 300 RPM = 5.0 revolutions per second
+        const float rev_freq = 5.0f * (0.25f + 0.75f * floppy_motor_rpm_);
+        floppy_rev_phase_ += rev_freq / 48000.0f;
+        if (floppy_rev_phase_ >= 1.0f)
+          floppy_rev_phase_ -= 1.0f;
+        const float wobble =
+            0.84f + 0.16f * std::sin(floppy_rev_phase_ * 6.28318530718f);
+
+        // Very lean spindle whir (~110 Hz rising to ~175 Hz + 3rd harmonic)
+        const float hum_freq = 110.0f + 65.0f * floppy_motor_rpm_;
+        floppy_motor_phase_ += hum_freq / 48000.0f;
         if (floppy_motor_phase_ >= 1.0f)
           floppy_motor_phase_ -= 1.0f;
-        const float hum = (floppy_motor_phase_ < 0.5f)
-                              ? (4.0f * floppy_motor_phase_ - 1.0f)
-                              : (3.0f - 4.0f * floppy_motor_phase_);
-        floppy_sample += (hum * 0.006f + noise * 0.007f) * floppy_motor_env_;
+        const float hum1 = std::sin(floppy_motor_phase_ * 6.28318530718f);
+        const float hum2 = std::sin(floppy_motor_phase_ * 18.8495559215f);
+
+        const float spin =
+            (hum1 * 0.0012f + hum2 * 0.0028f + bear_noise * 0.0085f +
+             tick_noise * 0.0040f) *
+            wobble * floppy_motor_env_;
+        floppy_sample += spin;
+
+        if (floppy_motor_startup_env_ > 0.001f) {
+          const float surge =
+              (hum1 * 0.004f + hum2 * 0.007f + bear_noise * 0.018f +
+               tick_noise * 0.014f) *
+              floppy_motor_startup_env_;
+          floppy_sample += surge;
+          floppy_motor_startup_env_ *= 0.99935f;
+        }
       }
+
+      // Gentle acoustic high-pass filter (~320 Hz @ 48 kHz) to remove DC/boom
+      // without thinning the click into a hollow "well" sound.
+      const float hp_out =
+          0.959f * (floppy_out_hp_prev_out_ + floppy_sample - floppy_out_hp_prev_in_);
+      floppy_out_hp_prev_in_ = floppy_sample;
+      floppy_out_hp_prev_out_ = hp_out;
+      floppy_sample = hp_out;
     }
 
     const float floppy_l = floppy_sample * (floppy_right_side_ ? 0.05f : 1.0f);

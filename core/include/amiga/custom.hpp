@@ -702,11 +702,38 @@ private:
     float filter_r_ = 0.0f;
     bool led_filter_ = false;
     float floppy_step_env_ = 0.0f;
+    float floppy_step_body_env_ = 0.0f;
     float floppy_step_phase_ = 0.0f;
     float floppy_step_freq_ = 165.0f;
     float floppy_step_gain_ = 0.14f;
+    float floppy_step_cyl_norm_ = 0.0f;
+    float floppy_step_dir_ = 1.0f;
+    float floppy_step_var_ = 1.0f;
+    bool floppy_step_has_disk_ = false;
+    uint32_t floppy_step_age_ = 0xFFFFu;
+    uint32_t floppy_step_counter_ = 0;
+    uint8_t floppy_prev_cyl_ = 0;
+    bool floppy_prev_motor_ = false;
+    // Modal resonator states (re, im) for 5 fitted drive resonances
+    std::array<float, 5> floppy_mode_re_{};
+    std::array<float, 5> floppy_mode_im_{};
+    std::array<float, 5> floppy_mode_cos_{};
+    std::array<float, 5> floppy_mode_sin_{};
+    std::array<float, 5> floppy_mode_decay_{};
+    // Motor / spin state (300 RPM = 5 Hz wobble + startup surge)
     float floppy_motor_env_ = 0.0f;
+    float floppy_motor_rpm_ = 0.0f;
+    float floppy_motor_startup_env_ = 0.0f;
     float floppy_motor_phase_ = 0.0f;
+    float floppy_rev_phase_ = 0.0f;
+    float floppy_noise_lp1_ = 0.0f;
+    float floppy_noise_lp2_ = 0.0f;
+    float floppy_noise_hp_prev_ = 0.0f;
+    float floppy_noise_hp_out_ = 0.0f;
+    float floppy_tick_bp_ = 0.0f;
+    float floppy_tick_bp_prev_ = 0.0f;
+    float floppy_out_hp_prev_in_ = 0.0f;
+    float floppy_out_hp_prev_out_ = 0.0f;
     uint32_t floppy_noise_rng_ = 0x12345678u;
     bool floppy_sound_enabled_ = true;
     bool floppy_right_side_ = true;

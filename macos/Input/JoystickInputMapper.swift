@@ -133,6 +133,7 @@ public final class JoystickInputMapper {
 
     private var swallowedJoyKeyCodes: Set<UInt16> = []
     private var forwardedRawKeys: [UInt16: UInt8] = [:]
+    private var commandHeldKeyCodes: Set<UInt16> = []
 
     public init(sink: AmigaInputSink) {
         self.sink = sink
@@ -236,6 +237,7 @@ public final class JoystickInputMapper {
             rightCommandDown = false
             sink.sendKeyEvent(rawKey: 0x67, pressed: false)
         }
+        releaseCommandHeldKeys()
         threeFingerResetActive = false
         if rightClickKey || rightClickCtrl {
             rightClickKey = false
@@ -335,12 +337,25 @@ public final class JoystickInputMapper {
 
         if let raw = mappedRawKey {
             forwardedRawKeys[keyCode] = raw
+            if leftCommandDown || rightCommandDown {
+                commandHeldKeyCodes.insert(keyCode)
+            }
             sink.sendKeyEvent(rawKey: raw, pressed: true)
         }
         return false
     }
 
+    private func releaseCommandHeldKeys() {
+        for kc in commandHeldKeyCodes {
+            if let raw = forwardedRawKeys.removeValue(forKey: kc) {
+                sink.sendKeyEvent(rawKey: raw, pressed: false)
+            }
+        }
+        commandHeldKeyCodes.removeAll()
+    }
+
     public func handleKeyUp(keyCode: UInt16, mappedRawKey: UInt8?) {
+        commandHeldKeyCodes.remove(keyCode)
         switch keyCode {
         case 126, 125, 123, 124, 49, 6, 7, 8, 1, 0, 2:
             var changed = false
@@ -565,6 +580,9 @@ public final class JoystickInputMapper {
 
         // Command -> Amiga Left "A" ($66) / Right "A" ($67)
         if !command {
+            // macOS AppKit swallows keyUp events for keys released while Command is held;
+            // explicitly release them when Command goes up so they never get stuck.
+            releaseCommandHeldKeys()
             if leftCommandDown {
                 leftCommandDown = false
                 sink.sendKeyEvent(rawKey: 0x66, pressed: false)

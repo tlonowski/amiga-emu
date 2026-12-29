@@ -225,6 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var ledTimer: Timer?
     private let printerSpooler = AmigaPrinterSpooler()
     private var arMonitorController: ActionReplayMonitorWindowController?
+    private var controlBridge: LocalControlBridge?
     private var sleepAssertionActivity: NSObjectProtocol?
 
     private var profiles: [AmigaModelType: AmigaProfileConfig] = [
@@ -371,6 +372,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             }
             self.printerSpooler.pollAutoPrint(in: self.window)
         }
+        if LocalControlBridge.shouldEnable() {
+            controlBridge = LocalControlBridge(machine: machine, metalView: metalView)
+            controlBridge?.start()
+        }
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -387,6 +392,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         audioOutput?.stop()
         midiBridge?.stop()
         midiBridge = nil
+        controlBridge?.stop()
+        controlBridge = nil
         if let m = machine {
             machine = nil
             amiga_destroy(m)
@@ -1648,6 +1655,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     func diskBrowserDidRequestBlankDisk(unit: Int) {
         guard let profile = profiles[activeModel] else { return }
         createBlankFloppy(unit: unit, in: profile)
+    }
+
+    func diskBrowserDidDeleteDiskImage(_ path: String) {
+        var didEject = false
+        for (_, profile) in profiles {
+            for i in profile.floppies.indices where profile.floppies[i].diskPath == path {
+                let unit = profile.floppies[i].unit
+                profile.floppies[i].diskPath = nil
+                if profile.model == activeModel {
+                    amiga_eject_adf_unit(machine, Int32(unit))
+                }
+                didEject = true
+            }
+        }
+        if didEject {
+            saveConfig()
+            leftVC.reloadUI()
+        }
     }
 
     private func createBlankFloppy(unit: Int, in profile: AmigaProfileConfig) {

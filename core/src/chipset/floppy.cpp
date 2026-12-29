@@ -63,9 +63,9 @@ bool FloppyDrive::insert_adf(const uint8_t* data, size_t size) {
     last_byte_cpu_cycles_ = 114u;
     disk_path_.clear();
     write_buf_.clear();
-    has_disk_ = true;
-    disk_changed_ = was_ejected_;
+    disk_changed_ = was_ejected_ || has_disk_;
     was_ejected_ = false;
+    has_disk_ = true;
     cached_track_ = 0xFF;
     track_pos_ = 0;
     return true;
@@ -192,9 +192,9 @@ bool FloppyDrive::insert_scp(const uint8_t* data, size_t size) {
     is_scp_ = true;
     disk_path_.clear();
     write_buf_.clear();
-    has_disk_ = true;
-    disk_changed_ = was_ejected_;
+    disk_changed_ = was_ejected_ || has_disk_;
     was_ejected_ = false;
+    has_disk_ = true;
     cached_track_ = 0xFF;
     track_pos_ = 0;
     return true;
@@ -225,9 +225,9 @@ bool FloppyDrive::insert_ipf(const uint8_t* data, size_t size) {
     write_protected_ = true;  // Original preserved IPF disks are read-only
     disk_path_.clear();
     write_buf_.clear();
-    has_disk_ = true;
-    disk_changed_ = was_ejected_;
+    disk_changed_ = was_ejected_ || has_disk_;
     was_ejected_ = false;
+    has_disk_ = true;
     cached_track_ = 0xFF;
     track_pos_ = 0;
     return true;
