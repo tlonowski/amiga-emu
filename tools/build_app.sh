@@ -74,6 +74,20 @@ if [ -f "$ROOT_DIR/THIRD_PARTY_NOTICES.md" ]; then
 fi
 
 APP_VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION" 2>/dev/null || echo "1.0.0")"
+BUILD_FILE="$ROOT_DIR/BUILD_NUMBER"
+if [ -f "$BUILD_FILE" ]; then
+    APP_BUILD="$(tr -d '[:space:]' < "$BUILD_FILE")"
+else
+    APP_BUILD="0"
+fi
+if ! [[ "$APP_BUILD" =~ ^[0-9]+$ ]]; then
+    APP_BUILD="0"
+fi
+if [ "${SKIP_BUILD_BUMP:-0}" != "1" ]; then
+    APP_BUILD="$((APP_BUILD + 1))"
+    printf '%s\n' "$APP_BUILD" > "$BUILD_FILE"
+fi
+echo "==> Packaging version ${APP_VERSION} (build ${APP_BUILD})"
 
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -87,7 +101,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <key>CFBundleIdentifier</key>
     <string>local.tomasz.amigaemu</string>
     <key>CFBundleVersion</key>
-    <string>${APP_VERSION}</string>
+    <string>${APP_BUILD}</string>
     <key>CFBundleShortVersionString</key>
     <string>${APP_VERSION}</string>
     <key>CFBundlePackageType</key>

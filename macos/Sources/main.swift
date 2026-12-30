@@ -196,7 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var window: AmigaWindow!
     private var mainToolbar: NSToolbar!
     private var isTrueFullScreen = false
-    private var widescreenFullScreen = true
+    private var widescreenFullScreen = (UserDefaults.standard.object(forKey: "widescreenFullScreen") as? Bool) ?? true
     private var widescreenMenuItem: NSMenuItem?
     private var floppySoundEnabled = (UserDefaults.standard.object(forKey: "floppySoundEnabled") as? Bool) ?? true
     private var smartStereoEnabled = UserDefaults.standard.bool(forKey: "smartStereoEnabled")
@@ -376,6 +376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             controlBridge = LocalControlBridge(machine: machine, metalView: metalView)
             controlBridge?.start()
         }
+        UpdateChecker.shared.scheduleBackgroundCheckIfNeeded()
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -670,6 +671,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         addCtrlItem(L10n.t("Action Replay — Monitor i Edytor Pamięci...", "Action Replay — Freeze Monitor & Memory Editor..."), action: #selector(openActionReplayMonitor), key: "e")
         addCtrlItem(L10n.t("Resetuj Amigę", "Reset Amiga"), action: #selector(resetMachine), key: "r")
         appMenu.addItem(NSMenuItem.separator())
+        let savedWarp = UserDefaults.standard.bool(forKey: "warpMode")
+        let savedSlomo = savedWarp ? false : UserDefaults.standard.bool(forKey: "slomoEnabled")
+        let savedJoy = UserDefaults.standard.bool(forKey: "joystickMode")
+        metalView.warpMode = savedWarp
+        metalView.slomoEnabled = savedSlomo
+        if savedSlomo, let leftVC = leftVC {
+            metalView.slomoFactor = leftVC.slomoSpeedMultiplier
+        }
+        metalView.joystickMode = savedJoy
         warpMenuItem = addCtrlItem(L10n.t("Tryb Warp", "Toggle Warp Speed"), action: #selector(toggleWarp(_:)), key: "t")
         warpMenuItem?.state = metalView.warpMode ? .on : .off
         slomoMenuItem = addCtrlItem(L10n.t("Action Replay SLOMO (Spowolnienie)", "Action Replay SLOMO (Slow Motion)"), action: #selector(toggleSlomo(_:)), key: "g")
@@ -726,9 +736,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         langRoot.submenu = langMenu
         appMenu.addItem(langRoot)
         appMenu.addItem(NSMenuItem.separator())
+        addCtrlItem(L10n.t("Sprawdź aktualizacje…", "Check for Updates…"), action: #selector(checkForUpdates), key: "")
+        appMenu.addItem(NSMenuItem.separator())
         addCtrlItem(L10n.t("Zakończ Ami the Emu", "Quit Ami the Emu"), action: #selector(NSApplication.terminate(_:)), key: "q")
 
         NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func checkForUpdates() {
+        UpdateChecker.shared.checkForUpdates(interactive: true)
     }
 
     @objc private func selectLanguage(_ sender: NSMenuItem) {
@@ -894,6 +910,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     @objc private func toggleWidescreenFullScreen(_ sender: NSMenuItem) {
         widescreenFullScreen.toggle()
+        UserDefaults.standard.set(widescreenFullScreen, forKey: "widescreenFullScreen")
         sender.state = widescreenFullScreen ? .on : .off
         if isTrueFullScreen {
             metalView.stretchWidescreen = widescreenFullScreen
@@ -960,6 +977,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     @objc private func toggleJoystick(_ sender: NSMenuItem) {
         metalView.joystickMode.toggle()
+        UserDefaults.standard.set(metalView.joystickMode, forKey: "joystickMode")
         sender.state = metalView.joystickMode ? .on : .off
         metalView.resetJoystickState()
         updateWindowTitle()
@@ -968,6 +986,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     @objc private func toggleJoystickToolbar() {
         metalView.joystickMode.toggle()
+        UserDefaults.standard.set(metalView.joystickMode, forKey: "joystickMode")
         metalView.resetJoystickState()
         updateWindowTitle()
         window.makeFirstResponder(metalView)
@@ -978,6 +997,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         if metalView.warpMode {
             metalView.slomoEnabled = false
         }
+        UserDefaults.standard.set(metalView.warpMode, forKey: "warpMode")
+        UserDefaults.standard.set(metalView.slomoEnabled, forKey: "slomoEnabled")
         sender.state = metalView.warpMode ? .on : .off
         updateWindowTitle()
     }
@@ -987,6 +1008,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         if metalView.warpMode {
             metalView.slomoEnabled = false
         }
+        UserDefaults.standard.set(metalView.warpMode, forKey: "warpMode")
+        UserDefaults.standard.set(metalView.slomoEnabled, forKey: "slomoEnabled")
         updateWindowTitle()
         window.makeFirstResponder(metalView)
     }
@@ -999,6 +1022,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 metalView.slomoFactor = leftVC.slomoSpeedMultiplier
             }
         }
+        UserDefaults.standard.set(metalView.slomoEnabled, forKey: "slomoEnabled")
+        UserDefaults.standard.set(metalView.warpMode, forKey: "warpMode")
         updateWindowTitle()
         window.makeFirstResponder(metalView)
     }
@@ -1009,6 +1034,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         if enabled {
             metalView.warpMode = false
         }
+        UserDefaults.standard.set(metalView.slomoEnabled, forKey: "slomoEnabled")
+        UserDefaults.standard.set(metalView.warpMode, forKey: "warpMode")
         updateWindowTitle()
         window.makeFirstResponder(metalView)
     }
