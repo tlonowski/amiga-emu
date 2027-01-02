@@ -6,6 +6,19 @@
 
 Native Amiga emulator for **macOS** (Apple Silicon & Intel) and **iOS** (via the companion `amiga-emu-ios` frontend) written in **C++20** (`AmigaCore`) and **Swift / AppKit / Metal** (`AmigaEmuApp`), licensed under the **GNU General Public License v3.0 (GPL-3.0)**.
 
+## Download & Quick Start
+
+**[⬇ Download the latest macOS release (DMG)](https://github.com/tlonowski/amiga-emu/releases/latest)** · [All releases](https://github.com/tlonowski/amiga-emu/releases) · [Report an issue](https://github.com/tlonowski/amiga-emu/issues/new)
+
+**Requirements:** macOS 13.0 (Ventura) or later; Apple Silicon or Intel. The published macOS package is a Universal Binary. The iOS companion is a separate frontend; the DMG is for Mac only.
+
+1. Download the DMG from Releases, open it and copy **AmigaEmu.app** to Applications.
+2. Launch the emulator once to create `~/AmigaEmu/`. Supply your own legally obtained Kickstart ROMs in `~/AmigaEmu/Kickstart/`.
+3. Choose an Amiga model and insert a compatible floppy image (`.adf`) or other supported media. See the [User Guide](#user-guide) for details.
+4. If the application does not open or a game/demo behaves unexpectedly, include the macOS version, Mac architecture, emulator version and exact reproduction steps in a GitHub issue.
+
+**Project family:** [MCX for macOS](https://github.com/tlonowski/mcx) (dual-panel file manager) · [MCX Amiga](https://github.com/tlonowski/mcx-amiga) ([download the standalone ADF](https://github.com/tlonowski/mcx-amiga/releases/latest/download/mcx_amiga.adf)).
+
 ---
 
 ## Screenshots
